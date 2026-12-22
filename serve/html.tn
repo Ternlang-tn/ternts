@@ -4,7 +4,7 @@ import tsconfig
 
 struct Page:
     html: str
-    entries: [str]          # the module scripts' src, as written
+    entries: [str]          # the stylesheets' and module scripts' addresses, as written
 
 fn attr(tag: str, name: str) str:
     k = tag.find(name + "=")
@@ -24,9 +24,24 @@ fn attr(tag: str, name: str) str:
         e += 1
     return v[1..e]
 
-# Finds <script type="module" src="local">: the first becomes `scripts`, the rest go.
-fn page(html: str, scripts: str) Page:
+# Finds <link rel="stylesheet" href="local"> that `ours` says is the app's own (they go: the bundle
+# has them), and <script type="module" src="local">: the first becomes `scripts`, the rest go.
+fn page(given: str, scripts: str, ours: fn(str) bool) Page:
     r = Page("", [])
+    html = given
+    i = html.find("<link")
+    while i >= 0:
+        e = html.find_from(">", i)
+        if e < 0:
+            break
+        tag = html[i..e]
+        href = attr(tag, "href")
+        if attr(tag, "rel") == "stylesheet" and href != "" and href.find("//") < 0 and not in_comment(html, i) and ours(href):
+            r.entries.push(href)
+            html = html[..i] + html[e + 1..]
+            e = i
+        i = html.find_from("<link", e)
+    sheets = len(r.entries)
     last = 0
     i = html.find("<script")
     while i >= 0:
@@ -38,7 +53,7 @@ fn page(html: str, scripts: str) Page:
         src = attr(tag, "src")
         if attr(tag, "type") == "module" and src != "" and src.find("//") < 0 and not in_comment(html, i):
             r.html += html[last..i]
-            if len(r.entries) == 0:
+            if len(r.entries) == sheets:
                 r.html += scripts
             r.entries.push(src)
             last = close + 9

@@ -56,7 +56,7 @@ fn run(opt: Options):
     index, bad = ejs(fs.read(root + "/index.html"), set)
     if bad != "":
         fail(bad)
-    entries = page(index, "").entries
+    entries = page(index, "", fn(h) own_sheet(site.cfg, site.public, h)).entries
     if len(entries) == 0:
         fail("index.html has no <script type=\"module\" src=...>")
     g = Graph([], {}, [], "")
@@ -283,6 +283,22 @@ fn asset(l: Live, req: http.Request) http.Response:
 
 const TYPES = {"html": "text/html; charset=utf-8", "css": "text/css; charset=utf-8", "js": "text/javascript; charset=utf-8", "mjs": "text/javascript; charset=utf-8", "json": "application/json", "svg": "image/svg+xml", "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp", "avif": "image/avif", "ico": "image/x-icon", "woff": "font/woff", "woff2": "font/woff2", "ttf": "font/ttf", "otf": "font/otf", "wasm": "application/wasm", "mp4": "video/mp4", "webm": "video/webm", "mp3": "audio/mpeg", "txt": "text/plain; charset=utf-8", "webmanifest": "application/manifest+json", "xml": "application/xml", "pdf": "application/pdf"}
 
+# A stylesheet index.html links that's in the app itself (one in `public` is served as it is).
+fn own_sheet(c: Config, public: str, href: str) bool:
+    p = tsconfig.normalize(c.root + "/" + href)
+    return kind_of(p, "") == K_CSS and is_file(p) and not (public != "" and is_file(tsconfig.normalize(public + "/" + href)))
+
+# An image, a font or a .json file beside index.html, by its path ("": there's none, or it isn't one
+# to show: hidden files, keys and certificates).
+fn root_file(root: str, path: str) str:
+    if path == "/" or path.find("/.") >= 0 or path.find("/node_modules/") >= 0:
+        return ""
+    p = tsconfig.normalize(root + "/" + path)
+    kind = kind_of(p, "")
+    if (kind != K_ASSET and kind != K_JSON) or p.ends_with(".html") or p.ends_with(".pem") or p.ends_with(".crt") or p.ends_with(".key"):
+        return ""
+    return p if p.starts_with(root + "/") and is_file(p) and real(p).starts_with(real(root) + "/") else ""
+
 fn send_file(path: str) http.Response:
     k = len(path)
     while k > 0 and path.byte(k - 1) != 46 and path.byte(k - 1) != 47:
@@ -308,6 +324,9 @@ fn other(s: Site, l: Live, asked: http.Request) http.Response:
         p = tsconfig.normalize(s.public + "/" + req.path)
         if p.starts_with(s.public + "/") and is_file(p) and real(p).starts_with(real(s.public) + "/"):
             return send_file(p)
+    p = root_file(s.cfg.root, req.path)
+    if p != "":
+        return send_file(p)
     last = req.path
     k = last.find("/")
     while k >= 0:
@@ -318,7 +337,7 @@ fn other(s: Site, l: Live, asked: http.Request) http.Response:
     index, bad = ejs(fs.read(s.cfg.root + "/index.html"), s.set)
     if bad != "":
         return http.status(500, "ternts serve: " + bad)
-    r = http.html(page(html_env(index, s.env), scripts(l)).html)
+    r = http.html(page(html_env(index, s.env), scripts(l), fn(h) own_sheet(s.cfg, s.public, h)).html)
     r.set_header("Cache-Control", "no-cache")
     return r
 

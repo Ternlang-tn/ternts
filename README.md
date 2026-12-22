@@ -6,7 +6,13 @@ Node servers, React and JSX, libraries, decorators (NestJS, TypeORM, Angular) an
 Written in [Tern](https://ternlang.dev). Try it in your browser: [ternlang.dev/ts](https://ternlang.dev/ts/)
 
 ```sh
-npm i -D @ternlang/ternts@experimental
+npm i -D @ternlang/ternts
+```
+
+or, without Node (macOS and Linux):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Ternlang-tn/ternts/main/install.sh | sh
 ```
 
 ## Benchmarks
@@ -37,7 +43,7 @@ In a project with a `nest-cli.json`, `ternts build` and `ternts dev` stand in fo
 --noEmit` for that), and the CLI's compiler plugins (`@nestjs/swagger`, `@nestjs/graphql`) aren't
 run: the build warns when a project lists them. Monorepo `projects` aren't read yet.
 
-### Dev server (new, from source for now)
+### Dev server (new)
 
 ```sh
 ternts serve              # React + TypeScript on http://localhost:5173

@@ -239,11 +239,11 @@ fn theme_block(s: mut Sheet, n: Node, ref: bool):
 fn set_theme(t: mut Theme, name: str, value: str, o: int):
     if name.ends_with("-*"):
         if value == "initial":
-            pre = "--" if name == "--*" else name[..len(name) - 1]
+            pre = "--" if name == "--*" else name[..len(name) - 2]
             keep: [str] = []
             all = t.names
             for x in all:
-                if x.starts_with(pre):
+                if x.starts_with(pre) and not own_namespace(pre, x):
                     drop(&t, x)
                 else:
                     keep.push(x)
@@ -259,6 +259,16 @@ fn set_theme(t: mut Theme, name: str, value: str, o: int):
         t.names.push(name)
     t.vals[name] = value
     t.opts[name] = o
+
+# Clearing --font-* leaves --font-weight-*, a namespace of its own; so do a few others.
+fn own_namespace(pre: str, name: str) bool:
+    inner = {"--font": "--font-weight --font-size", "--inset": "--inset-shadow --inset-ring", "--text": "--text-color --text-decoration-color --text-decoration-thickness --text-indent --text-shadow --text-underline-offset", "--grid-column": "--grid-column-start --grid-column-end", "--grid-row": "--grid-row-start --grid-row-end"}
+    if not (pre in inner):
+        return false
+    for x in inner[pre].split(" "):
+        if name.starts_with(x):
+            return true
+    return false
 
 fn drop(t: mut Theme, name: str):
     t.vals.remove(name)

@@ -238,7 +238,7 @@ fn known_plugin(s: mut Settings, mod: str, name: str, args: [V]):
         "vite-plugin-ejs":
             s.ejs = true
             s.ejs_data = overlaid(s.ejs_data if not is_missing(s.ejs_data) else V.VObj([], []), opt)
-        "vite-plugin-html":
+        "vite-plugin-html" | "vite-plugin-simple-html":
             data = member_or(e, member_or(e, opt, "inject"), "data")
             if not is_missing(data):
                 s.ejs = true

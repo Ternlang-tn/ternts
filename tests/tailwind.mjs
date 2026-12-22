@@ -103,6 +103,9 @@ await compare('own stylesheet', `@import url("https://x.test/a.css"); @import 't
 @layer components { .btn { @apply rounded-card bg-surface px-4 py-2 md:px-6 hover:bg-brand; color: theme(--color-ink); &:focus { @apply shadow-glow; } } .on { @variant dark { color: red; } @variant hover { color: blue; } @media (width >= theme(--breakpoint-md)) { color: green; } } }`,
   ['bg-brand', 'bg-red-500', 'bg-surface/50', 'text-tiny', 'font-display', 'font-body', '3xl:flex', 'dark:bg-ink', 'tall:p-3', 'any-hover:p-3', 'p-2.5', 'animate-pop', 'rounded-card', 'shadow-glow', 'shadow-glow/50', 'shadow-brand', 'tab-4', 'tab-[8]', 'scroll-hidden', 'hover:scroll-hidden', 'box-4', 'box-[3px]', 'box-4/50', 'group-dark:flex', 'not-dark:flex', 'dark:hover:p-1', 'hover:dark:p-1']);
 
+await compare('cleared namespaces', `@import "tailwindcss"; @theme { --font-*: initial; --font-body: Inter; --text-*: initial; --text-xs: 7px; --inset-*: initial; --radius-*: initial; }
+.a { @apply font-medium! text-xs! font-body; }`, ['font-medium', 'font-sans', 'font-body', 'font-bold!', 'text-sm', 'text-xs', 'text-shadow-sm', 'inset-shadow-sm', 'rounded-lg', 'rounded-full', 'text-red-500!']);
+
 await compare('shadcn stylesheet', `@import "tailwindcss"; @custom-variant dark (&:is(.dark *));
 @utility no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; &::-webkit-scrollbar { display: none; } }
 @utility animate-in { animation: enter var(--tw-duration, 150ms) var(--tw-ease, ease); } @utility fade-in-* { --tw-enter-opacity: calc(--value(number) / 100); --tw-enter-opacity: --value(percentage, [*]); }

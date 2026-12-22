@@ -26,5 +26,8 @@ eq('worker',o.worker,10); eq('proxy',o.api,{u:'/api/x?y=1',m:'POST',b:'abc',h:o.
 eq('svg component',await p.evaluate(()=>{const s=document.getElementById('ic');return [s.getAttribute('width'),s.getAttribute('class'),s.getAttribute('stroke-width'),s.style.fill,s.querySelector('path').getBBox().width,s.namespaceURI,!!document.getElementById('ic2')]}),['40','x','2','red',8,'http://www.w3.org/2000/svg',true]);
 eq('scss additionalData',await p.evaluate(()=>getComputedStyle(document.getElementById('b')).color),'rgb(1, 2, 3)'); eq('pwa hook',await p.textContent('#b'),'false');
 fs.writeFileSync(P+'/src/pages/new.tsx','export const title="new";'); const ok=await p.waitForFunction(()=>window.out?.lazy?.includes('./pages/new.tsx'),null,{timeout:4000}).then(()=>true,()=>false); eq('new glob file appears',ok,true);
+eq('stylesheets linked in index.html',await p.evaluate(()=>{const s=getComputedStyle(document.getElementById('ejs'));return [s.color,s.fontSize]}),['rgb(4, 5, 6)','21px']);
+const at=async(u)=>{const r=await fetch('http://localhost:5299/sub/'+u);return r.status===200&&!/html/.test(r.headers.get('content-type'))?(await r.text()).trim():r.status};
+fs.writeFileSync(P+'/.env.local','SECRET=1');fs.writeFileSync(P+'/a.pem','key'); eq('files beside index.html, but no hidden ones or keys',[await at('beside.txt'),await at('.env.local'),await at('a.pem'),await at('..%2f..%2fetc/passwd.txt'),await at('vite.config.ts')],['beside',404,404,404,404]);
 eq('unknown plugin named',/vite-plugin-odd/.test(log),true);
 }finally{await br.close();api.close();srv.kill();fs.rmSync(P,{recursive:true,force:true})} process.exitCode=bad?1:0;

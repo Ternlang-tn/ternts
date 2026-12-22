@@ -1,8 +1,8 @@
 {
   "name": "@ternlang/ternts",
-  "version": "0.0.1-experimental",
-  "description": "TypeScript to JavaScript as tsc emits it (legacy decorators with metadata, JSX), 6-45x faster. Written in Tern.",
-  "keywords": ["typescript", "transpiler", "compiler", "nestjs", "decorators", "emitDecoratorMetadata", "jsx", "tsc", "swc", "esbuild"],
+  "version": "0.1.0",
+  "description": "TypeScript to JavaScript as tsc emits it, 6-45x faster, and a dev server for React + TypeScript with Tailwind built in: one native binary.",
+  "keywords": ["typescript", "transpiler", "compiler", "nestjs", "decorators", "emitDecoratorMetadata", "jsx", "tsc", "swc", "esbuild", "dev-server", "react", "vite", "hmr", "fast-refresh", "tailwindcss"],
   "license": "MIT OR Apache-2.0",
   "homepage": "https://ternlang.dev/ts/",
   "repository": { "type": "git", "url": "https://github.com/Ternlang-tn/ternts" },
