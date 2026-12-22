@@ -107,7 +107,7 @@ fn answer(base: ts.Opts):
         os.flush()
 
 # Rebuild whenever a source changes and, for dev, restart the app. session.tn decides what a
-# save rebuilds; files that come or go, and changes to the tsconfig or the packages, rebuild it all.
+# save rebuilds; a change to the tsconfig or the packages reads the whole project again.
 fn watch(src: str, out: str, o: ts.Opts, no_spec: bool, cmd: [str], warm: bool):
     os.setenv("TERNTS_WATCHING", "1")
     t0 = time.mono_ns()
@@ -125,17 +125,17 @@ fn watch(src: str, out: str, o: ts.Opts, no_spec: bool, cmd: [str], warm: bool):
         c = watcher.wait(&w, 100)
         dev.quit_if_asked(quit, &app)
         dev.ended(&app)
-        if len(c.files) == 0 and not c.reshaped and not c.config:
+        if not watcher.any(c) and not c.config:
             continue
         t2 = time.mono_ns()
         n = rebuild(&w, &s, c)
         if len(cmd) > 0 and n > 0:
             # one restart for a save of many files
             more = watcher.sweep(&w)
-            while len(more.files) > 0 or more.reshaped:
+            while watcher.any(more):
                 n += rebuild(&w, &s, more)
                 more = watcher.sweep(&w)
-        if n == 0 and len(c.files) == 0:
+        if n == 0 and not watcher.any(c):
             continue                         # (npm install, or a directory without sources)
         took = f"{(time.mono_ns() - t2) / 1000000} ms"
         if len(cmd) == 0 or n == 0:
@@ -147,10 +147,9 @@ fn watch(src: str, out: str, o: ts.Opts, no_spec: bool, cmd: [str], warm: bool):
         dev.restart(&app)
 
 fn rebuild(w: mut watcher.Watcher, s: mut session.Session, c: watcher.Change) int:
-    if not c.reshaped and not c.config:
-        return session.update(&s, c.files)
-    if c.config:
-        watcher.hold_still(&w)               # an install in progress
+    if not c.config:
+        return session.update(&s, c.files, c.added, c.removed)
+    watcher.hold_still(&w)                   # an install in progress
     at = w.last_change
     w = watcher.start(s.src, session.config_files(s.src))
     w.last_change = at

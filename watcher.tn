@@ -24,9 +24,11 @@ struct Watcher:
     src: str
     files: [str]
     stamps: [Stamp]
-    index: {str: int}
+    index: {str: int}            # the files there are (a removed one keeps its place in files)
     dirs: [str]
     dir_stamps: [Stamp]
+    dir_index: {str: int}
+    dir_files: [[int]]
     recent: [int]
     warm: [int]
     config: [str]                # tsconfig, package.json, lockfiles, linked packages' types
@@ -42,8 +44,15 @@ struct Watcher:
 
 struct Change:
     files: [str]
-    reshaped: bool               # files or directories came or went
+    added: [str]
+    removed: [str]
     config: bool
+
+fn nothing() Change:
+    return Change([], [], [], false)
+
+fn any(c: Change) bool:
+    return len(c.files) + len(c.added) + len(c.removed) > 0
 
 fn stamp(path: str) Stamp:
     i = fs.stat(path)
@@ -56,8 +65,9 @@ fn is_source(f: str) bool:
 
 # Call it before the build that reads the files, so a save during the build is noticed after it.
 fn start(src: str, config: [str]) Watcher:
-    w = Watcher(src, [], [], {}, [], [], [], [], [], [], 0, 4000, 0, 0, 0, time.mono_ns(), time.mono_ns(), 0)
-    add_dir(&w, src)
+    w = Watcher(src, [], [], {}, [], [], {}, [], [], [], [], [], 0, 4000, 0, 0, 0, time.mono_ns(), time.mono_ns(), 0)
+    c = nothing()
+    add_dir(&w, src, &c)
     at = w.stamps
     newest = w.index.values().sort_by(fn(k) -at[k].at)
     for i in 0..min(WARM, len(newest)):
@@ -70,19 +80,34 @@ fn also(w: mut Watcher, config: [str]):
         w.config.push(c)
         w.config_stamps.push(stamp(c))
 
-fn add_dir(w: mut Watcher, dir: str):
-    w.dirs.push(dir)
-    w.dir_stamps.push(stamp(dir))
+fn add_dir(w: mut Watcher, dir: str, c: mut Change):
+    d = len(w.dirs)
+    if dir in w.dir_index:
+        d = w.dir_index[dir]                 # (it was removed, and is back)
+        w.dir_stamps[d] = stamp(dir)
+    else:
+        w.dir_index[dir] = d
+        w.dirs.push(dir)
+        w.dir_stamps.push(stamp(dir))
+        w.dir_files.push([])
     for n in fs.list(dir):
         if n.starts_with(".") or n == "node_modules":
             continue
         path = below(dir, n)
         if is_source(n):
-            w.index[path] = len(w.files)
-            w.files.push(path)
-            w.stamps.push(stamp(path))
+            add_file(&w, d, path, &c)
         elif fs.stat(path).is_dir:
-            add_dir(&w, path)
+            add_dir(&w, path, &c)
+
+fn add_file(w: mut Watcher, d: int, path: str, c: mut Change):
+    if path in w.index:
+        return
+    k = len(w.files)
+    w.index[path] = k
+    w.files.push(path)
+    w.stamps.push(stamp(path))
+    w.dir_files[d].push(k)
+    c.added.push(path)
 
 fn below(dir: str, n: str) str:
     if dir == "." or dir == "":
@@ -92,7 +117,7 @@ fn below(dir: str, n: str) str:
 # Waits for the next change, at most `ms`.
 fn wait(w: mut Watcher, ms: int) Change:
     until = time.mono_ns() + ms * 1000000
-    c = Change([], false, false)
+    c = nothing()
     while true:
         time.sleep(10)
         now = time.mono_ns()
@@ -125,7 +150,7 @@ fn wait(w: mut Watcher, ms: int) Change:
                 w.looks = 0
                 w.looks_ns = 0
         w.last = now
-        if len(c.files) > 0 or c.reshaped or c.config:
+        if any(c) or c.config:
             settle(&w, &c)
             w.last_change = now
             return c
@@ -135,10 +160,12 @@ fn wait(w: mut Watcher, ms: int) Change:
 
 # Everything, now.
 fn sweep(w: mut Watcher) Change:
-    c = Change([], false, false)
+    c = nothing()
     look_at_dirs(&w, &c)
     for k in 0..len(w.files):
         look(&w, k, &c)
+    if any(c):
+        settle(&w, &c)
     return c
 
 fn look(w: mut Watcher, k: int, c: mut Change):
@@ -147,7 +174,7 @@ fn look(w: mut Watcher, k: int, c: mut Change):
         return
     w.stamps[k] = s
     if s.size < 0:
-        c.reshaped = true
+        c.removed.push(w.files[k])           # settle drops it, if it's still gone
         return
     if not (w.files[k] in c.files):
         c.files.push(w.files[k])
@@ -162,55 +189,74 @@ fn look_at_dirs(w: mut Watcher, c: mut Change):
         if s == w.dir_stamps[d]:
             continue
         w.dir_stamps[d] = s
+        ids = w.dir_files[d]
+        for k in ids:                        # those removed or replaced
+            look(&w, k, &c)
         if s.size < 0:
-            c.reshaped = true
             continue
-        here = 0
         for n in fs.list(w.dirs[d]):
             if n.starts_with(".") or n == "node_modules":
                 continue
             path = below(w.dirs[d], n)
             if is_source(n):
-                here += 1
-                if path in w.index:
-                    k = w.index[path]
-                    look(&w, k, &c)
-                else:
-                    c.reshaped = true
-            elif fs.stat(path).is_dir and not (path in w.dirs):
-                c.reshaped = true
-        if here != files_in(w, w.dirs[d]):
-            c.reshaped = true
+                add_file(&w, d, path, &c)
+            elif (not (path in w.dir_index) or w.dir_stamps[w.dir_index[path]].size < 0) and fs.stat(path).is_dir:
+                add_dir(&w, path, &c)
     for k in 0..len(w.config):
         s = stamp(w.config[k])
         if s != w.config_stamps[k]:
             w.config_stamps[k] = s
             c.config = true
 
-fn files_in(w: Watcher, dir: str) int:
-    n = 0
-    skip = len(below(dir, ""))
-    for f in w.files:
-        if f.starts_with(below(dir, "")) and f[skip..].find("/") < 0:
-            n += 1
-    return n
-
 # Lets a write in progress finish: the files hold still for 2 ms (an empty one, up to 50 ms).
+# Then drops the files that are gone; one that is back already (written anew) was changed.
 fn settle(w: mut Watcher, c: mut Change):
     for round in 0..25:
         time.sleep(2)
         still = true
-        files = c.files
-        for f in files:
+        for f in both(c.files, c.added):
             k = w.index[f]
             s = stamp(f)
             if s != w.stamps[k] or s.size == 0:
                 still = false
             w.stamps[k] = s
-            if s.size < 0:
-                c.reshaped = true
         if still:
-            return
+            break
+    gone: [str] = []
+    for f in both(c.removed, both(c.files, c.added)):
+        k = w.index.get(f, -1)
+        if k < 0:
+            continue
+        s = stamp(f)
+        if s.size >= 0:
+            if f in c.removed:
+                w.stamps[k] = s
+                c.files.push(f)
+            continue
+        if not (f in c.added):
+            gone.push(f)
+        w.index.remove(f)
+        w.stamps[k] = s
+        d = w.dir_index[dir_of(f)]
+        w.dir_files[d] = w.dir_files[d].filter(fn(x) x != k)
+    index = w.index
+    c.removed = gone
+    c.files = c.files.filter(fn(f) f in index)
+    c.added = c.added.filter(fn(f) f in index)
+
+fn both(a: [str], b: [str]) [str]:
+    out = a
+    for x in b:
+        out.push(x)
+    return out
+
+fn dir_of(path: str) str:
+    k = len(path) - 1
+    while k >= 0 and path.byte(k) != 47:
+        k -= 1
+    if k < 0:
+        return "."
+    return path[..k]
 
 # Returns once the config files haven't changed for 200 ms (or after 30 s).
 fn hold_still(w: mut Watcher):

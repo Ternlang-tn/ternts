@@ -13,7 +13,7 @@ struct Session:
     o: ts.Opts
     no_spec: bool
     b: cli.Built
-    index: {str: int}       # path -> its place in b.files
+    index: {str: int}       # path -> its place in b.files (a removed one keeps its place there)
     deps: [[int]]           # each file's imports among them (empty until a save needs it)
     passed: [[int]]         # ... and those it passes on to its own importers
 
@@ -23,19 +23,70 @@ fn open(src: str, out: str, o: ts.Opts, no_spec: bool) Session:
         s.index[s.b.files[k]] = k
     return s
 
-# Rebuilds after these sources changed (none added or removed); returns how many outputs it wrote.
-fn update(s: mut Session, paths: [str]) int:
-    ids: [int] = []
-    for p in paths:
-        if p in s.index:                     # (the tsconfig may leave it out)
-            ids.push(s.index[p])
-    if len(ids) == 0:
-        return 0
+fn again(s: mut Session) int:
+    s = open(s.src, s.out, s.o, s.no_spec)
+    return s.b.n
+
+# Rebuilds after these sources changed, came or went; returns how many outputs it wrote or removed.
+fn update(s: mut Session, changed: [str], added: [str], removed: [str]) int:
     maps = os.env("TERNTS_SOURCEMAP", "") != ""
+    n = 0
+    lost: [int] = []
+    for p in removed:
+        if not (p in s.index):               # (the tsconfig may leave it out)
+            continue
+        k = s.index[p]
+        key = s.b.keys[k]
+        for q in s.index.keys():
+            if q != p and s.b.keys[s.index[q]] == key:
+                return again(&s)             # a.ts and a.tsx, say: the other one counts now
+        lost.push(k)
+    if len(lost) + len(added) > 0:
+        all_links(&s)                        # (before the change: who used what is gone)
+    ids: [int] = []
+    for k in lost:
+        f = s.b.files[k]
+        s.index.remove(f)
+        s.b.pr.files.remove(s.b.keys[k])
+        s.b.pr.abs.remove(tsconfig.absolute(s.b.keys[k]))
+        s.b.infos[k] = ts.no_exports()
+        if k in s.b.errs:
+            s.b.errs.remove(k)
+        st = state.below(s.src, f)
+        s.b.state.outs.remove(st)
+        s.b.state.exports.remove(st)
+        if fs.remove(s.b.outs[k]):
+            n += 1
+        if fs.exists(s.b.outs[k] + ".map"):
+            fs.remove(s.b.outs[k] + ".map")
+    for f in cli.own(added, s.src, s.out, s.no_spec):
+        key = cli.strip_ext(f)
+        out = cli.out_name(s.out + state.below(s.src, f), s.o)
+        if (key in s.b.pr.files) or ((s.o.jsx == ts.JSX_AUTO or s.o.jsx == ts.JSX_DEV) and f.ends_with(".tsx")):
+            return again(&s)
+        k = len(s.b.files)
+        s.index[f] = k
+        s.b.files.push(f)
+        s.b.outs.push(out)
+        s.b.keys.push(key)
+        s.b.infos.push(ts.no_exports())
+        s.b.pr.files[key] = ts.no_exports()
+        s.b.pr.abs[tsconfig.absolute(key)] = key
+        s.b.state.outs[state.below(s.src, f)] = out[len(s.out)..]
+        s.deps.push([])
+        s.passed.push([])
+        cli.mkdir_p(cli.dir_of(out))
+        ids.push(k)
+    came = len(ids)
+    for p in changed:
+        if p in s.index:
+            ids.push(s.index[p])
+    if len(ids) + len(lost) == 0:
+        return 0
     todo = ids
     seen: {int: bool} = {}
     reshaped: [int] = []
-    for k in ids:
+    for i, k in ids:
         seen[k] = true
         f = s.b.files[k]
         text = fs.read(f)
@@ -44,16 +95,23 @@ fn update(s: mut Session, paths: [str]) int:
             ts.scan_meta(text, f.ends_with(".tsx"), &info)
         for spec in info.imports:
             if not (spec in s.b.specs):      # a package not seen before: read its types
-                s = open(s.src, s.out, s.o, s.no_spec)
-                return s.b.n
-        if state.visible(info) != state.visible(s.b.infos[k]):
+                return again(&s)
+        if i < came or state.visible(info) != state.visible(s.b.infos[k]):
             reshaped.push(k)
         s.b.infos[k] = info
         s.b.pr.files[s.b.keys[k]] = info
-        if len(s.deps) > 0:
+        if came + len(lost) == 0 and len(s.deps) > 0:
             link(&s, k)
+    if came + len(lost) > 0:
+        # imports may resolve to other files now: those that do count as changes of the importer
+        for k in relink(&s):
+            if not (k in seen):
+                seen[k] = true
+                todo.push(k)
+            reshaped.push(k)
     if len(reshaped) > 0:
-        for k in affected(&s, reshaped):
+        all_links(&s)
+        for k in affected(s, reshaped):
             if not (k in seen):
                 todo.push(k)
     errs = [""] * len(todo)
@@ -64,7 +122,6 @@ fn update(s: mut Session, paths: [str]) int:
     parallel for i in 0..len(todo):
         k = todo[i]
         done[i] = cli.compile(fs.read(b.files[k]), b.files[k], b.outs[k], o, b.pr, b.keys[k], maps, i >= own, &errs[i])
-    n = 0
     for i, k in todo:
         if done[i]:
             n += 1
@@ -74,15 +131,23 @@ fn update(s: mut Session, paths: [str]) int:
             s.b.errs.remove(k)
     for e in s.b.errs.values():
         os.eprint(e)
-    if len(reshaped) > 0:                    # last: a build cut short leaves the old state, and the next is full
+    if len(reshaped) + len(lost) > 0:        # last: a build cut short leaves the old state, and the next is full
         for k in reshaped:
             s.b.state.exports[state.below(s.src, s.b.files[k])] = state.exports_sig(s.b.infos[k])
         state.save_state(s.out, s.b.state)
     return n
 
+struct Links:
+    deps: [int]
+    passed: [int]
+
 fn link(s: mut Session, k: int):
-    s.deps[k] = []
-    s.passed[k] = []
+    l = links(s, k)
+    s.deps[k] = l.deps
+    s.passed[k] = l.passed
+
+fn links(s: Session, k: int) Links:
+    l = Links([], [])
     info = s.b.infos[k]
     on = state.passes_on(state.visible(info))
     specs = info.local
@@ -93,24 +158,44 @@ fn link(s: mut Session, k: int):
             specs.push(x)
     for spec in specs:
         t = ts.target_of(s.b.pr, s.b.keys[k], spec)
-        if t == "" or not (t in s.b.pr.files):
+        if t == "":
             continue
         for ext in [".ts", ".tsx", ".mts", ".cts"]:
             if (t + ext) in s.index:
-                s.deps[k].push(s.index[t + ext])
+                l.deps.push(s.index[t + ext])
                 if spec in on:
-                    s.passed[k].push(s.index[t + ext])
+                    l.passed.push(s.index[t + ext])
+    return l
+
+fn all_links(s: mut Session):
+    if len(s.deps) == 0:
+        relink(&s)
+
+# Every file's links anew; returns the files whose links changed.
+fn relink(s: mut Session) [int]:
+    n = len(s.b.files)
+    ls = [Links([], [])] * n
+    now = s
+    parallel for k in 0..n:
+        ls[k] = links(now, k)
+    changed: [int] = []
+    had = len(s.deps) > 0
+    deps: [[int]] = []
+    passed: [[int]] = []
+    for k in 0..n:
+        if had and (ls[k].deps != s.deps[k] or ls[k].passed != s.passed[k]):
+            changed.push(k)
+        deps.push(ls[k].deps)
+        passed.push(ls[k].passed)
+    s.deps = deps
+    s.passed = passed
+    return changed
 
 # The files whose output may depend on what these export: their importers, and the importers of
 # files that pass it on.
-fn affected(s: mut Session, from_files: [int]) [int]:
+fn affected(s: Session, from_files: [int]) [int]:
     empty: [int] = []
     none = [empty] * len(s.b.files)
-    if len(s.deps) == 0:
-        s.deps = none
-        s.passed = none
-        for k in 0..len(s.b.files):
-            link(&s, k)
     users = none                             # the other way round: who imports each file
     onward = none
     for k in 0..len(s.deps):

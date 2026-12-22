@@ -71,6 +71,18 @@ export async function runWatch({ bin }) {
     await step('a file renamed', () => fs.renameSync(at('src/deep/new.ts'), at('src/deep/newer.ts')));
     await step('a file removed', () => fs.rmSync(at('src/deep/newer.ts')));
     await step('a directory removed', () => fs.rmSync(at('src/more'), { recursive: true }));
+    await step('... and back, with other contents', () => put('src/more/deeper/y.ts', 'export const y = 2;\n'));
+    // what a name imported is depends on the file being there: an import of a type is dropped
+    await step('an import of a file not there yet', () => put('src/early.ts', 'import { Late, E } from "./late";\ndeclare const D: any;\nexport class Q { @D l: Late; @D e: E }\nexport { Late };\n'));
+    await step('... imported through that file', () => put('src/user.ts', 'import { Late } from "./early";\ndeclare const D: any;\nexport class U { @D l: Late }\n'));
+    await step('... then the file', () => put('src/late.ts', 'export interface Late { a: 1 }\nexport enum E { A = "x" }\n'));
+    await step('... which becomes a directory with an index', () => { fs.rmSync(at('src/late.ts')); put('src/late/index.ts', 'export class Late {}\nexport enum E { A = 1 }\n'); });
+    await step('... shadowed by a file again', () => put('src/late.ts', 'export type Late = string;\nexport type E = boolean;\n'));
+    await step('... which goes', () => fs.rmSync(at('src/late.ts')));
+    await step('... and the directory too', () => fs.rmSync(at('src/late'), { recursive: true }));
+    await step('a file to replace', () => put('src/twin.ts', 'export const t = 1;\n'));
+    await step('... removed and written again at once', () => { fs.rmSync(at('src/twin.ts')); put('src/twin.ts', 'export const t = 2;\n'); });
+    await step('add, change and remove in one go', () => { put('src/one.ts', 'export const one = 1;\n'); put('src/a.ts', FILES['src/a.ts'] + 'import { one } from "./one";\nconsole.log(one);\n'); fs.rmSync(at('src/twin.ts')); });
     await step('an excluded file changed', () => put('src/left.skip.ts', 'export const skipped = 2;\n'));
     await step('many files at once', () => { for (const f of ['a', 'b', 'c', 'alias']) put(`src/${f}.ts`, FILES[`src/${f}.ts`] + '\nconsole.log("again");\n'); });
     // a file that doesn't compile keeps its old output; the message names it; the fix is picked up

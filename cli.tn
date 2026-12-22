@@ -412,17 +412,29 @@ fn for_file(o: ts.Opts, path: str) ts.Opts:
 # Sources under src, skipping node_modules, dot-dirs and out; with a tsconfig, only its includes.
 fn sources(src: str, out: str, no_spec: bool) [str]:
     cfg = os.env("TERNTS_TSCONFIG", "")
-    c = tsconfig.Config("", "", "", "", "", false, false, false, false, false, false, false, false, false, "", "", "", "", "", "", false, false, false, [], [], [], [], [], false)
+    c = config_of(cfg)
+    return source_walk(src, out).filter(fn(f) wanted(f, c, cfg != "", no_spec))
+
+# Those of these files (below src) that the build takes.
+fn own(files: [str], src: str, out: str, no_spec: bool) [str]:
+    if len(files) == 0:
+        return []
+    cfg = os.env("TERNTS_TSCONFIG", "")
+    c = config_of(cfg)
+    inside = out + "/"
+    if out == src:
+        inside = "\n"                        # (outputs beside the sources: nothing to skip)
+    return files.filter(fn(f) not f.starts_with(inside) and wanted(f, c, cfg != "", no_spec))
+
+fn config_of(cfg: str) tsconfig.Config:
     if cfg != "":
-        c = tsconfig.load(cfg)
-    files: [str] = []
-    for f in source_walk(src, out):
-        if no_spec and (f.ends_with(".spec.ts") or f.ends_with(".test.ts") or f.ends_with(".spec.tsx") or f.ends_with(".test.tsx")):
-            continue
-        if cfg != "" and not tsconfig.included(c, tsconfig.absolute(f)):
-            continue
-        files.push(f)
-    return files
+        return tsconfig.load(cfg)
+    return tsconfig.Config("", "", "", "", "", false, false, false, false, false, false, false, false, false, "", "", "", "", "", "", false, false, false, [], [], [], [], [], false)
+
+fn wanted(f: str, c: tsconfig.Config, has_config: bool, no_spec: bool) bool:
+    if no_spec and (f.ends_with(".spec.ts") or f.ends_with(".test.ts") or f.ends_with(".spec.tsx") or f.ends_with(".test.tsx")):
+        return false
+    return not has_config or tsconfig.included(c, tsconfig.absolute(f))
 
 fn source_walk(dir: str, out: str) [str]:
     files: [str] = []
