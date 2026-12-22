@@ -4,8 +4,8 @@ import os
 import task
 import time
 
-# The command after `--`, or `node OUT/main.js` without one.
-fn command(args: [str], out: str, maps: bool) [str]:
+# The command after `--`, or `node ENTRY` without one.
+fn command(args: [str], entry: str, maps: bool) [str]:
     for k in 0..len(args):
         if args[k] == "--":
             cmd: [str] = []
@@ -14,8 +14,8 @@ fn command(args: [str], out: str, maps: bool) [str]:
             if len(cmd) > 0:
                 return cmd
     if maps:
-        return ["node", "--enable-source-maps", out + "/main.js"]
-    return ["node", out + "/main.js"]
+        return ["node", "--enable-source-maps", entry]
+    return ["node", entry]
 
 struct App:
     cmd: [str]

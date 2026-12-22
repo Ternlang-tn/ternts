@@ -1,6 +1,7 @@
 # The ternts commands that need no tasks or processes: flags, one file, --outdir, --bench and
 # `ternts build`. Shared by main.tn (native) and wasi.tn (WebAssembly).
 import fs
+import nest
 import os
 import time
 import packages
@@ -109,6 +110,9 @@ fn project(a: Args) Project:
         cfg = a.project
         if cfg == "":
             cfg = "tsconfig.json"
+            n = nest.load(".")
+            if n.config != "":
+                cfg = n.config               # what nest build takes
         c = tsconfig.load(cfg)
         if c.err != "":
             os.eprint("ternts: " + c.err + " (give SRC and OUT, or -p tsconfig.json)")
@@ -297,6 +301,8 @@ fn build(src: str, out: str, opt: ts.Opts, no_spec: bool, force: bool) Built:
     mode = "bundler"                             # no tsconfig: find what's there
     if cfg_path != "":
         pr.paths = tsconfig.load(cfg_path).paths
+        for b in tsconfig.base_url(cfg_path):
+            pr.paths.push(b)
         mode = tsconfig.resolution(cfg_path)
     packages.load_from(&pr, specs, spec_dirs, mode)
     if opt.jsx == ts.JSX_AUTO or opt.jsx == ts.JSX_DEV:
@@ -313,6 +319,9 @@ fn build(src: str, out: str, opt: ts.Opts, no_spec: bool, force: bool) Built:
     # skip outputs newer than their source, unless --force or the shape changed (state.tn)
     before = state.load_state(out)
     now = state.new_state(opt, maps, src, out, files, outs, infos)
+    nst = nest_of()
+    if nst.on:
+        now.opts += " nest"
     removed = state.remove_gone(before, now, out)
     todo = [true] * len(files)
     if not force and state.same_shape(before, now):
@@ -324,12 +333,13 @@ fn build(src: str, out: str, opt: ts.Opts, no_spec: bool, force: bool) Built:
     done = [false] * len(files)
     parallel for k in 0..len(files):
         if todo[k]:
-            done[k] = compile(srcs[k], files[k], outs[k], opt, pr, keys[k], maps, false, &errs[k])
+            done[k] = compile(srcs[k], files[k], outs[k], opt, pr, keys[k], maps, nst.on, false, &errs[k])
     written = 0
     for d in done:
         if d:
             written += 1
     state.save_state(out, now)
+    nest.copy_assets(nst, src, out)
     t4 = time.mono_ns()
     if timing:
         os.eprint(f"walk {(t1 - t0) / 1000}us  mkdir {(t2 - t1) / 1000}us  read+scan {(t3 - t2) / 1000}us  packages {(t3b - t3) / 1000}us  transpile+write {(t4 - t3b) / 1000}us  ({written} written)")
@@ -344,20 +354,23 @@ fn build(src: str, out: str, opt: ts.Opts, no_spec: bool, force: bool) Built:
 
 # Writes one file's output; false when it doesn't compile (err says why) or, with only_new,
 # when the output is already that.
-fn compile(src: str, file: str, out: str, opt: ts.Opts, pr: ts.Project, key: str, maps: bool, only_new: bool, err: mut str) bool:
-    r = ts.transpile_with(src, for_file(opt, file), pr, key)
+fn compile(src: str, file: str, out: str, opt: ts.Opts, pr: ts.Project, key: str, maps: bool, nested: bool, only_new: bool, err: mut str) bool:
+    fo = for_file(opt, file)
+    r = ts.transpile_with(src, fo, pr, key)
     if r.err != "":
         err = file + ":" + r.err
         return false
+    plain = r.code                           # (what the source map is made from)
+    if nested:
+        r.code = nest.relative_imports(r.code, pr, key, fo.esm or fo.per_file_module)
     link = ""
     if maps:
         link = "\n//# sourceMappingURL=" + base_name(out) + ".map"
     if only_new and fs.read(out) == r.head + r.code + link:
         return false
     if maps:
-        code = r.head + r.code
-        m = ts.source_map_from(src, code, len(r.head), base_name(out), rel_path(dir_of(out), file))
-        write_parts(out, code, link)
+        m = ts.source_map_from(src, r.head + plain, len(r.head), base_name(out), rel_path(dir_of(out), file))
+        write_parts(out, r.head + r.code, link)
         fs.write(out + ".map", m)
     else:
         write_out(out, r)
@@ -414,6 +427,13 @@ fn sources(src: str, out: str, no_spec: bool) [str]:
     cfg = os.env("TERNTS_TSCONFIG", "")
     c = config_of(cfg)
     return source_walk(src, out).filter(fn(f) wanted(f, c, cfg != "", no_spec))
+
+# The NestJS project the tsconfig belongs to (on: false when there's none).
+fn nest_of() nest.Nest:
+    cfg = os.env("TERNTS_TSCONFIG", "")
+    if cfg == "":
+        return nest.Nest(false, "", "main", "", [], [])
+    return nest.load(tsconfig.dir_of(cfg))
 
 # Those of these files (below src) that the build takes.
 fn own(files: [str], src: str, out: str, no_spec: bool) [str]:

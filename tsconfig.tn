@@ -88,6 +88,13 @@ fn resolution(path: str) str:
         return "bundler"
     return "classic"
 
+# baseUrl as a last entry of paths ("src/x" is BASE/src/x), or nothing.
+fn base_url(path: str) [str]:
+    base = opt_path(load_raw(absolute(path), 0), "baseUrl")
+    if base == "":
+        return []
+    return ["*\x01" + join_path(base, "*")]
+
 # tsconfig's compilerOptions over the defaults; flags given on the command line add to them.
 fn options(c: Config, flags: ts.Opts, jsx_given: bool) ts.Opts:
     o = flags

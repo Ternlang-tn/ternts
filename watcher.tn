@@ -47,9 +47,10 @@ struct Change:
     added: [str]
     removed: [str]
     config: bool
+    dirs: bool                   # something in a directory came or went (an asset, perhaps)
 
 fn nothing() Change:
-    return Change([], [], [], false)
+    return Change([], [], [], false, false)
 
 fn any(c: Change) bool:
     return len(c.files) + len(c.added) + len(c.removed) > 0
@@ -150,7 +151,7 @@ fn wait(w: mut Watcher, ms: int) Change:
                 w.looks = 0
                 w.looks_ns = 0
         w.last = now
-        if any(c) or c.config:
+        if any(c) or c.config or c.dirs:
             settle(&w, &c)
             w.last_change = now
             return c
@@ -172,6 +173,8 @@ fn look(w: mut Watcher, k: int, c: mut Change):
     s = stamp(w.files[k])
     if s == w.stamps[k]:
         return
+    if w.index.get(w.files[k], -1) != k:
+        return                               # removed: if it's back, look_at_dirs adds it anew
     w.stamps[k] = s
     if s.size < 0:
         c.removed.push(w.files[k])           # settle drops it, if it's still gone
@@ -189,6 +192,7 @@ fn look_at_dirs(w: mut Watcher, c: mut Change):
         if s == w.dir_stamps[d]:
             continue
         w.dir_stamps[d] = s
+        c.dirs = true
         ids = w.dir_files[d]
         for k in ids:                        # those removed or replaced
             look(&w, k, &c)

@@ -42,6 +42,7 @@ export async function runWatch({ bin }) {
     return snapshot(path.join(clean, 'dist'));
   };
   const step = async (name, change) => {
+    if (p.exitCode !== null) return;         // (it crashed: 'still running' below fails)
     await sleep(30);
     change();
     const w = want();
@@ -85,6 +86,14 @@ export async function runWatch({ bin }) {
     await step('add, change and remove in one go', () => { put('src/one.ts', 'export const one = 1;\n'); put('src/a.ts', FILES['src/a.ts'] + 'import { one } from "./one";\nconsole.log(one);\n'); fs.rmSync(at('src/twin.ts')); });
     await step('an excluded file changed', () => put('src/left.skip.ts', 'export const skipped = 2;\n'));
     await step('many files at once', () => { for (const f of ['a', 'b', 'c', 'alias']) put(`src/${f}.ts`, FILES[`src/${f}.ts`] + '\nconsole.log("again");\n'); });
+    // the same names come, change and go at every point of the watcher's rounds
+    for (let i = 0; i < 150 && p.exitCode === null; i++) {
+      const f = `src/churn/${i % 3}.ts`;
+      if (i % 4 === 3) fs.rmSync(at(f), { force: true }); else put(f, `export const n = ${i};\n`);
+      if (i % 50 === 49) fs.rmSync(at('src/churn'), { recursive: true, force: true });
+      await sleep(i * 7 % 23);
+    }
+    await step('files that keep coming and going', () => put('src/churn/last.ts', 'export const last = 1;\n'));
     // a file that doesn't compile keeps its old output; the message names it; the fix is picked up
     const before = fs.readFileSync(at('dist/c.js'), 'utf8');
     log = '';

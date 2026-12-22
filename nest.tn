@@ -1,0 +1,172 @@
+# In a NestJS project (nest-cli.json beside the tsconfig), what `nest build` does and tsc doesn't:
+# imports through tsconfig paths and baseUrl become relative ones, which Node can load, and the
+# assets nest-cli.json lists are copied. (Its compiler plugins aren't run: plugins says which.)
+import fs
+import json
+import ts
+import tsconfig
+
+struct Asset:
+    include: str            # absolute patterns
+    exclude: str
+    out: str
+
+struct Nest:
+    on: bool
+    root: str               # sourceRoot, absolute
+    entry: str              # entryFile
+    config: str             # the tsconfig it builds with ("": tsconfig.json)
+    assets: [Asset]
+    plugins: [str]
+
+fn load(dir: str) Nest:
+    n = Nest(false, "", "main", "", [], [])
+    f = dir + "/nest-cli.json"
+    if not fs.exists(f):
+        return n
+    match json.parse(tsconfig.strip_jsonc(fs.read(f))):
+        Ok(v):
+            o = v.field("compilerOptions")
+            n.on = true
+            n.root = tsconfig.join_path(tsconfig.absolute(dir), v.field("sourceRoot").str_or("src"))
+            n.entry = v.field("entryFile").str_or("main")
+            n.config = o.field("tsConfigPath").str_or("")
+            if n.config == "" and fs.exists(dir + "/tsconfig.build.json"):
+                n.config = "tsconfig.build.json"
+            for a in items(o.field("assets")):
+                inc = a.str_or(a.field("include").str_or(""))
+                if inc == "":
+                    continue
+                pat = tsconfig.join_path(n.root, inc)
+                if fs.stat(pat).is_dir:
+                    pat += "/**/*"
+                exc = a.field("exclude").str_or("")
+                if exc != "":
+                    exc = tsconfig.join_path(n.root, exc)
+                n.assets.push(Asset(pat, exc, a.field("outDir").str_or("")))
+            for p in items(o.field("plugins")):
+                n.plugins.push(p.str_or(p.field("name").str_or("")))
+        Err(e):
+            pass
+    return n
+
+fn items(v: json.Value) [json.Value]:
+    match v:
+        json.Value.Arr(xs):
+            return xs
+        _:
+            return []
+    return []
+
+# Copies the assets that are newer than their copy, as SRC/x -> OUT/x; returns how many.
+fn copy_assets(n: Nest, src: str, out: str) int:
+    if len(n.assets) == 0:
+        return 0
+    done = 0
+    base = tsconfig.absolute(src)
+    for f in fs.walk(n.root):
+        for a in n.assets:
+            if not tsconfig.matches(a.include, f) or (a.exclude != "" and tsconfig.matches(a.exclude, f)):
+                continue
+            # under outDir as given: below sourceRoot; under the build's: beside the code it's with
+            to = tsconfig.absolute(out)
+            from_dir = base
+            if a.out != "":
+                to = tsconfig.absolute(a.out)
+                from_dir = n.root
+            if not f.starts_with(from_dir + "/"):
+                continue
+            to = tsconfig.normalize(to + f[len(from_dir)..])
+            was = fs.stat(to)
+            now = fs.stat(f)
+            if was.exists and was.size == now.size and was.modified >= now.modified:
+                continue
+            make_dir(tsconfig.dir_of(to))
+            if fs.copy(f, to):
+                done += 1
+    return done
+
+fn asset_files(n: Nest) [str]:
+    if len(n.assets) == 0:
+        return []
+    return fs.walk(n.root).filter(fn(f) not f.ends_with(".ts") and is_asset(n, f))
+
+fn is_asset(n: Nest, f: str) bool:
+    for a in n.assets:
+        if tsconfig.matches(a.include, f) and not (a.exclude != "" and tsconfig.matches(a.exclude, f)):
+            return true
+    return false
+
+fn make_dir(d: str):
+    if d == "" or d == "/" or fs.exists(d):
+        return
+    make_dir(tsconfig.dir_of(d))
+    fs.mkdir(d)
+
+# JavaScript with its imports of project files through an alias made relative. An installed
+# package of that name wins, as in Nest's CLI. ES modules (and node16+) name the file in full.
+fn relative_imports(code: str, pr: ts.Project, key: str, full: bool) str:
+    if not has_alias(code, pr, key):
+        return code
+    t = ts.toks(code)
+    out: [str] = []
+    at = 0
+    for i in 1..len(t.kind):
+        if t.kind[i] != ts.T_STR:
+            continue
+        call = ts.t_op(t, i - 1, 40) and ts.t_op(t, i + 1, 41) and not ts.t_op(t, i - 3, 46) and (ts.t_is(code, t, i - 2, "require") or ts.t_is(code, t, i - 2, "import"))
+        if not call and not ts.t_is(code, t, i - 1, "from") and not ts.t_is(code, t, i - 1, "import"):
+            continue
+        to = relative(ts.t_str(code, t, i), pr, key, full)
+        if to != "":
+            out.push(code[at..t.a[i] + 1])
+            out.push(to)
+            at = t.b[i] - 1
+    out.push(code[at..])
+    return "".join(out)
+
+# Whether some string of the code is an alias (most files have none, and aren't tokenized).
+fn has_alias(code: str, pr: ts.Project, key: str) bool:
+    for before in ["require(", "import(", "from ", "import "]:
+        rest = 0
+        while true:
+            k = code[rest..].find(before)
+            if k < 0:
+                break
+            a = rest + k + len(before)
+            rest = a
+            if a >= len(code) or (code.byte(a) != 34 and code.byte(a) != 39):
+                continue
+            e = a + 1
+            while e < len(code) and code.byte(e) != code.byte(a) and code.byte(e) != 10:
+                e += 1
+            if relative(code[a + 1..e], pr, key, false) != "":
+                return true
+    return false
+
+fn relative(spec: str, pr: ts.Project, key: str, full: bool) str:
+    if spec == "" or spec.starts_with(".") or spec.starts_with("/") or spec.starts_with("node:") or (spec in pr.pkgs):
+        return ""
+    t = ts.paths_target(pr, spec)
+    if t == "":
+        return ""
+    if full:
+        t += ".js"
+    elif t.ends_with("/index") and not spec.ends_with("/index"):
+        t = t[..len(t) - 6]
+    a: [str] = []
+    if key.find("/") >= 0:
+        a = key.split("/")
+        a.pop()
+    b = t.split("/")
+    i = 0
+    while i < len(a) and i < len(b) and a[i] == b[i]:
+        i += 1
+    parts: [str] = []
+    for j in i..len(a):
+        parts.push("..")
+    if len(parts) == 0:
+        parts.push(".")
+    for j in i..len(b):
+        parts.push(b[j])
+    return "/".join(parts)

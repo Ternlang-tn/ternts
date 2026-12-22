@@ -2,6 +2,7 @@
 # and rebuilds them, and other files only when something they can see of those changed.
 import cli
 import fs
+import nest
 import os
 import state
 import ts
@@ -30,6 +31,7 @@ fn again(s: mut Session) int:
 # Rebuilds after these sources changed, came or went; returns how many outputs it wrote or removed.
 fn update(s: mut Session, changed: [str], added: [str], removed: [str]) int:
     maps = os.env("TERNTS_SOURCEMAP", "") != ""
+    nested = cli.nest_of().on
     n = 0
     lost: [int] = []
     for p in removed:
@@ -121,7 +123,7 @@ fn update(s: mut Session, changed: [str], added: [str], removed: [str]) int:
     own = len(ids)
     parallel for i in 0..len(todo):
         k = todo[i]
-        done[i] = cli.compile(fs.read(b.files[k]), b.files[k], b.outs[k], o, b.pr, b.keys[k], maps, i >= own, &errs[i])
+        done[i] = cli.compile(fs.read(b.files[k]), b.files[k], b.outs[k], o, b.pr, b.keys[k], maps, nested, i >= own, &errs[i])
     for i, k in todo:
         if done[i]:
             n += 1
@@ -235,6 +237,11 @@ fn config_files(src: str) [str]:
         if fs.exists(d + "/.git"):
             break                            # the repository's root
         d = tsconfig.dir_of(d)
+    n = cli.nest_of()
+    if n.on:
+        out.push(tsconfig.dir_of(cfg) + "/nest-cli.json")
+        for f in nest.asset_files(n):        # (a changed one is copied by the build)
+            out.push(f)
     return out
 
 # The declarations read from packages that are links to source directories (a workspace's own
