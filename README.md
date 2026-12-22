@@ -43,7 +43,12 @@ It reads `vite.config.ts` without running it: `base`, `define`, `resolve.alias`,
 in: React, tsconfig paths, svgr, EJS (`if`/`else` and values) and the PWA plugin's modules. Other
 Vite plugins don't run; it names each one it skips when it starts.
 
-Still missing: Tailwind, source maps, top-level await, SCSS `@extend`, WebSockets through the proxy
+Tailwind CSS v4 is built in too: `@theme`, `@utility`, `@custom-variant`, `@apply`, `@source` and the
+rest, with the same rules in the same order as Tailwind's own compiler over its whole class list
+(`tests/tailwind.mjs`). Its JavaScript plugins and configs (`@plugin`, `@config`), `prefix()` and
+Tailwind v3 aren't supported.
+
+Still missing: source maps, top-level await, SCSS `@extend`, WebSockets through the proxy
 and production builds.
 
 Excalidraw's app, from starting the server to its canvas in a fresh Chrome tab, and the server's

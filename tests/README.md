@@ -10,6 +10,9 @@
 | `project` | `ternts build -p` on each `project/<name>/` (a `node_modules.fixture/` becomes `node_modules/`, symlinks and all) | `tsc -p --noCheck` (`expected/`) |
 | `cli` | where builds write, incremental rebuilds, flags, exit codes, source maps, the npm command's wasm fallback | assertions in `cli.mjs` |
 
+On their own (they need Chrome or npm packages; each file's first lines say how to run it):
+`scss.mjs`, `tailwind.mjs` (against the real engine), `serve/run.mjs` and `serve/tailwind.mjs`.
+
 Options: `--update` regenerates expected outputs (read the git diff: a changed tsc output is a
 change in what ternts must match), `--build-wasm` rebuilds `js/ternts.wasm` and
 `js/ternts-cli.wasm` (otherwise their tests skip when they're older than the sources),
