@@ -10,6 +10,7 @@ struct Exports:
     types: {str: bool}      # exported name -> true for a type, false for a value
     reexports: [ReExport]
     imports: [str]          # the packages it imports from ("express", "@nestjs/common")
+    local: [str]            # the other files it imports from ("./a", "../b.js")
     # for decorator metadata the way a whole-program tsc writes it (scan_meta):
     meta: {str: Ser}        # top-level declarations: class, interface, enum (and "E.M" members), type alias (its type)
     imp: {str: str}         # imported names: local -> spec "\x01" remote ("default", "*")
@@ -27,7 +28,7 @@ fn empty_project() Project:
     return Project({}, {}, {}, [], {})
 
 fn no_exports() Exports:
-    return Exports({}, [], [], {}, {}, {}, {})
+    return Exports({}, [], [], [], {}, {}, {}, {})
 
 # The top-level exports of a file, from its tokens.
 fn scan_exports(src: str) Exports:
@@ -55,9 +56,12 @@ fn scan_exports_in(src: str, tsx: bool) Exports:
                     next(&p)
                 if p.tok == T_STR:
                     spec = tok_text(&p)[1..len(tok_text(&p)) - 1]
-                    if spec != "" and not spec.starts_with(".") and not spec.starts_with("/") and not (spec in seen_pkg):
+                    if spec != "" and not (spec in seen_pkg):
                         seen_pkg[spec] = true
-                        ex.imports.push(spec)
+                        if spec.starts_with("."):
+                            ex.local.push(spec)
+                        elif not spec.starts_with("/"):
+                            ex.imports.push(spec)
                 restore(&p, s)
         if p.tok == T_NAME and (p.kw == K_NAMESPACE or p.kw == K_MODULE):
             n = peek_tok(&p)

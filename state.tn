@@ -1,6 +1,7 @@
 # The build state in OUT/.ternts-state, so `ternts build` rebuilds only what changed.
-# Output depends on other files' exports (which imports are types), so if any file's exports,
-# the file set or the options change, everything is rebuilt; otherwise only stale files are.
+# Output depends on what other files can see of a file (which exports are types, and for decorator
+# metadata what they are), so if that changes for any file, or the file set or the options do,
+# everything is rebuilt; otherwise only stale files are. (--watch is finer: session.tn.)
 import fs
 import json
 import ts
@@ -15,7 +16,7 @@ fn load_state(out: str) State:
     if not fs.exists(out + "/.ternts-state"):
         return s
     lines = fs.read(out + "/.ternts-state").split("\n")
-    if not lines[0].starts_with("ternts-state 1 "):
+    if not lines[0].starts_with("ternts-state 2 "):
         return s
     s.opts = lines[0][15..]
     for k in 1..len(lines):
@@ -26,7 +27,7 @@ fn load_state(out: str) State:
     return s
 
 fn save_state(out: str, s: State):
-    lines = ["ternts-state 1 " + s.opts]
+    lines = ["ternts-state 2 " + s.opts]
     for k, v in s.outs:
         lines.push(k + "\t" + v + "\t" + s.exports[k])
     fs.write(out + "/.ternts-state", "\n".join(lines) + "\n")
@@ -77,4 +78,75 @@ fn exports_sig(e: ts.Exports) str:
             parts.push("v:" + name)
     for r in e.reexports:
         parts.push("r:" + ",".join(r.names) + "=" + ",".join(r.remotes) + "@" + r.spec)
-    return " ".join(parts).replace("\t", " ").replace("\n", " ")
+    sig = " ".join(parts).replace("\t", " ").replace("\n", " ")
+    if len(e.meta) + len(e.xlocal) + len(e.xfrom) == 0:
+        return sig
+    v = visible(e)
+    return sig + f" m:{fnv(json.encode(v.meta) + json.encode(v.imp) + json.encode(v.xlocal) + json.encode(v.xfrom))}"
+
+fn fnv(s: str) int:
+    h = 0x4bf29ce484222325
+    for k in 0..len(s):
+        h = ((h ^ s.byte(k)) * 0x100000001b3) & 0x7fff_ffff_ffff_ffff
+    return h
+
+# What another file's output can depend on: the exports, and of the metadata only what an export
+# leads to. A new import or an unexported declaration leaves it equal.
+fn visible(e: ts.Exports) ts.Exports:
+    v = e
+    v.imports = []
+    v.local = []
+    v.meta = {}
+    v.imp = {}
+    by_name: {str: [str]} = {}               # E -> E, E.A, value:E
+    for k in e.meta.keys():
+        b = base_of(k)
+        if not (b in by_name):
+            by_name[b] = []
+        by_name[b].push(k)
+    todo = e.types.keys()
+    todo.push("default")
+    for x in e.xlocal.values():
+        todo.push(x)
+    for r in e.reexports:
+        for x in r.names:
+            todo.push(x)
+    seen: {str: bool} = {}
+    while len(todo) > 0:
+        name = todo.pop()
+        if name in seen:
+            continue
+        seen[name] = true
+        if name in e.imp:
+            v.imp[name] = e.imp[name]
+        if name in by_name:
+            for k in by_name[name]:
+                v.meta[k] = e.meta[k]
+                names_in(e.meta[k], &todo)
+    return v
+
+fn base_of(k: str) str:
+    s = k
+    if s.starts_with("value:"):
+        s = s[6..]
+    d = s.find(".")
+    if d < 0:
+        return s
+    return s[..d]
+
+fn names_in(s: ts.Ser, names: mut [str]):
+    if s.text != "":
+        names.push(base_of(s.text))
+    for x in s.parts:
+        names_in(x, &names)
+
+# The modules a file passes on to its importers: what they see of it can change when these do.
+fn passes_on(v: ts.Exports) {str: bool}:
+    specs: {str: bool} = {}
+    for r in v.reexports:
+        specs[r.spec] = true
+    for x in v.imp.values():
+        specs[x[..x.find("\x01")]] = true
+    for x in v.xfrom.values():
+        specs[x[..x.find("\x01")]] = true
+    return specs

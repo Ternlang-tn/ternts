@@ -1,0 +1,227 @@
+# Notices saves by looking at modification times, in Tern alone (no system events), so it is the
+# same everywhere. Looking at every file of a big project takes ~10 ms, so the work is spread out:
+#   every 10 ms     the files changed lately (people and agents edit the same ones again)
+#   often           the directories (a file added, removed, or saved by renaming over the old one,
+#                   as many editors and agents do) and the WARM files changed last before the start
+#   in slices       every file, each round taking SHARE times what it costs
+# For a minute after a change, while someone is at work, it looks more often.
+import fs
+import time
+
+const SHARE = 25                 # a round of the files takes this many times its cost in CPU time
+const DIR_SHARE = 30
+const BUSY_SHARE = 10            # ... and while there are changes
+const BUSY_DIR_SHARE = 12
+const BUSY_NS = 60_000_000_000
+const RECENT = 32
+const WARM = 256
+
+struct Stamp:
+    at: float
+    size: int
+
+struct Watcher:
+    src: str
+    files: [str]
+    stamps: [Stamp]
+    index: {str: int}
+    dirs: [str]
+    dir_stamps: [Stamp]
+    recent: [int]
+    warm: [int]
+    config: [str]                # tsconfig, package.json, lockfiles, linked packages' types
+    config_stamps: [Stamp]
+    at: int                      # the next file to look at
+    file_ns: int                 # what looking at one costs
+    looks: int                   # looks in slices since that was measured, and their time
+    looks_ns: int
+    dir_ns: int                  # what looking at the directories and the warm files costs
+    last: int                    # when the last slice was, and the last look at the directories
+    last_dirs: int
+    last_change: int
+
+struct Change:
+    files: [str]
+    reshaped: bool               # files or directories came or went
+    config: bool
+
+fn stamp(path: str) Stamp:
+    i = fs.stat(path)
+    if not i.exists:
+        return Stamp(-1.0, -1)
+    return Stamp(i.modified, i.size)
+
+fn is_source(f: str) bool:
+    return (f.ends_with(".ts") and not f.ends_with(".d.ts")) or f.ends_with(".tsx") or f.ends_with(".mts") or f.ends_with(".cts")
+
+# Call it before the build that reads the files, so a save during the build is noticed after it.
+fn start(src: str, config: [str]) Watcher:
+    w = Watcher(src, [], [], {}, [], [], [], [], [], [], 0, 4000, 0, 0, 0, time.mono_ns(), time.mono_ns(), 0)
+    add_dir(&w, src)
+    at = w.stamps
+    newest = w.index.values().sort_by(fn(k) -at[k].at)
+    for i in 0..min(WARM, len(newest)):
+        w.warm.push(newest[i])
+    also(&w, config)
+    return w
+
+fn also(w: mut Watcher, config: [str]):
+    for c in config:
+        w.config.push(c)
+        w.config_stamps.push(stamp(c))
+
+fn add_dir(w: mut Watcher, dir: str):
+    w.dirs.push(dir)
+    w.dir_stamps.push(stamp(dir))
+    for n in fs.list(dir):
+        if n.starts_with(".") or n == "node_modules":
+            continue
+        path = below(dir, n)
+        if is_source(n):
+            w.index[path] = len(w.files)
+            w.files.push(path)
+            w.stamps.push(stamp(path))
+        elif fs.stat(path).is_dir:
+            add_dir(&w, path)
+
+fn below(dir: str, n: str) str:
+    if dir == "." or dir == "":
+        return n
+    return dir + "/" + n
+
+# Waits for the next change, at most `ms`.
+fn wait(w: mut Watcher, ms: int) Change:
+    until = time.mono_ns() + ms * 1000000
+    c = Change([], false, false)
+    while true:
+        time.sleep(10)
+        now = time.mono_ns()
+        share = SHARE
+        dir_share = DIR_SHARE
+        if w.last_change > 0 and now - w.last_change < BUSY_NS:
+            share = BUSY_SHARE
+            dir_share = BUSY_DIR_SHARE
+        lately = w.recent
+        for k in lately:
+            look(&w, k, &c)
+        if now - w.last_dirs >= w.dir_ns * dir_share:
+            look_at_dirs(&w, &c)
+            warm = w.warm
+            for k in warm:
+                look(&w, k, &c)
+            w.last_dirs = now
+            w.dir_ns = time.mono_ns() - now
+        if len(c.files) == 0:
+            n = min(len(w.files), (now - w.last) / (w.file_ns * share) + 1)
+            t = time.mono_ns()
+            for i in 0..n:
+                k = w.at
+                w.at = (k + 1) % len(w.files)
+                look(&w, k, &c)
+            w.looks += n
+            w.looks_ns += time.mono_ns() - t
+            if w.looks >= 500:
+                w.file_ns = max(500, w.looks_ns / w.looks)
+                w.looks = 0
+                w.looks_ns = 0
+        w.last = now
+        if len(c.files) > 0 or c.reshaped or c.config:
+            settle(&w, &c)
+            w.last_change = now
+            return c
+        if now >= until:
+            return c
+    return c
+
+# Everything, now.
+fn sweep(w: mut Watcher) Change:
+    c = Change([], false, false)
+    look_at_dirs(&w, &c)
+    for k in 0..len(w.files):
+        look(&w, k, &c)
+    return c
+
+fn look(w: mut Watcher, k: int, c: mut Change):
+    s = stamp(w.files[k])
+    if s == w.stamps[k]:
+        return
+    w.stamps[k] = s
+    if s.size < 0:
+        c.reshaped = true
+        return
+    if not (w.files[k] in c.files):
+        c.files.push(w.files[k])
+    if not (k in w.recent):
+        w.recent.push(k)
+        if len(w.recent) > RECENT:
+            w.recent = w.recent[1..]
+
+fn look_at_dirs(w: mut Watcher, c: mut Change):
+    for d in 0..len(w.dirs):
+        s = stamp(w.dirs[d])
+        if s == w.dir_stamps[d]:
+            continue
+        w.dir_stamps[d] = s
+        if s.size < 0:
+            c.reshaped = true
+            continue
+        here = 0
+        for n in fs.list(w.dirs[d]):
+            if n.starts_with(".") or n == "node_modules":
+                continue
+            path = below(w.dirs[d], n)
+            if is_source(n):
+                here += 1
+                if path in w.index:
+                    k = w.index[path]
+                    look(&w, k, &c)
+                else:
+                    c.reshaped = true
+            elif fs.stat(path).is_dir and not (path in w.dirs):
+                c.reshaped = true
+        if here != files_in(w, w.dirs[d]):
+            c.reshaped = true
+    for k in 0..len(w.config):
+        s = stamp(w.config[k])
+        if s != w.config_stamps[k]:
+            w.config_stamps[k] = s
+            c.config = true
+
+fn files_in(w: Watcher, dir: str) int:
+    n = 0
+    skip = len(below(dir, ""))
+    for f in w.files:
+        if f.starts_with(below(dir, "")) and f[skip..].find("/") < 0:
+            n += 1
+    return n
+
+# Lets a write in progress finish: the files hold still for 2 ms (an empty one, up to 50 ms).
+fn settle(w: mut Watcher, c: mut Change):
+    for round in 0..25:
+        time.sleep(2)
+        still = true
+        files = c.files
+        for f in files:
+            k = w.index[f]
+            s = stamp(f)
+            if s != w.stamps[k] or s.size == 0:
+                still = false
+            w.stamps[k] = s
+            if s.size < 0:
+                c.reshaped = true
+        if still:
+            return
+
+# Returns once the config files haven't changed for 200 ms (or after 30 s).
+fn hold_still(w: mut Watcher):
+    quiet = 0
+    for round in 0..600:
+        time.sleep(50)
+        quiet += 1
+        for k in 0..len(w.config):
+            s = stamp(w.config[k])
+            if s != w.config_stamps[k]:
+                w.config_stamps[k] = s
+                quiet = 0
+        if quiet >= 4:
+            return

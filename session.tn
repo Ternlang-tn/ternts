@@ -1,0 +1,176 @@
+# `ternts build --watch` and `dev` after the first build: a save re-reads the files that changed
+# and rebuilds them, and other files only when something they can see of those changed.
+import cli
+import fs
+import os
+import state
+import ts
+import tsconfig
+
+struct Session:
+    src: str
+    out: str
+    o: ts.Opts
+    no_spec: bool
+    b: cli.Built
+    index: {str: int}       # path -> its place in b.files
+    deps: [[int]]           # each file's imports among them (empty until a save needs it)
+    passed: [[int]]         # ... and those it passes on to its own importers
+
+fn open(src: str, out: str, o: ts.Opts, no_spec: bool) Session:
+    s = Session(src, out, o, no_spec, cli.build(src, out, o, no_spec, false), {}, [], [])
+    for k in 0..len(s.b.files):
+        s.index[s.b.files[k]] = k
+    return s
+
+# Rebuilds after these sources changed (none added or removed); returns how many outputs it wrote.
+fn update(s: mut Session, paths: [str]) int:
+    ids: [int] = []
+    for p in paths:
+        if p in s.index:                     # (the tsconfig may leave it out)
+            ids.push(s.index[p])
+    if len(ids) == 0:
+        return 0
+    maps = os.env("TERNTS_SOURCEMAP", "") != ""
+    todo = ids
+    seen: {int: bool} = {}
+    reshaped: [int] = []
+    for k in ids:
+        seen[k] = true
+        f = s.b.files[k]
+        text = fs.read(f)
+        info = ts.scan_exports_in(text, f.ends_with(".tsx"))
+        if s.o.metadata:
+            ts.scan_meta(text, f.ends_with(".tsx"), &info)
+        for spec in info.imports:
+            if not (spec in s.b.specs):      # a package not seen before: read its types
+                s = open(s.src, s.out, s.o, s.no_spec)
+                return s.b.n
+        if state.visible(info) != state.visible(s.b.infos[k]):
+            reshaped.push(k)
+        s.b.infos[k] = info
+        s.b.pr.files[s.b.keys[k]] = info
+        if len(s.deps) > 0:
+            link(&s, k)
+    if len(reshaped) > 0:
+        for k in affected(&s, reshaped):
+            if not (k in seen):
+                todo.push(k)
+    errs = [""] * len(todo)
+    done = [false] * len(todo)
+    b = s.b
+    o = s.o
+    own = len(ids)
+    parallel for i in 0..len(todo):
+        k = todo[i]
+        done[i] = cli.compile(fs.read(b.files[k]), b.files[k], b.outs[k], o, b.pr, b.keys[k], maps, i >= own, &errs[i])
+    n = 0
+    for i, k in todo:
+        if done[i]:
+            n += 1
+        if errs[i] != "":
+            s.b.errs[k] = errs[i]
+        elif k in s.b.errs:
+            s.b.errs.remove(k)
+    for e in s.b.errs.values():
+        os.eprint(e)
+    if len(reshaped) > 0:                    # last: a build cut short leaves the old state, and the next is full
+        for k in reshaped:
+            s.b.state.exports[state.below(s.src, s.b.files[k])] = state.exports_sig(s.b.infos[k])
+        state.save_state(s.out, s.b.state)
+    return n
+
+fn link(s: mut Session, k: int):
+    s.deps[k] = []
+    s.passed[k] = []
+    info = s.b.infos[k]
+    on = state.passes_on(state.visible(info))
+    specs = info.local
+    for x in info.imports:
+        specs.push(x)
+    for x in on.keys():                      # (export ... from isn't among its imports)
+        if not (x in specs):
+            specs.push(x)
+    for spec in specs:
+        t = ts.target_of(s.b.pr, s.b.keys[k], spec)
+        if t == "" or not (t in s.b.pr.files):
+            continue
+        for ext in [".ts", ".tsx", ".mts", ".cts"]:
+            if (t + ext) in s.index:
+                s.deps[k].push(s.index[t + ext])
+                if spec in on:
+                    s.passed[k].push(s.index[t + ext])
+
+# The files whose output may depend on what these export: their importers, and the importers of
+# files that pass it on.
+fn affected(s: mut Session, from_files: [int]) [int]:
+    empty: [int] = []
+    none = [empty] * len(s.b.files)
+    if len(s.deps) == 0:
+        s.deps = none
+        s.passed = none
+        for k in 0..len(s.b.files):
+            link(&s, k)
+    users = none                             # the other way round: who imports each file
+    onward = none
+    for k in 0..len(s.deps):
+        for d in s.deps[k]:
+            users[d].push(k)
+        for d in s.passed[k]:
+            onward[d].push(k)
+    out: [int] = []
+    seen: {int: bool} = {}
+    queued: {int: bool} = {}
+    todo = from_files
+    while len(todo) > 0:
+        t = todo.pop()
+        if t in queued:
+            continue
+        queued[t] = true
+        for k in users[t]:
+            if not (k in seen):
+                seen[k] = true
+                out.push(k)
+        for k in onward[t]:
+            todo.push(k)
+    return out
+
+# What a rebuild depends on besides the sources: the tsconfigs, and what an install changes.
+fn config_files(src: str) [str]:
+    out: [str] = []
+    cfg = os.env("TERNTS_TSCONFIG", "")
+    if cfg != "":
+        out.push(cfg)
+    d = tsconfig.absolute(src)
+    while d != "/" and d != "":
+        for n in ["tsconfig.json", "tsconfig.base.json", "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "node_modules", "node_modules/.package-lock.json", "node_modules/.modules.yaml"]:
+            f = d + "/" + n
+            if f != cfg:
+                out.push(f)
+        if fs.exists(d + "/.git"):
+            break                            # the repository's root
+        d = tsconfig.dir_of(d)
+    return out
+
+# The declarations read from packages that are links to source directories (a workspace's own
+# packages): unlike installed ones, they change while you work.
+fn linked_types(s: Session) [str]:
+    out: [str] = []
+    linked: {str: bool} = {}
+    for key in s.b.pr.files.keys():
+        k = key.find("/node_modules/")
+        if k < 0:
+            continue
+        rest = key[k + 14..].split("/")
+        name = rest[0]
+        if name.starts_with("@") and len(rest) > 1:
+            name += "/" + rest[1]
+        dir = key[..k + 14] + name
+        if not (dir in linked):
+            linked[dir] = fs.realpath(dir).find("/node_modules/") < 0
+        if linked[dir]:
+            for ext in [".d.ts", ".ts", ".tsx", ".d.mts", ".d.cts"]:
+                if fs.exists(key + ext):
+                    out.push(key + ext)
+                    break
+    return out

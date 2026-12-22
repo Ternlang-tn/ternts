@@ -11,10 +11,12 @@ import dev
 import fs
 import os
 import serve
+import session
 import task
 import time
 import ts
 import tsconfig
+import watcher
 
 # (js/cli.cjs says the same for the npm command)
 const HELP = "ternts VERSION: TypeScript to JavaScript, as tsc emits it\n\n  ternts build [-p tsconfig.json] [--watch]   the project in tsconfig.json\n  ternts build SRC OUT [--esm]                a directory, without a tsconfig\n  ternts dev [--warm] [-- CMD...]             build, run, and rebuild + restart on save\n  ternts serve [DIR] [--port N] [--host H]    a dev server for React and TypeScript apps\n  ternts IN.ts [OUT.js]                       one file\n\nhttps://ternlang.dev/ts/"
@@ -104,46 +106,54 @@ fn answer(base: ts.Opts):
             print(f"{len(r.err)} {len(code)}\n" + r.err + code)
         os.flush()
 
-# Rebuild whenever a source changes and, for dev, restart the app. Polls every 10 ms (10x the
-# poll's cost on big trees) and waits for 5 ms of quiet so a multi-file save is one rebuild.
+# Rebuild whenever a source changes and, for dev, restart the app. session.tn decides what a
+# save rebuilds; files that come or go, and changes to the tsconfig or the packages, rebuild it all.
 fn watch(src: str, out: str, o: ts.Opts, no_spec: bool, cmd: [str], warm: bool):
     os.setenv("TERNTS_WATCHING", "1")
     t0 = time.mono_ns()
-    n = cli.build(src, out, o, no_spec, false)
-    print(f"[ternts] built {n} files in {(time.mono_ns() - t0) / 1000000} ms; watching {src}")
+    w = watcher.start(src, session.config_files(src))
+    s = session.open(src, out, o, no_spec)
+    watcher.also(&w, session.linked_types(s))
+    print(f"[ternts] built {s.b.n} files in {(time.mono_ns() - t0) / 1000000} ms; watching {src}")
     os.flush()
     app = dev.app(cmd, out, warm)
     quit: chan[str] = task.channel(1)
     if len(cmd) > 0:
         quit = dev.signals()
         dev.start(&app)
-    t1 = time.mono_ns()
-    seen = cli.stamps(src)
-    every = max(10, (time.mono_ns() - t1) / 1000000 * 10)
     while true:
-        time.sleep(every)
+        c = watcher.wait(&w, 100)
         dev.quit_if_asked(quit, &app)
         dev.ended(&app)
-        now = cli.stamps(src)
-        if now == seen:
+        if len(c.files) == 0 and not c.reshaped and not c.config:
             continue
-        settled = 0
-        while settled < 10:
-            time.sleep(5)
-            again = cli.stamps(src)
-            if again == now:
-                break
-            now = again
-            settled += 1
         t2 = time.mono_ns()
-        n = cli.build(src, out, o, no_spec, false)
-        seen = now
-        took = (time.mono_ns() - t2) / 1000000
+        n = rebuild(&w, &s, c)
+        if len(cmd) > 0 and n > 0:
+            # one restart for a save of many files
+            more = watcher.sweep(&w)
+            while len(more.files) > 0 or more.reshaped:
+                n += rebuild(&w, &s, more)
+                more = watcher.sweep(&w)
+        if n == 0 and len(c.files) == 0:
+            continue                         # (npm install, or a directory without sources)
+        took = f"{(time.mono_ns() - t2) / 1000000} ms"
         if len(cmd) == 0 or n == 0:
-            print(f"[ternts] rebuilt {n} file(s) in {took} ms")
+            print(f"[ternts] rebuilt {n} file(s) in {took}")
             os.flush()
             continue
-        print(f"[ternts] rebuilt {n} file(s) in {took} ms; restarting")
+        print(f"[ternts] rebuilt {n} file(s) in {took}; restarting")
         os.flush()
         dev.restart(&app)
 
+fn rebuild(w: mut watcher.Watcher, s: mut session.Session, c: watcher.Change) int:
+    if not c.reshaped and not c.config:
+        return session.update(&s, c.files)
+    if c.config:
+        watcher.hold_still(&w)               # an install in progress
+    at = w.last_change
+    w = watcher.start(s.src, session.config_files(s.src))
+    w.last_change = at
+    s = session.open(s.src, s.out, s.o, s.no_spec)
+    watcher.also(&w, session.linked_types(s))
+    return s.b.n

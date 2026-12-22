@@ -231,8 +231,20 @@ fn mkdir_p(dir: str):
         mkdir_p(dir[..k])
     fs.mkdir(dir)
 
+# A built project: what --watch keeps so that a save rebuilds only what it affects (session.tn).
+struct Built:
+    n: int                  # files written or removed
+    files: [str]
+    outs: [str]
+    keys: [str]             # their keys in pr.files
+    infos: [ts.Exports]
+    pr: ts.Project
+    specs: {str: bool}      # the packages looked up
+    state: state.State
+    errs: {int: str}        # files that don't compile
+
 # A project: every .ts file under src (not .d.ts, not node_modules) to out, same layout.
-fn build(src: str, out: str, opt: ts.Opts, no_spec: bool, force: bool) int:
+fn build(src: str, out: str, opt: ts.Opts, no_spec: bool, force: bool) Built:
     if not fs.stat(src).is_dir:
         os.eprint(f"ternts: {src}: no such directory")
         os.exit(1)
@@ -312,19 +324,7 @@ fn build(src: str, out: str, opt: ts.Opts, no_spec: bool, force: bool) int:
     done = [false] * len(files)
     parallel for k in 0..len(files):
         if todo[k]:
-            r = ts.transpile_with(srcs[k], for_file(opt, files[k]), pr, keys[k])
-            if r.err != "":
-                errs[k] = files[k] + ":" + r.err
-            elif maps:
-                code = r.head + r.code
-                name = base_name(outs[k])
-                m = ts.source_map_from(srcs[k], code, len(r.head), name, rel_path(dir_of(outs[k]), files[k]))
-                write_parts(outs[k], code, "\n//# sourceMappingURL=" + name + ".map")
-                fs.write(outs[k] + ".map", m)
-                done[k] = true
-            else:
-                write_out(outs[k], r)
-                done[k] = true
+            done[k] = compile(srcs[k], files[k], outs[k], opt, pr, keys[k], maps, false, &errs[k])
     written = 0
     for d in done:
         if d:
@@ -333,14 +333,35 @@ fn build(src: str, out: str, opt: ts.Opts, no_spec: bool, force: bool) int:
     t4 = time.mono_ns()
     if timing:
         os.eprint(f"walk {(t1 - t0) / 1000}us  mkdir {(t2 - t1) / 1000}us  read+scan {(t3 - t2) / 1000}us  packages {(t3b - t3) / 1000}us  transpile+write {(t4 - t3b) / 1000}us  ({written} written)")
-    bad = 0
-    for e in errs:
+    bad: {int: str} = {}
+    for k, e in errs:
         if e != "":
-            bad += 1
+            bad[k] = e
             os.eprint(e)
-    if bad > 0 and not watching(opt):
+    if len(bad) > 0 and not watching(opt):
         os.exit(1)
-    return written + removed
+    return Built(written + removed, files, outs, keys, infos, pr, seen_spec, now, bad)
+
+# Writes one file's output; false when it doesn't compile (err says why) or, with only_new,
+# when the output is already that.
+fn compile(src: str, file: str, out: str, opt: ts.Opts, pr: ts.Project, key: str, maps: bool, only_new: bool, err: mut str) bool:
+    r = ts.transpile_with(src, for_file(opt, file), pr, key)
+    if r.err != "":
+        err = file + ":" + r.err
+        return false
+    link = ""
+    if maps:
+        link = "\n//# sourceMappingURL=" + base_name(out) + ".map"
+    if only_new and fs.read(out) == r.head + r.code + link:
+        return false
+    if maps:
+        code = r.head + r.code
+        m = ts.source_map_from(src, code, len(r.head), base_name(out), rel_path(dir_of(out), file))
+        write_parts(out, code, link)
+        fs.write(out + ".map", m)
+    else:
+        write_out(out, r)
+    return true
 
 fn find_byte(s: str, at: int, b: int) int:
     for k in at..len(s):
@@ -462,12 +483,6 @@ fn out_name(f: str, o: ts.Opts) str:
 
 fn watching(o: ts.Opts) bool:
     return os.env("TERNTS_WATCHING", "") != ""
-
-fn stamps(src: str) {str: float}:
-    m: {str: float} = {}
-    for f in source_walk(src, ""):
-        m[f] = fs.stat(f).modified
-    return m
 
 fn base_name(p: str) str:
     k = len(p) - 1
