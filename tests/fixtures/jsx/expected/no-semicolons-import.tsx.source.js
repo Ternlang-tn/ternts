@@ -1,0 +1,12 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+const jsx_runtime_1 = require("preact/jsx-runtime");
+const m_1 = require("m");
+(0, jsx_runtime_1.jsx)(Comp, { css: "a" });
+const a = m_1.f;
+const o_1 = require("o");
+(o_1.g);
+const b = a;
+[a, b].map(m_1.f);
+Promise.resolve().then(() => require("q"));
+(m_1.f);

@@ -1,0 +1,11 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+const m_1 = require("m");
+React.createElement(Comp, { css: "a" });
+const a = m_1.f;
+const o_1 = require("o");
+(o_1.g);
+const b = a;
+[a, b].map(m_1.f);
+Promise.resolve().then(() => require("q"));
+(m_1.f);

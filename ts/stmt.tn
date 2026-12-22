@@ -45,7 +45,13 @@ fn next_on_line(p: mut P) LexState:
 fn statement(p: mut P, top: bool):
     start = p.ts
     asi = p.last_asi
+    imported = false                             # (it's removed, or ends without needing a ";")
+    if at_kw(&p, K_IMPORT):
+        n = peek_tok(&p)
+        imported = not (n.tok == T_OP and (n.op == 40 or n.op == 46))
     any_statement(&p, top)
+    if imported:
+        p.last_asi = asi
     if asi and p.dropped_at == start and not p.dropped_semi:
         p.last_asi = true
 

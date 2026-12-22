@@ -1,0 +1,11 @@
+import { jsxDEV as _jsxDEV } from "react/jsx-dev-runtime";
+const _jsxFileName = "no-semicolons-import.tsx";
+import { f } from "m";
+_jsxDEV(Comp, { css: "a" }, void 0, false, { fileName: _jsxFileName, lineNumber: 6, columnNumber: 2 }, this);
+const a = f;
+import { g } from "o";
+(g);
+const b = a;
+[a, b].map(f);
+import("q");
+(f);
