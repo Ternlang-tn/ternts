@@ -58,6 +58,11 @@ export async function runNest({ bin }) {
     res.check('ES modules: the file is named in full', o.stdout.trim() === 'one onetwo onetwo', () => r.stderr + o.stdout + o.stderr);
   }
   {
+    const d = project('plugins', { 'nest-cli.json': JSON.stringify({ compilerOptions: { plugins: ['@nestjs/swagger', { name: '@nestjs/graphql', options: {} }] } }) });
+    const r = run(bin, ['build'], { cwd: d });
+    res.check('compiler plugins: a warning names them', r.status === 0 && /@nestjs\/swagger, @nestjs\/graphql/.test(r.stderr), () => r.stderr);
+  }
+  {
     const d = project('plain', {});
     fs.rmSync(path.join(d, 'nest-cli.json'));
     run(bin, ['build'], { cwd: d });

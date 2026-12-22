@@ -136,12 +136,13 @@ fn watch(src: str, out: str, o: ts.Opts, no_spec: bool, cmd: [str], warm: bool):
         dev.ended(&app)
         if not watcher.any(c) and not c.config and not c.dirs:
             continue
-        if c.dirs:
+        if c.dirs and not watcher.any(c) and not c.config:
             nest.copy_assets(cli.nest_of(), src, out)
-            if not watcher.any(c) and not c.config:
-                continue
+            continue
         t2 = time.mono_ns()
         n = rebuild(&w, &s, c)
+        if c.dirs:
+            nest.copy_assets(cli.nest_of(), src, out)
         if len(cmd) > 0 and n > 0:
             # one restart for a save of many files
             more = watcher.sweep(&w)

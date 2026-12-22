@@ -133,6 +133,9 @@ fn project(a: Args) Project:
         if c.source_map:
             os.setenv("TERNTS_SOURCEMAP", "1")
         os.setenv("TERNTS_TSCONFIG", c.path)
+        skipped = nest_of().plugins
+        if len(skipped) > 0:
+            os.eprint("ternts: nest-cli.json: compiler plugins aren't run (" + ", ".join(skipped) + "): what they add, such as undecorated DTO fields in the API docs, is missing from this build")
     return Project(src, out, o)
 
 # Every command but the async ones (is_async).

@@ -1,6 +1,6 @@
 # In a NestJS project (nest-cli.json beside the tsconfig), what `nest build` does and tsc doesn't:
 # imports through tsconfig paths and baseUrl become relative ones, which Node can load, and the
-# assets nest-cli.json lists are copied. (Its compiler plugins aren't run: plugins says which.)
+# assets nest-cli.json lists are copied. (Its compiler plugins aren't run: the build says so.)
 import fs
 import json
 import ts
@@ -64,9 +64,9 @@ fn copy_assets(n: Nest, src: str, out: str) int:
         return 0
     done = 0
     base = tsconfig.absolute(src)
-    for f in fs.walk(n.root):
-        for a in n.assets:
-            if not tsconfig.matches(a.include, f) or (a.exclude != "" and tsconfig.matches(a.exclude, f)):
+    for a in n.assets:
+        for f in fs.walk(fixed_part(a.include)):
+            if not takes(a, f):
                 continue
             # under outDir as given: below sourceRoot; under the build's: beside the code it's with
             to = tsconfig.absolute(out)
@@ -87,15 +87,22 @@ fn copy_assets(n: Nest, src: str, out: str) int:
     return done
 
 fn asset_files(n: Nest) [str]:
-    if len(n.assets) == 0:
-        return []
-    return fs.walk(n.root).filter(fn(f) not f.ends_with(".ts") and is_asset(n, f))
-
-fn is_asset(n: Nest, f: str) bool:
+    out: [str] = []
     for a in n.assets:
-        if tsconfig.matches(a.include, f) and not (a.exclude != "" and tsconfig.matches(a.exclude, f)):
-            return true
-    return false
+        for f in fs.walk(fixed_part(a.include)):
+            if takes(a, f):
+                out.push(f)
+    return out
+
+fn takes(a: Asset, f: str) bool:
+    return tsconfig.matches(a.include, f) and not (a.exclude != "" and tsconfig.matches(a.exclude, f))
+
+# The directory a pattern's matches are all below.
+fn fixed_part(pat: str) str:
+    k = 0
+    while k < len(pat) and pat.byte(k) != 42 and pat.byte(k) != 63 and pat.byte(k) != 123:
+        k += 1
+    return tsconfig.dir_of(pat[..k] + "x")
 
 fn make_dir(d: str):
     if d == "" or d == "/" or fs.exists(d):

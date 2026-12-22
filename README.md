@@ -29,6 +29,14 @@ npx ternts dev --warm     # build, run, and restart on save
 - Vitest: `plugins: [ternts()]` from `@ternlang/ternts/vite`
 - Node: `node --import @ternlang/ternts/register src/main.ts`
 
+### NestJS
+
+In a project with a `nest-cli.json`, `ternts build` and `ternts dev` stand in for `nest build` and
+`nest start --watch`: `tsconfig.build.json` and `entryFile` are used, imports through tsconfig
+`paths` and `baseUrl` are made relative, and assets are copied. Types aren't checked (run `tsc
+--noEmit` for that), and the CLI's compiler plugins (`@nestjs/swagger`, `@nestjs/graphql`) aren't
+run: the build warns when a project lists them. Monorepo `projects` aren't read yet.
+
 ### Dev server (new, from source for now)
 
 ```sh
