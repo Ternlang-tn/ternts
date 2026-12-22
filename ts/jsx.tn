@@ -1032,7 +1032,7 @@ fn jsx_starts(p: mut P) bool:
         return false
     te = p.te
     c = jsx_at(&p, te)
-    if not (is_id_start(c) or c == 62):
+    if not (is_id_start(c) or c == 62) or generic_at(&p, te):
         return false
     k = p.ts - 1
     while k >= 0 and (p.src.byte(k) == 32 or p.src.byte(k) == 9 or p.src.byte(k) == 10 or p.src.byte(k) == 13):
@@ -1043,6 +1043,44 @@ fn jsx_starts(p: mut P) bool:
     if b == 40 or b == 44 or b == 61 or b == 58 or b == 63 or b == 91 or b == 123 or b == 125 or b == 59 or b == 33 or b == 38 or b == 124 or b == 62:
         return true
     return k >= 5 and p.src[k - 5..k + 1] == "return" and (k < 6 or not is_id(p.src.byte(k - 6)))
+
+# After "<" at a name: type parameters rather than a tag? `<K, V>`, `<K extends X>`, `<K = X>`, and
+# `<K>(key: K) => void`, which is a function's type (and `<b>(text)</b>` isn't).
+fn generic_at(p: mut P, i: int) bool:
+    j = i
+    while j < p.n and is_id(p.src.byte(j)):
+        j += 1
+    if j == i:
+        return false
+    k = jsx_ws(&p, j)
+    c = jsx_at(&p, k)
+    if c == 44 or c == 61:
+        return true
+    if k > j and p.src[k..min(k + 7, p.n)] == "extends" and not is_id(jsx_at(&p, k + 7)):
+        c = jsx_at(&p, jsx_ws(&p, k + 7))
+        return c != 61 and c != 62 and c != 47
+    if c != 62:
+        return false
+    k = jsx_ws(&p, k + 1)
+    if jsx_at(&p, k) != 40:
+        return false
+    depth = 0
+    while k < p.n:
+        c = p.src.byte(k)
+        if c == 34 or c == 39:
+            e = p.src.find_from(chr(c), k + 1)
+            if e < 0:
+                return false
+            k = e
+        elif c == 40:
+            depth += 1
+        elif c == 41:
+            depth -= 1
+            if depth == 0:
+                break
+        k += 1
+    k = jsx_ws(&p, k + 1)
+    return jsx_at(&p, k) == 61 and jsx_at(&p, k + 1) == 62
 
 # The end of the JSX element at `i` ("<"), found by bytes: tags, strings, {…} nesting.
 fn jsx_skip(p: mut P, i: int) int:
@@ -1111,7 +1149,7 @@ fn jsx_skip_brace(p: mut P, i: int) int:
             if k < 0:
                 return p.n
             j = k + 2
-        elif c == 60 and (is_id_start(jsx_at(&p, j + 1)) or jsx_at(&p, j + 1) == 62) and jsx_operand_before(&p, j):
+        elif c == 60 and (is_id_start(jsx_at(&p, j + 1)) or jsx_at(&p, j + 1) == 62) and jsx_operand_before(&p, j) and not generic_at(&p, j + 1):
             j = jsx_skip(&p, j)
         else:
             j += 1

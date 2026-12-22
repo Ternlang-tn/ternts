@@ -7,6 +7,8 @@ import text from "./note.md?raw";
 import css from "./a.css?inline";
 import W from "./w?worker";
 import "./s.scss";
+// @ts-ignore
+import swapped from "swapped";
 import { useRegisterSW } from "virtual:pwa-register/react";
 const lazy = import.meta.glob("./pages/**/*.tsx");
 const eager = import.meta.glob<string>("./pages/*.tsx", { eager: true, import: "title" });
@@ -23,5 +25,5 @@ createRoot(document.getElementById("root")!).render(<App />);
   out.worker = await new Promise((r) => { const w = new W(); w.onmessage = (e: MessageEvent) => r(e.data); w.postMessage(5); });
   out.api = await (await fetch("/api/x?y=1", { method: "POST", body: "abc" })).json();
   out.re = await (await fetch("/re/z")).json();
-  out.done = true;
+  out.swapped = swapped; out.done = true;
 })().catch((e) => { out.fail = String(e); });

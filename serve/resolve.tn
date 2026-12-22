@@ -70,14 +70,19 @@ fn lookup(r: Resolver, name: str, dir: str, esm: bool) str:
     p = from_paths(r, spec, esm)
     if p != "":
         return p
+    from_pkg = package_dir(r, dir) if dir.find("/node_modules/") >= 0 else ""
+    swap = browser_map(r, from_pkg).get(spec, "")
+    if swap == EMPTY:
+        return EMPTY
+    if swap.starts_with("."):
+        return file_at(tsconfig.join_path(from_pkg, swap), esm)
+    if swap != "" and swap != spec:
+        return lookup(r, swap, dir, esm)
     pkg, sub = split_name(spec)
     d = dir
     while true:
         base = d + "/node_modules/" + pkg
         if fs.exists(base):
-            b = browser_map(r, package_dir(r, dir)).field(spec)
-            if b.is_false():
-                return EMPTY
             p = in_package(r, base, sub, esm)
             if p != "":
                 return p
@@ -246,36 +251,38 @@ fn package_dir(r: Resolver, dir: str) str:
     r.seen.put("p " + dir, d)
     return d
 
-# The package.json "browser" map ({"./node.js": "./browser.js", "fs": false}), Null without one.
-fn browser_map(r: Resolver, pkg: str) json.Value:
+# The package.json "browser" map ({"./node.js": "./browser.js", "fs": false}); false is EMPTY.
+fn browser_map(r: Resolver, pkg: str) {str: str}:
+    m: {str: str} = {}
     if pkg == "":
-        return json.Null
+        return m
     text = r.seen.get_or("b " + pkg, "\x01")
     if text == "\x01":
+        text = ""
         b = manifest(pkg).field("browser")
-        text = json.encode(b) if b.size() > 0 else ""
+        for k in b.fields():
+            text += k + "\t" + (EMPTY if is_false(b.field(k)) else b.field(k).str_or("")) + "\n"
         r.seen.put("b " + pkg, text)
-    if text == "":
-        return json.Null
-    return json.parse(text).unwrap_or(json.Null)
+    for l in text.split("\n"):
+        k = l.find("\t")
+        if k > 0 and k + 1 < len(l):
+            m[l[..k]] = l[k + 1..]
+    return m
 
 # A file its package replaces in browsers.
 fn browser_file(r: Resolver, p: str) str:
     if p.find("/node_modules/") < 0:
         return p
     pkg = package_dir(r, tsconfig.dir_of(p))
-    b = browser_map(r, pkg)
-    if b.size() == 0 or pkg == "":
+    if pkg == "":
         return p
     rel = "." + p[len(pkg)..]
-    for k in b.fields():
+    for k, t in browser_map(r, pkg):
         if k == rel or k + ".js" == rel or "./" + k == rel:
-            if is_false(b.field(k)):
+            if t == EMPTY:
                 return EMPTY
-            t = b.field(k).str_or("")
-            if t != "":
-                f = file_at(tsconfig.join_path(pkg, t), true)
-                return p if f == "" else f
+            f = file_at(tsconfig.join_path(pkg, t), true)
+            return p if f == "" else f
     return p
 
 # Is a file in a "type": "module" package (or .mjs)? Its imports of CommonJS follow Node's rules.

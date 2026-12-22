@@ -1,6 +1,7 @@
 # Statements, including the TypeScript-only ones that are removed or rewritten.
 
 fn statements(p: mut P, top: bool):
+    p.last_asi = false
     while p.tok != T_EOF and not at_op(&p, 125) and p.err == "":
         statement(&p, top)
 
@@ -54,6 +55,7 @@ fn any_statement(p: mut P, top: bool):
     if p.embedded:                               # the body of an if/else/loop/with (not a block)
         emb = true
         p.embedded = false
+        p.last_asi = false                       # (what's before it is `if (x)`, `else`, `label:`)
     if p.tok == T_OP:
         if p.op == 123:
             lb = p.loop_body and p.target < 2022 and p.mute == 0
