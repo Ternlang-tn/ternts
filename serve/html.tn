@@ -1,0 +1,105 @@
+# index.html: its module scripts become the bundle's scripts. And .env files.
+import fs
+import tsconfig
+
+struct Page:
+    html: str
+    entries: [str]          # the module scripts' src, as written
+
+fn attr(tag: str, name: str) str:
+    k = tag.find(name + "=")
+    if k < 0:
+        return ""
+    v = tag[k + len(name) + 1..]
+    if v == "":
+        return ""
+    q = v.byte(0)
+    if q != 34 and q != 39:
+        e = 0
+        while e < len(v) and v.byte(e) != 32 and v.byte(e) != 62:
+            e += 1
+        return v[..e]
+    e = 1
+    while e < len(v) and v.byte(e) != q:
+        e += 1
+    return v[1..e]
+
+# Finds <script type="module" src="local">: the first becomes `scripts`, the rest go.
+fn page(html: str, scripts: str) Page:
+    r = Page("", [])
+    last = 0
+    i = html.find("<script")
+    while i >= 0:
+        e = html.find_from(">", i)
+        close = html.find_from("</script>", i)
+        if e < 0 or close < 0:
+            break
+        tag = html[i..e]
+        src = attr(tag, "src")
+        if attr(tag, "type") == "module" and src != "" and src.find("//") < 0 and not in_comment(html, i):
+            r.html += html[last..i]
+            if len(r.entries) == 0:
+                r.html += scripts
+            r.entries.push(src)
+            last = close + 9
+        i = html.find_from("<script", close + 9)
+    r.html += html[last..]
+    return r
+
+fn in_comment(html: str, at: int) bool:
+    a = html[..at].split("<!--")
+    return len(a) > 1 and a[len(a) - 1].find("-->") < 0
+
+# KEY=value lines; a quoted value may span lines.
+fn parse_env(text: str, env: mut {str: str}):
+    i = 0
+    n = len(text)
+    while i < n:
+        e = text.find_from("\n", i)
+        if e < 0:
+            e = n
+        line = text[i..e]
+        eq = line.find("=")
+        t = line.trim()
+        if t == "" or t.starts_with("#") or eq < 0:
+            i = e + 1
+            continue
+        key = line[..eq].trim()
+        if key.starts_with("export "):
+            key = key[7..].trim()
+        j = i + eq + 1
+        while j < e and text.byte(j) == 32:
+            j += 1
+        if j < n and (text.byte(j) == 34 or text.byte(j) == 39 or text.byte(j) == 96):
+            q = text.byte(j)
+            k = j + 1
+            while k < n and text.byte(k) != q:
+                k += 1
+            v = text[j + 1..k]
+            env[key] = v.replace("\\n", "\n") if q == 34 else v
+            e = text.find_from("\n", min(k, n))
+            if e < 0:
+                e = n
+        else:
+            v = text[j..e]
+            h = v.find(" #")
+            env[key] = (v if h < 0 else v[..h]).trim()
+        i = e + 1
+
+# The nearest directory at or above `dir`, no higher than its repository, for which `has` holds.
+fn upward(dir: str, has: fn(str) bool) str:
+    d = dir
+    while true:
+        if has(d):
+            return d
+        if fs.exists(d + "/.git") or d == "/" or d == "":
+            return ""
+        d = tsconfig.dir_of(d)
+    return ""
+
+fn load_env(dir: str) {str: str}:
+    env: {str: str} = {}
+    for f in [".env", ".env.local", ".env.development", ".env.development.local"]:
+        if fs.exists(dir + "/" + f):
+            parse_env(fs.read(dir + "/" + f), &env)
+    return env

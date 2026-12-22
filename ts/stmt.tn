@@ -709,7 +709,8 @@ fn function_decl(p: mut P, is_async: bool, default_name: str, start: int) str:
         # declare in the enclosing scope (hoisted)
         declare(&p, name_pos, name_pos + len(name), hash_of(name), true)
         restore(&p, s)
-        p.locals[name] = 2
+        if not in_fn_scope(&p):                  # (var B = function () { function B() ... }: B is the variable)
+            p.locals[name] = 2
         mark_declared(&p, name)
     elif default_name != "":
         emit_pe(&p)

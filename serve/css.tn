@@ -1,0 +1,149 @@
+# CSS as a module: the text goes to __css; url(...) and @import become the bundle's dependencies.
+import json
+import ts
+
+struct Css:
+    code: str               # a CommonJS module body
+    deps: [ts.Dep]
+
+fn is_name_byte(c: int) bool:
+    return (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45 or c == 95 or c >= 128
+
+fn css_string_end(s: str, i: int) int:           # past the closing quote of the string at i
+    q = s.byte(i)
+    k = i + 1
+    while k < len(s) and s.byte(k) != q:
+        k += 2 if s.byte(k) == 92 else 1
+    return min(k + 1, len(s))
+
+# A stylesheet import's path: "x.css" is relative, "~pkg/x.css" a package's.
+fn css_spec(u: str) str:
+    if u.starts_with("~"):
+        return u[1..]
+    if u.starts_with(".") or u.starts_with("/"):
+        return u
+    return "./" + u
+
+fn is_external(u: str) bool:
+    return u == "" or u.starts_with("data:") or u.starts_with("http:") or u.starts_with("https:") or u.starts_with("//") or u.starts_with("#") or u.starts_with("/") or u.starts_with("blob:")
+
+# local: a CSS module's class-name suffix ("" for plain CSS).
+fn css_module(src: str, name: str, local: str) Css:
+    r = Css("", [])
+    parts: [str] = []                            # JS expressions that make up the text
+    names: [str] = []
+    seen: {str: bool} = {}
+    text = ""
+    i = 0
+    last = 0
+    in_value = false                             # after a declaration's ":", where "." isn't a class
+    n = len(src)
+    while i < n:
+        c = src.byte(i)
+        if c == 47 and i + 1 < n and src.byte(i + 1) == 42:
+            e = src.find_from("*/", i + 2)
+            i = n if e < 0 else e + 2
+        elif c == 34 or c == 39:
+            i = css_string_end(src, i)
+        elif c == 64 and src[i..min(i + 8, n)] == "@import ":
+            e = src.find_from(";", i)
+            if e < 0:
+                e = n
+            u = src[i + 8..e].trim()
+            media = ""
+            if u.starts_with("url("):
+                k = u.find(")")
+                media = u[max(k, 0) + 1..].trim()
+                u = u[4..max(k, 4)].trim()
+            elif u != "":
+                k = css_string_end(u, 0)
+                media = u[k..].trim()
+                u = u[..k]
+            u = unquote(u)
+            if is_external(u) or media != "":
+                i = min(e + 1, n)
+                continue
+            text += src[last..i]
+            last = min(e + 1, n)
+            i = last
+            add_css_dep(&r, css_spec(u), ts.DEP_REQUIRE)
+        elif (c == 117 or c == 85) and src[i..min(i + 4, n)].lower() == "url(" and (i == 0 or not is_name_byte(src.byte(i - 1))):
+            k = i + 4
+            while k < n and (src.byte(k) == 32 or src.byte(k) == 10):
+                k += 1
+            e = k
+            if k < n and (src.byte(k) == 34 or src.byte(k) == 39):
+                e = css_string_end(src, k)
+            e = src.find_from(")", e)
+            if e < 0:
+                e = n
+            u = unquote(src[k..e].trim())
+            if not is_external(u):
+                cut = len(u)
+                for j in 0..len(u):
+                    if u.byte(j) == 63 or u.byte(j) == 35:
+                        cut = j
+                        break
+                spec = css_spec(u[..cut])
+                add_css_dep(&r, spec, ts.DEP_URL)
+                text += src[last..i] + "url(\""
+                parts.push(json.encode(text))
+                parts.push("__url(" + json.encode(spec) + ")")
+                text = u[cut..] + "\")"
+                last = min(e + 1, n)
+            i = min(e + 1, n)
+        elif c == 123 or c == 59 or c == 125:
+            in_value = false
+            i += 1
+        elif c == 58 and local != "" and declaration_ahead(src, i):
+            in_value = true
+            i += 1
+        elif c == 46 and local != "" and not in_value and i + 1 < n and is_name_byte(src.byte(i + 1)) and not (src.byte(i + 1) >= 48 and src.byte(i + 1) <= 57):
+            e = i + 1
+            while e < n and is_name_byte(src.byte(e)):
+                e += 1
+            nm = src[i + 1..e]
+            if not (nm in seen):
+                seen[nm] = true
+                names.push(nm)
+            text += src[last..e] + local
+            last = e
+            i = e
+        else:
+            i += 1
+    text += src[last..]
+    parts.push(json.encode(text))
+    for k in 0..len(r.deps):
+        if r.deps[k].kind == ts.DEP_REQUIRE:
+            r.code += "require(" + json.encode(r.deps[k].spec) + ");"
+    r.code += "__css(" + json.encode(name) + "," + "+".join(parts) + ");"
+    if local != "":
+        r.code += "module.exports={" + ",".join(class_map(names, local)) + "};"
+    return r
+
+fn class_map(names: [str], local: str) [str]:
+    out: [str] = []
+    for x in names:
+        out.push(json.encode(x) + ":" + json.encode(x + local))
+    return out
+
+# At ":", is it a declaration's (";" or "}" comes before "{")?
+fn declaration_ahead(s: str, i: int) bool:
+    for k in i..len(s):
+        c = s.byte(k)
+        if c == 123:
+            return false
+        if c == 59 or c == 125:
+            return true
+    return true
+
+fn unquote(u: str) str:
+    if len(u) >= 2 and (u.byte(0) == 34 or u.byte(0) == 39):
+        return u[1..len(u) - 1]
+    return u
+
+fn add_css_dep(r: mut Css, spec: str, kind: int):
+    for d in r.deps:
+        if d.spec == spec and d.kind == kind:
+            return
+    r.deps.push(ts.Dep(spec, kind))

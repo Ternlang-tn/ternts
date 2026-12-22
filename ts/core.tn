@@ -659,13 +659,20 @@ fn declare(p: mut P, a: int, b: int, h: int, hoist: bool):
     start = 0
     if depth >= 0:
         start = p.sc_start[depth]
-    if p.binds[k].last_ref >= start or (hoist and depth != len(p.sc_start) - 1):
+    if (p.binds[k].last_ref >= start or (hoist and depth != len(p.sc_start) - 1)) and not hinted_at(&p, start, a, b):
         # used (and rewritten) before this declaration, or hoisted out of a block
         p.retry = true
         p.new_hints.push(Hint(start, p.src[a..b], 0, "", -1, -1))
     p.dh.push(h)
     p.da.push(a)
     p.dl.push(b - a)
+
+# Did an earlier pass already record this name's declaration for the scope at `start`?
+fn hinted_at(p: mut P, start: int, a: int, b: int) bool:
+    for x in p.hints:
+        if x.kind == 0 and x.pos == start and same_text(p.src, a, b - a, x.name):
+            return true
+    return false
 
 fn is_shadowed(p: mut P, a: int, b: int, h: int, dbase: int) bool:
     k = len(p.dh) - 1

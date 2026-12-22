@@ -1,0 +1,315 @@
+# The module graph: which files the app loads, and each one's text for the bundle. Compiled text
+# isn't kept: it's made again when a browser asks for it, so memory holds only the graph.
+import crypto
+import fs
+import json
+import ts
+import tsconfig
+
+const K_JS = 0
+const K_CSS = 1
+const K_JSON = 2
+const K_ASSET = 3           # served as it is; importing it gives its URL
+const K_RAW = 4             # "x.txt?raw": its text
+
+const NONE = -1             # an import that names no file
+const NOTHING = -2          # an import of an empty module
+
+struct Mod:
+    path: str
+    kind: int
+    user: bool              # not in node_modules: watched, and gets Fast Refresh
+    node: int               # 0 CommonJS source, 1 ES module, 2 ES module under Node's rules
+    deps: [ts.Dep]
+    to: [int]               # each dep's module, NONE or NOTHING
+    size: int
+    modified: float
+    err: str
+    files: [str]            # Sass partials it's made from
+    files_at: float         # their newest change
+
+struct Config:
+    root: str               # the app's directory
+    opts: ts.Opts           # for .ts, .tsx and .jsx files
+    res: Resolver
+    build: str              # this program's own version: a new one makes new text
+
+struct Text:
+    code: str
+    deps: [ts.Dep]
+    node: int
+    err: str
+    files: [str]            # what else it's made from (Sass partials): watched too
+
+fn kind_of(path: str, query: str) int:
+    if query == "raw":
+        return K_RAW
+    if query == "url":
+        return K_ASSET
+    for e in [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx", ".jsx"]:
+        if path.ends_with(e):
+            return K_JS
+    if path.ends_with(".css") or path.ends_with(".scss") or path.ends_with(".sass"):
+        return K_CSS
+    if path.ends_with(".json"):
+        return K_JSON
+    return K_ASSET
+
+fn is_user(path: str) bool:
+    return path.find("/node_modules/") < 0
+
+fn name_of(c: Config, path: str) str:
+    if path.starts_with(c.root + "/"):
+        return path[len(c.root) + 1..]
+    return path[1..]
+
+fn is_js_source(path: str) bool:
+    return path.ends_with(".js") or path.ends_with(".mjs") or path.ends_with(".cjs")
+
+# A file's text for the bundle, and what it loads.
+fn compile(c: Config, path: str, kind: int) Text:
+    if kind == K_ASSET:
+        return Text("", [], 1, "", [])
+    src = fs.read(path)
+    if kind == K_RAW:
+        return Text("module.exports=" + json.encode(src) + ";", [], 0, "", [])
+    if kind == K_JSON:
+        return Text("module.exports=" + (src if src.trim() != "" else "{}") + ";", [], 0, "", [])
+    if kind == K_CSS:
+        files: [str] = []
+        if path.ends_with(".sass"):
+            return Text("", [], 0, f"{name_of(c, path)}: the indented Sass syntax isn't supported yet (.scss is)", [])
+        if path.ends_with(".scss"):
+            sc = compile_scss(path, src, c.res)
+            if sc.err != "":
+                return Text("", [], 0, f"{name_of(c, path)}: {sc.err}", sc.files)
+            src = sc.css
+            files = sc.files
+        local = ""
+        if path.find(".module.") > 0:
+            local = "_" + crypto.hex(crypto.sha256(path))[..6]
+        r = css_module(src, name_of(c, path), local)
+        return Text(r.code, r.deps, 0, "", files)
+    node = 1
+    user = is_user(path)
+    js = is_js_source(path)
+    if js and not ts.is_es_module(src):
+        s = ts.scan(src, false)
+        return Text(s.code, s.deps, 0, "", [])
+    o = c.opts
+    if js:
+        o = ts.opts()
+        o.use_define = true
+        o.jsx = c.opts.jsx
+    o.esm = false
+    o.preserve = false
+    o.es2015_module = false
+    o.interop = true
+    o.per_file_module = true                     # (import() stays: ts.scan renames it)
+    o.no_emit_helpers = true
+    o.target = 0
+    o.tsx = path.ends_with(".tsx") or path.ends_with(".jsx") or (js and user)
+    o.file_name = path
+    out = ts.transpile_with(src, o, ts.empty_project(), "")
+    if out.err != "":
+        return Text("", [], 1, f"{name_of(c, path)}: {out.err}", [])
+    s = ts.scan(out.head + out.code, user)
+    if s.open_at >= 0 and user:
+        u = ts.scan(src, false).open_at          # (its place in the source, when it's there too)
+        at = f":{len(src[..u].split("\n"))}" if u >= 0 else ""
+        return Text("", s.deps, 1, f"{name_of(c, path)}{at}: a bracket here is never closed", [])
+    if s.await_at >= 0:
+        return Text("", s.deps, 1, f"{name_of(c, path)}: top-level await isn't supported yet", [])
+    code = s.code
+    for m in s.comps:
+        hooks = ",".join(m.hooks)
+        code += f"\n__refresh({json.encode(m.name)},{m.name},{json.encode(m.key)},()=>[{hooks}]);"
+    if node_esm(c.res, path):
+        node = 2
+    return Text(code, s.deps, node, "", [])
+
+struct Found:
+    text: Text
+    files: [str]            # each dep's file with its query ("" none, EMPTY nothing)
+    size: int
+    modified: float
+
+fn split_query(spec: str) (str, str):
+    k = spec.find("?")
+    if k < 0:
+        return spec, ""
+    return spec[..k], spec[k + 1..]
+
+fn find_all(c: Config, key: str) Found:
+    path, query = split_query(key)
+    st = fs.stat(path)
+    t = compile(c, path, kind_of(path, query))
+    t.code = ""
+    f = Found(t, [], st.size, st.modified)
+    dir = tsconfig.dir_of(path)
+    deps = expand(t.deps, dir)
+    f.text.deps = deps
+    for d in deps:
+        spec, q = split_query(d.spec)
+        to = resolve(c.res, spec, dir, t.node > 0)
+        if to != "" and to != EMPTY and d.kind == ts.DEP_URL and kind_of(to, "") != K_JS:
+            q = "url"
+        if q != "raw" and q != "url":
+            q = ""
+        f.files.push(to + "?" + q if q != "" and to != "" and to != EMPTY else to)
+    return f
+
+# An import() whose path is a pattern ("./locales/*.json") may load any file that fits.
+fn expand(deps: [ts.Dep], dir: str) [ts.Dep]:
+    out: [ts.Dep] = []
+    for d in deps:
+        star = d.spec.find("*")
+        if d.kind != ts.DEP_IMPORT or star < 0:
+            out.push(d)
+            continue
+        cut = star
+        while cut > 0 and d.spec.byte(cut - 1) != 47:
+            cut -= 1
+        pre = d.spec[cut..star]
+        post = d.spec[star + 1..]
+        if post.find("/") >= 0 or post.find("*") >= 0:
+            continue                             # (only a file's name may vary)
+        for name in fs.list(tsconfig.join_path(dir, d.spec[..cut])).sorted():
+            if name.starts_with(pre) and name.ends_with(post) and len(name) >= len(pre) + len(post) and not name.starts_with("."):
+                if post == "" and kind_of(name, "") == K_ASSET:
+                    continue
+                out.push(ts.Dep(d.spec[..cut] + name, ts.DEP_IMPORT))
+    return out
+
+struct Graph:
+    mods: [Mod]
+    index: {str: int}       # path (with ?raw / ?url) -> module
+
+fn module_id(g: mut Graph, key: str, fresh: mut [int]) int:
+    if key == "":
+        return NONE
+    if key == EMPTY:
+        return NOTHING
+    if key in g.index:
+        return g.index[key]
+    id = len(g.mods)
+    path, query = split_query(key)
+    g.mods.push(Mod(path, kind_of(path, query), is_user(path), 1, [], [], 0, 0.0, "", [], 0.0))
+    g.index[key] = id
+    fresh.push(id)
+    return id
+
+fn key_of(m: Mod) str:
+    if m.kind == K_RAW:
+        return m.path + "?raw"
+    if m.kind == K_ASSET and kind_of(m.path, "") != K_ASSET:
+        return m.path + "?url"
+    return m.path
+
+# Reads the modules in `todo` and everything new they load, a round at a time, each round's files
+# in parallel. Ids are given in order, so the same app always gets the same ids.
+fn read_from(g: mut Graph, c: Config, first: [int]):
+    todo = first
+    while len(todo) > 0:
+        found = [Found(Text("", [], 1, "", []), [], 0, 0.0)] * len(todo)
+        keys: [str] = []
+        for id in todo:
+            keys.push(key_of(g.mods[id]))
+        parallel for k in 0..len(keys):
+            found[k] = find_all(c, keys[k])
+        fresh: [int] = []
+        for k in 0..len(todo):
+            to: [int] = []
+            for f in found[k].files:
+                to.push(module_id(&g, f, &fresh))
+            id = todo[k]
+            g.mods[id].deps = found[k].text.deps
+            g.mods[id].to = to
+            g.mods[id].node = found[k].text.node
+            g.mods[id].err = found[k].text.err
+            g.mods[id].size = found[k].size
+            g.mods[id].modified = found[k].modified
+            g.mods[id].files = found[k].text.files
+            g.mods[id].files_at = newest(found[k].text.files)
+        todo = fresh
+
+fn newest(files: [str]) float:
+    t = 0.0
+    for f in files:
+        t = max(t, fs.stat(f).modified)
+    return t
+
+# What loading `roots` runs: them and all they require, without `not_in`'s; dependencies first.
+fn closure(g: Graph, roots: [int], not_in: [bool]) [int]:
+    seen = [false] * len(g.mods)
+    for i in 0..len(not_in):
+        if not_in[i]:
+            seen[i] = true
+    out: [int] = []
+    todo: [int] = []
+    for r in roots:
+        if r >= 0 and not seen[r]:
+            seen[r] = true
+            todo.push(r)
+    at = 0
+    while at < len(todo):
+        id = todo[at]
+        at += 1
+        out.push(id)
+        m = g.mods[id]
+        for k in 0..len(m.to):
+            t = m.to[k]
+            if t >= 0 and m.deps[k].kind == ts.DEP_REQUIRE and not seen[t]:
+                seen[t] = true
+                todo.push(t)
+    return out
+
+fn file_url(g: Graph, id: int) str:
+    p = g.mods[id].path
+    k = len(p)
+    while k > 0 and p.byte(k - 1) != 47:
+        k -= 1
+    return f"/@a/{id}/{p[k..]}"
+
+# One module as a call of the browser runtime's __def.
+fn define(g: Graph, c: Config, id: int) str:
+    m = g.mods[id]
+    if m.kind == K_ASSET:
+        return ""
+    t = compile(c, m.path, m.kind)
+    deps: [str] = []
+    for k in 0..min(len(m.to), len(m.deps)):
+        d = m.deps[k]
+        to = m.to[k]
+        v = str(to)
+        if to >= 0 and g.mods[to].kind == K_ASSET:
+            v = json.encode(file_url(g, to))
+        if d.kind == ts.DEP_URL:
+            if to >= 0 and g.mods[to].kind == K_JS:
+                v = json.encode(f"/@w/{to}/worker.js")
+            deps.push(json.encode("url " + d.spec) + ":" + v)
+        elif d.kind == ts.DEP_IMPORT:
+            deps.push(json.encode("import " + d.spec) + ":" + v)
+        else:
+            deps.push(json.encode(d.spec) + ":" + v)
+    code = t.code
+    if t.err != "":
+        code = "throw new SyntaxError(" + json.encode(t.err) + ");"
+    map = ",".join(deps)
+    return f"__def({id},{json.encode(name_of(c, m.path))},{{{map}}},function({PARAMS}){{" + code + f"\n}},{t.node});\n"
+
+const PARAMS = "module,exports,require,__import,__meta,__url,__refresh,__importDefault,__importStar,__exportStar"
+
+fn define_all(g: Graph, c: Config, ids: [int]) str:
+    parts = [""] * len(ids)
+    parallel for k in 0..len(ids):
+        parts[k] = define(g, c, ids[k])
+    return "".join(parts)
+
+# Changes when any of the modules' text would.
+fn stamp(g: Graph, c: Config, ids: [int]) str:
+    s = c.build + "\n"
+    for id in ids:
+        m = g.mods[id]
+        s += f"{id} {m.size} {m.modified} {m.files_at} {json.encode(m.to)}\n"
+    return crypto.hex(crypto.sha256(s))[..32]

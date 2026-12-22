@@ -1,0 +1,28 @@
+@use "sass:math";
+@use "sass:color";
+@use "sass:map";
+@use "lib" as l with ($gap: 4px);
+@use "lib" as *;
+// a comment with { braces }
+$sizes: 1, 2, 3;
+$theme: (primary: #ff0000, nested: (a: 1px, b: 2px));
+.a, .b { color: red; .c & { color: blue; } &.d, > .e { margin: 0 auto; } &__f { width: math.div(100%, 3); } + .g { x: y; } }
+.card { @include button(l.$brand, 1px, 2px); @include up("md") { width: 50%; .in { height: 1px; } } }
+.m { @include each-side using ($s) { margin-#{$s}: l.space(3); } }
+@each $n in $sizes { .w-#{$n} { width: $n * 10px; height: calc(100% - #{$n * 1px}); } }
+@each $k, $v in $theme { @if $k == primary { .t-#{$k} { color: $v; } } @else { .t-#{$k} { left: map.get($v, a); right: map-get($v, b); } } }
+@for $i from 1 through 3 { .p-#{$i} { padding: 0.25rem * $i; } }
+$i: 6; @while $i > 0 { .z-#{$i} { z-index: $i; } $i: $i - 2; }
+.colors { a: rgba(#000, 0.5); b: color.adjust(#fff, $alpha: -0.75); c: lighten(#336699, 20%); d: mix(#f00, #00f, 25%); e: color.scale(#336699, $lightness: 30%); f: rgba(l.$brand, .3); g: transparentize(#123456, 0.1); h: saturate(#336699, 10%); }
+.math { a: 1 + 2 * 3px; b: (10px + 5) * 2; c: 10px*2; d: -(4px); $x: 5px; e: -$x; f: 0 -#{$x}; g: 1px+2px; h: 7 % 3; i: round(2.5px); j: percentage(0.256); k: 12px/16px; l: math.max(1px, 3px); m: 1in + 96px; }
+.str { content: "a#{1 + 1}b"; a: "x" + "y"; b: unquote("q"); font: 12px/1.5 "A", sans-serif; c: if(true, 1, 2); grid-area: 1 / 2 / 3; filter: blur(2px); }
+.root { @at-root .x#{&} { a: b; } @at-root { .y { c: d; } } }
+@keyframes spin { from { transform: rotate(0deg); } 50.5% { opacity: 0.5; } to { transform: rotate(360deg); } }
+@media screen { .q { @media (max-width: 10px) { a: b; } } }
+@supports (display: grid) { .s { display: grid; } }
+.v { --x: #{$brand}; --z: $not-a-var; width: var(--x, 1px); color: RED !important; }
+.sel:not(.a, .b):hover { a: b } a { &:not(&:hover) { c: d; } &[data-x="a&b"] { e: f; } }
+@font-face { font-family: "F"; src: url("./f.woff2") format("woff2"), url(data:font/woff;base64,AA==); }
+.empty { } .null { a: null; b: 1; } .imp { margin: 0 (-$i) 0 auto; transform: translate(-50%, -#{$i + 1px}); }
+.not { @if not false and (1 < 2 or 3 == 4) { ok: yes; } @if 1px == 1 { no: 1; } @else if "a" == a { ok: two; } }
+.list { a: nth(1px 2px 3px, 2); b: length($sizes); c: join(1px 2px, 3px); d: index(a b c, b); e: type-of(1px) type-of($theme) type-of(red); }

@@ -1,0 +1,810 @@
+# SCSS to CSS: variables, nesting, &, mixins with @content, @use / @forward / @import, @if / @each /
+# @for / @while, @function, @at-root, maps, lists, arithmetic and colors (scss_value.tn).
+# What it doesn't know (@extend, the indented syntax) is an error, never silently wrong CSS.
+import fs
+import os
+import tsconfig
+
+struct Node:
+    head: str               # the text before ";" or "{"
+    block: bool
+    body: [Node]
+
+struct Proc:                # a mixin or function
+    params: str
+    body: [Node]
+    home: str               # the module it's written in, whose variables it sees
+
+struct Content:             # the block given to @include
+    some: bool
+    params: str
+    body: [Node]
+    scopes: [{str: str}]
+    home: str
+    sel: [str]
+    outer: [Content]        # (none or one) the content its own @content means
+
+struct Module:
+    vars: {str: str}
+    mixins: {str: Proc}
+    fns: {str: Proc}
+    star: [str]             # modules used `as *`
+    names: {str: str}       # namespace -> module ("sass:math" for a built-in one)
+    given: {str: str}       # @use ... with (...)
+
+struct Sass:
+    mods: {str: Module}
+    cur: str                # the module whose code is running
+    file: str               # the file being read (relative @use paths)
+    main_dir: str
+    scopes: [{str: str}]    # local variables, innermost last
+    sel: [str]              # the parent selectors
+    content: Content
+    ret: str                # @return's value
+    returned: bool
+    files: [str]            # everything read, for the watcher
+    err: str
+    depth: int
+    res: Resolver
+
+struct Buf:
+    out: str
+    decls: str              # the open rule's declarations
+
+fn new_module() Module:
+    return Module({}, {}, {}, [], {}, {})
+
+fn no_content() Content:
+    return Content(false, "", [], [], "", [], [])
+
+struct SassOut:
+    css: str
+    files: [str]
+    err: str
+
+fn compile_scss(path: str, src: str, res: Resolver) SassOut:
+    s = Sass({}, path, path, tsconfig.dir_of(path), [], [], no_content(), "", false, [], "", 0, res)
+    s.mods[path] = new_module()
+    b = Buf("", "")
+    run_file(&s, &b, path, src)
+    return SassOut(b.out, s.files, s.err)
+
+fn print_css(path: str):
+    f = real(path)
+    r = compile_scss(f, fs.read(f), resolver([]))
+    if r.err != "":
+        os.eprint(r.err)
+        os.exit(1)
+    print(r.css)
+
+fn sass_fail(s: mut Sass, msg: str):
+    if s.err == "":
+        s.err = msg
+
+fn run_file(s: mut Sass, b: mut Buf, path: str, src: str):
+    pos = 0
+    err = ""
+    nodes = parse_nodes(src, &pos, &err, true)
+    if err != "":
+        sass_fail(&s, err)
+        return
+    was = s.file
+    s.file = path
+    run_nodes(&s, &b, nodes)
+    flush(&s, &b)
+    s.file = was
+
+# ---------------------------------------------------------------- parsing
+
+# Statements until "}" (or the end, at the top).
+fn parse_nodes(src: str, pos: mut int, err: mut str, top: bool) [Node]:
+    out: [Node] = []
+    n = len(src)
+    head = ""
+    start = pos
+    paren = 0
+    while pos < n and err == "":
+        c = src.byte(pos)
+        if c == 47 and pos + 1 < n and src.byte(pos + 1) == 47 and paren == 0:
+            head += src[start..pos]
+            e = src.find_from("\n", pos)
+            pos = n if e < 0 else e
+            start = pos
+        elif c == 47 and pos + 1 < n and src.byte(pos + 1) == 42:
+            head += src[start..pos]
+            e = src.find_from("*/", pos + 2)
+            pos = n if e < 0 else e + 2
+            start = pos
+        elif c == 34 or c == 39:
+            pos = css_string_end(src, pos)
+        elif c == 35 and pos + 1 < n and src.byte(pos + 1) == 123:
+            pos = close_at(src, pos + 1) + 1
+        elif c == 40:
+            paren += 1
+            pos += 1
+        elif c == 41:
+            paren -= 1
+            pos += 1
+        elif c == 59 and paren <= 0:
+            head += src[start..pos]
+            pos += 1
+            start = pos
+            paren = 0
+            if head.trim() != "":
+                out.push(Node(head.trim(), false, []))
+            head = ""
+        elif c == 123:
+            head += src[start..pos]
+            line = line_at(src, pos)
+            pos += 1
+            body = parse_nodes(src, &pos, &err, false)
+            if err == "" and (pos > n or src.byte(pos - 1) != 125):
+                err = f"line {line}: this block is never closed"
+            out.push(Node(head.trim(), true, body))
+            head = ""
+            start = pos
+            paren = 0
+        elif c == 125:
+            head += src[start..pos]
+            if head.trim() != "":
+                out.push(Node(head.trim(), false, []))
+            if top:
+                err = f"line {line_at(src, pos)}: unexpected closing brace"
+            pos += 1
+            return out
+        else:
+            pos += 1
+    head += src[start..min(pos, n)]
+    if head.trim() != "":
+        out.push(Node(head.trim(), false, []))
+    if not top:
+        pos = n + 1
+    return out
+
+fn line_at(src: str, pos: int) int:
+    return len(src[..pos].split("\n"))
+
+# The index of the "}" that closes the "{" at i.
+fn close_at(s: str, i: int) int:
+    d = 0
+    k = i
+    while k < len(s):
+        c = s.byte(k)
+        if c == 34 or c == 39:
+            k = css_string_end(s, k)
+            continue
+        if c == 123:
+            d += 1
+        elif c == 125:
+            d -= 1
+            if d == 0:
+                return k
+        k += 1
+    return len(s) - 1
+
+# Splits at `sep` outside strings, brackets and interpolations.
+fn split_top(s: str, sep: int) [str]:
+    out: [str] = []
+    d = 0
+    last = 0
+    k = 0
+    while k < len(s):
+        c = s.byte(k)
+        if c == 34 or c == 39:
+            k = css_string_end(s, k)
+            continue
+        if c == 40 or c == 91 or c == 123:
+            d += 1
+        elif c == 41 or c == 93 or c == 125:
+            d -= 1
+        elif c == sep and d == 0:
+            out.push(s[last..k].trim())
+            last = k + 1
+        k += 1
+    if s[last..].trim() != "":
+        out.push(s[last..].trim())
+    return out
+
+fn is_word(c: int) bool:
+    return is_name_byte(c)
+
+# "@media (x)" -> "media", "(x)"
+fn at_rule(h: str) (str, str):
+    k = 1
+    while k < len(h) and is_word(h.byte(k)):
+        k += 1
+    return h[1..k], h[k..].trim()
+
+# "name(params)" or "name" -> name, params
+fn call_parts(h: str) (str, str):
+    k = h.find("(")
+    if k < 0:
+        return h.trim(), ""
+    e = len(h) - 1
+    while e > k and h.byte(e) != 41:
+        e -= 1
+    return h[..k].trim(), h[k + 1..e]
+
+fn under(name: str) str:                         # a-b and a_b are one name
+    return name.replace("_", "-")
+
+# ---------------------------------------------------------------- running
+
+fn flush(s: mut Sass, b: mut Buf):
+    if b.decls == "":
+        return
+    if len(s.sel) == 0:
+        b.out += b.decls
+    else:
+        b.out += ",".join(s.sel) + "{" + b.decls + "}\n"
+    b.decls = ""
+
+fn run_nodes(s: mut Sass, b: mut Buf, nodes: [Node]):
+    s.depth += 1
+    if s.depth > 200:
+        sass_fail(&s, "nested too deeply (a mixin or function that calls itself forever?)")
+    i = 0
+    while i < len(nodes) and s.err == "" and not s.returned:
+        n = nodes[i]
+        i += 1
+        if n.head.starts_with("$") and not n.block:
+            assign_var(&s, n.head)
+        elif n.head.starts_with("@"):
+            name, rest = at_rule(n.head)
+            if name == "if":
+                done = truthy(&s, rest)
+                if done:
+                    run_nodes(&s, &b, n.body)
+                while i < len(nodes) and nodes[i].head.starts_with("@else"):
+                    cond = nodes[i].head[5..].trim()
+                    if not done and s.err == "":
+                        done = cond == "" or truthy(&s, cond[2..].trim())
+                        if done:
+                            run_nodes(&s, &b, nodes[i].body)
+                    i += 1
+            else:
+                at(&s, &b, n, name, rest)
+        elif n.block:
+            c = colon_block(n.head)
+            if c != "":                          # font: { family: x }
+                for m in n.body:
+                    declare_css(&s, &b, c + "-" + m.head)
+            else:
+                rule(&s, &b, interpolate(&s, n.head), n.body, false)
+        else:
+            declare_css(&s, &b, n.head)
+    s.depth -= 1
+
+# "font:" before a block is a nested property, "a:hover" a selector.
+fn colon_block(h: str) str:
+    if h.ends_with(":") and not h.starts_with("&") and h.find(" ") < 0:
+        return h[..len(h) - 1]
+    return ""
+
+fn truthy(s: mut Sass, e: str) bool:
+    v = eval(&s, e)
+    return v != "false" and v != "null"
+
+fn rule(s: mut Sass, b: mut Buf, sel: str, body: [Node], at_root: bool):
+    flush(&s, &b)
+    was = s.sel
+    s.sel = selectors(sel, was, at_root)
+    s.scopes.push({})
+    run_nodes(&s, &b, body)
+    flush(&s, &b)
+    s.scopes.pop()
+    s.sel = was
+
+fn selectors(sel: str, parents: [str], at_root: bool) [str]:
+    out: [str] = []
+    kids = split_top(collapse(sel), 44)
+    if len(parents) == 0:
+        return kids
+    for p in parents:
+        for c in kids:
+            if has_amp(c):
+                out.push(replace_amp(c, p))
+            elif at_root:
+                if not (c in out):
+                    out.push(c)
+            else:
+                out.push(p + " " + c)
+    return out
+
+fn collapse(s: str) str:
+    o = ""
+    sp = false
+    k = 0
+    while k < len(s):
+        c = s.byte(k)
+        if c == 34 or c == 39:
+            e = css_string_end(s, k)
+            o += (" " if sp and o != "" else "") + s[k..e]
+            sp = false
+            k = e
+            continue
+        if c == 32 or c == 10 or c == 9 or c == 13:
+            sp = true
+        else:
+            if sp and o != "":
+                o += " "
+            sp = false
+            o += s[k..k + 1]
+        k += 1
+    return o
+
+fn has_amp(c: str) bool:
+    k = 0
+    while k < len(c):
+        if c.byte(k) == 34 or c.byte(k) == 39:
+            k = css_string_end(c, k)
+            continue
+        if c.byte(k) == 38:
+            return true
+        k += 1
+    return false
+
+fn replace_amp(c: str, p: str) str:
+    o = ""
+    k = 0
+    while k < len(c):
+        if c.byte(k) == 34 or c.byte(k) == 39:
+            e = css_string_end(c, k)
+            o += c[k..e]
+            k = e
+            continue
+        o += p if c.byte(k) == 38 else c[k..k + 1]
+        k += 1
+    return o
+
+fn declare_css(s: mut Sass, b: mut Buf, h: str):
+    # the property's ":" (an interpolation may come first: #{$side}: 1px)
+    k = 0
+    while k < len(h) and h.byte(k) != 58:
+        if h.byte(k) == 35 and k + 1 < len(h) and h.byte(k + 1) == 123:
+            k = close_at(h, k + 1)
+        k += 1
+    if k >= len(h):
+        sass_fail(&s, f"expected a declaration, found `{h}`")
+        return
+    prop = interpolate(&s, h[..k]).trim()
+    v = h[k + 1..].trim()
+    if prop.starts_with("--"):
+        b.decls += prop + ":" + interpolate(&s, v) + ";"
+        return
+    v = eval_css(&s, v)
+    if v != "" and v != "null":
+        b.decls += prop + ":" + v + ";"
+
+fn assign_var(s: mut Sass, h: str):
+    k = h.find(":")
+    if k < 0:
+        sass_fail(&s, f"expected `:` in `{h}`")
+        return
+    name = under(h[1..k].trim())
+    v = h[k + 1..].trim()
+    dflt = false
+    global = false
+    while v.ends_with("!default") or v.ends_with("!global"):
+        if v.ends_with("!default"):
+            dflt = true
+            v = v[..len(v) - 8].trim()
+        else:
+            global = true
+            v = v[..len(v) - 7].trim()
+    if dflt:
+        if name in s.mods[s.cur].given:
+            s.mods[s.cur].vars[name] = s.mods[s.cur].given[name]
+            return
+        old = find_var(&s, name)
+        if old != "\x00" and old != "null":
+            return
+    x = eval(&s, v)
+    if not global:
+        j = len(s.scopes) - 1
+        while j >= 0:
+            if name in s.scopes[j]:
+                s.scopes[j][name] = x
+                return
+            j -= 1
+        if len(s.scopes) > 0:
+            s.scopes[len(s.scopes) - 1][name] = x
+            return
+    s.mods[s.cur].vars[name] = x
+
+# A variable's value, or "\x00".
+fn find_var(s: mut Sass, name: str) str:
+    j = len(s.scopes) - 1
+    while j >= 0:
+        if name in s.scopes[j]:
+            return s.scopes[j][name]
+        j -= 1
+    m = s.mods[s.cur]
+    if name in m.vars:
+        return m.vars[name]
+    for u in m.star:
+        if name in s.mods[u].vars:
+            return s.mods[u].vars[name]
+    return "\x00"
+
+fn none_proc() Proc:
+    return Proc("\x00", [], "")
+
+# kind 0: a mixin, 1: a function. "ns.name" looks in the module used as ns.
+fn find_proc(s: mut Sass, name: str, kind: int) Proc:
+    m = s.mods[s.cur]
+    nm = under(name)
+    k = name.find(".")
+    if k > 0:
+        ns = name[..k]
+        if not (ns in m.names) or not (m.names[ns] in s.mods):
+            return none_proc()
+        m = s.mods[m.names[ns]]
+        nm = under(name[k + 1..])
+    t = m.mixins if kind == 0 else m.fns
+    if nm in t:
+        return t[nm]
+    for u in m.star:
+        t2 = s.mods[u].mixins if kind == 0 else s.mods[u].fns
+        if nm in t2:
+            return t2[nm]
+    return none_proc()
+
+# Binds arguments ("a, $x: b, $list...") to parameters ("$a, $x: 1, $rest...").
+fn bind_args(s: mut Sass, params: str, args: str) {str: str}:
+    out: {str: str} = {}
+    pos: [str] = []
+    named: {str: str} = {}
+    for a in split_top(args, 44):
+        k = a.find(":")
+        if a.starts_with("$") and k > 0 and split_top(a, 58)[0] == a[..k].trim():
+            named[under(a[1..k].trim())] = eval(&s, a[k + 1..])
+        elif a.ends_with("..."):
+            for x in list_items(eval(&s, a[..len(a) - 3])):
+                pos.push(x)
+        else:
+            pos.push(eval(&s, a))
+    for i, p in split_top(params, 44):
+        if p.ends_with("..."):
+            out[under(p[1..len(p) - 3])] = ", ".join(pos[min(i, len(pos))..])
+            break
+        k = p.find(":")
+        name = under((p[1..k] if k > 0 else p[1..]).trim())
+        if i < len(pos):
+            out[name] = pos[i]
+        elif name in named:
+            out[name] = named[name]
+        elif k > 0:
+            s.scopes.push(out)
+            out[name] = eval(&s, p[k + 1..])
+            s.scopes.pop()
+        else:
+            sass_fail(&s, f"missing argument ${name}")
+    return out
+
+fn call_fn(s: mut Sass, f: Proc, args: str) str:
+    scope = bind_args(&s, f.params, args)
+    was = s.scopes
+    cur = s.cur
+    s.scopes = [scope]
+    s.cur = f.home
+    b = Buf("", "")
+    run_nodes(&s, &b, f.body)
+    s.scopes = was
+    s.cur = cur
+    v = s.ret
+    if not s.returned:
+        sass_fail(&s, "a function ended without @return")
+    s.returned = false
+    s.ret = ""
+    return v
+
+fn at(s: mut Sass, b: mut Buf, n: Node, name: str, rest: str):
+    if name == "use" or name == "forward":
+        use(&s, &b, rest, name == "forward")
+    elif name == "import":
+        for part in split_top(rest, 44):
+            u = unquote(part)
+            if part.starts_with("url(") or u.starts_with("http") or u.starts_with("//") or u.ends_with(".css"):
+                b.out += "@import " + part + ";\n"
+                continue
+            f = sass_file(&s, u)
+            if f == "":
+                sass_fail(&s, f"can't find \"{u}\"")
+                return
+            flush(&s, &b)
+            s.files.push(f)
+            run_file(&s, &b, f, load_text(&s, f))
+    elif name == "mixin" or name == "function":
+        nm, ps = call_parts(rest)
+        p = Proc(ps, n.body, s.cur)
+        if name == "mixin":
+            s.mods[s.cur].mixins[under(nm)] = p
+        else:
+            s.mods[s.cur].fns[under(nm)] = p
+    elif name == "return":
+        v = eval(&s, rest)
+        s.ret = v
+        s.returned = true
+    elif name == "include":
+        include(&s, &b, n, rest)
+    elif name == "content":
+        c = s.content
+        if not c.some:
+            return
+        nm, args = call_parts(rest)
+        scope = bind_args(&s, c.params, args)
+        was = s.scopes
+        cur = s.cur
+        s.scopes = c.scopes
+        s.scopes.push(scope)
+        s.cur = c.home
+        s.content = c.outer[0] if len(c.outer) > 0 else no_content()
+        run_nodes(&s, &b, c.body)
+        s.content = c
+        s.scopes = was
+        s.cur = cur
+    elif name == "each":
+        k = rest.find(" in ")
+        names = split_top(rest[..max(k, 0)], 44)
+        for item in list_items(eval(&s, rest[k + 4..])):
+            if s.err != "" or s.returned:
+                break
+            if len(names) == 1:
+                set_local(&s, names[0], item)
+            else:
+                parts = pair_items(item)
+                for j, nm in names:
+                    set_local(&s, nm, parts[j] if j < len(parts) else "null")
+            run_nodes(&s, &b, n.body)
+    elif name == "for":
+        w = rest.split(" from ")
+        incl = rest.find(" through ") >= 0
+        ends = w[1].split(" through " if incl else " to ") if len(w) == 2 else ["", ""]
+        if len(ends) != 2:
+            sass_fail(&s, "expected `@for $i from a through b`")
+            return
+        x = int(num(eval(&s, ends[0])).v)
+        y = int(num(eval(&s, ends[1])).v)
+        step = 1 if y >= x else -1
+        if incl:
+            y += step
+        while x != y and s.err == "" and not s.returned:
+            set_local(&s, w[0].trim(), str(x))
+            run_nodes(&s, &b, n.body)
+            x += step
+    elif name == "while":
+        turns = 0
+        while s.err == "" and not s.returned and truthy(&s, rest):
+            run_nodes(&s, &b, n.body)
+            turns += 1
+            if turns > 100000:
+                sass_fail(&s, "@while never ends")
+    elif name == "at-root":
+        if rest.starts_with("("):
+            sass_fail(&s, "@at-root (with/without) isn't supported")
+        elif rest == "":
+            flush(&s, &b)
+            was = s.sel
+            s.sel = []
+            run_nodes(&s, &b, n.body)
+            s.sel = was
+        else:
+            rule(&s, &b, interpolate(&s, rest), n.body, true)
+    elif name == "extend":
+        sass_fail(&s, "@extend isn't supported yet")
+    elif name == "error":
+        sass_fail(&s, unquote(eval(&s, rest)))
+    elif name == "warn" or name == "debug" or name == "charset":
+        pass
+    else:
+        css_at(&s, &b, n, name, rest)
+
+fn set_local(s: mut Sass, name: str, v: str):
+    if len(s.scopes) == 0:
+        s.mods[s.cur].vars[under(name[1..])] = v
+    else:
+        s.scopes[len(s.scopes) - 1][under(name[1..])] = v
+
+# @media, @supports, @keyframes, @font-face ...: CSS's own.
+fn css_at(s: mut Sass, b: mut Buf, n: Node, name: str, rest: str):
+    head = "@" + name
+    r = at_params(&s, rest) if name == "media" or name == "container" or name == "supports" else interpolate(&s, rest)
+    if r != "":
+        head += " " + collapse(r)
+    flush(&s, &b)
+    if not n.block:
+        b.out += head + ";\n"
+        return
+    was = s.sel
+    if name.ends_with("keyframes") or name == "font-face" or name == "page" or name == "property" or name == "counter-style":
+        s.sel = []
+    inner = Buf("", "")
+    s.scopes.push({})
+    run_nodes(&s, &inner, n.body)
+    flush(&s, &inner)
+    s.scopes.pop()
+    s.sel = was
+    if inner.out != "" or name == "layer":
+        b.out += head + "{" + inner.out + "}\n"
+
+# Media queries: interpolation, and values in (feature: value).
+fn at_params(s: mut Sass, r: str) str:
+    t = interpolate(&s, r)
+    if t.find("$") < 0:
+        return t
+    o = ""
+    k = 0
+    while k < len(t):
+        if t.byte(k) == 58 or t.byte(k) == 60 or t.byte(k) == 62:
+            j = k + 1
+            if j < len(t) and t.byte(j) == 61:
+                j += 1
+            e = j
+            d = 0
+            while e < len(t) and (d > 0 or t.byte(e) != 41):
+                if t.byte(e) == 40:
+                    d += 1
+                elif t.byte(e) == 41:
+                    d -= 1
+                e += 1
+            o += t[k..j] + " " + eval(&s, t[j..e])
+            k = e
+        elif t.byte(k) == 36:
+            e = k + 1
+            while e < len(t) and is_word(t.byte(e)):
+                e += 1
+            o += eval(&s, t[k..e])
+            k = e
+        else:
+            o += t[k..k + 1]
+            k += 1
+    return o
+
+fn include(s: mut Sass, b: mut Buf, n: Node, rest: str):
+    head = rest
+    using = ""
+    u = rest.find(" using ")
+    if u > 0:
+        nm0, ps = call_parts(rest[u + 7..])
+        using = ps
+        head = rest[..u]
+    nm, args = call_parts(head)
+    m = find_proc(&s, nm, 0)
+    if m.params == "\x00":
+        sass_fail(&s, f"there's no mixin `{nm}`")
+        return
+    scope = bind_args(&s, m.params, args)
+    outer = s.content
+    keep: [Content] = []
+    if outer.some:
+        keep.push(outer)
+    was = s.scopes
+    cur = s.cur
+    s.content = Content(n.block, using, n.body, was, cur, s.sel, keep)
+    s.scopes = [scope]
+    s.cur = m.home
+    run_nodes(&s, &b, m.body)
+    s.scopes = was
+    s.cur = cur
+    s.content = outer
+
+fn load_text(s: mut Sass, f: str) str:
+    text = fs.read(f)
+    dir = tsconfig.dir_of(f)
+    if dir == s.main_dir or text.find("url(") < 0:
+        return text
+    # url()s in a partial are relative to it, not to the file that uses it
+    o = ""
+    last = 0
+    k = text.find("url(")
+    while k >= 0:
+        e = text.find_from(")", k)
+        if e < 0:
+            break
+        u = unquote(text[k + 4..e].trim())
+        if not is_external(u) and u.find("$") < 0 and u.find("#{") < 0:
+            o += text[last..k] + "url(\"" + relative(s.main_dir, tsconfig.join_path(dir, u)) + "\")"
+            last = e + 1
+        k = text.find_from("url(", e)
+    return o + text[last..]
+
+fn relative(base: str, to: str) str:
+    a = base.split("/")
+    b = to.split("/")
+    k = 0
+    while k < len(a) and k < len(b) and a[k] == b[k]:
+        k += 1
+    up = "../" * (len(a) - k)
+    return (up if up != "" else "./") + "/".join(b[k..])
+
+fn sass_file(s: mut Sass, u: str) str:
+    spec = u[1..] if u.starts_with("~") else u
+    p = sass_at(tsconfig.join_path(tsconfig.dir_of(s.file), spec))
+    if p != "" or spec.starts_with("."):
+        return p
+    d = tsconfig.dir_of(s.file)
+    while d != "/":
+        p = sass_at(d + "/node_modules/" + spec)
+        if p != "":
+            return p
+        d = tsconfig.dir_of(d)
+    return sass_at(resolve(s.res, spec, tsconfig.dir_of(s.file), true))
+
+fn sass_at(p: str) str:
+    if p == "" or p == EMPTY:
+        return ""
+    dir = tsconfig.dir_of(p)
+    base = p[len(dir) + 1..] if dir != "/" else p[1..]
+    if (p.ends_with(".scss") or p.ends_with(".css")) and is_file(p):
+        return p
+    for c in [dir + "/" + base + ".scss", dir + "/_" + base + ".scss", dir + "/_" + base, dir + "/" + base + ".css", p + "/_index.scss", p + "/index.scss"]:
+        if is_file(c):
+            return c
+    return ""
+
+# @use "x" as y with ($a: 1)   and   @forward "x"
+fn use(s: mut Sass, b: mut Buf, rest: str, forward: bool):
+    e = css_string_end(rest, 0)
+    u = unquote(rest[..e])
+    tail = rest[e..].trim()
+    given: {str: str} = {}
+    w = tail.find("with")
+    if w >= 0:
+        nm, args = call_parts(tail[w..])
+        for a in split_top(args, 44):
+            k = a.find(":")
+            v = a[k + 1..].trim()
+            if v.ends_with("!default"):
+                v = v[..len(v) - 8]
+            given[under(a[1..max(k, 1)].trim())] = eval(&s, v)
+        tail = tail[..w].trim()
+    ns = u
+    for part in u.split("/"):
+        ns = part
+    if ns.starts_with("sass:"):
+        ns = ns[5..]
+    if ns.starts_with("_"):
+        ns = ns[1..]
+    if ns.find(".") > 0:
+        ns = ns[..ns.find(".")]
+    if tail.starts_with("as "):
+        ns = tail[3..].trim()
+    if u.starts_with("sass:"):
+        if ns != "*":
+            s.mods[s.cur].names[ns] = u
+        return
+    f = sass_file(&s, u)
+    if f == "":
+        sass_fail(&s, f"can't find \"{u}\"")
+        return
+    if not (f in s.mods):
+        s.files.push(f)
+        m = new_module()
+        m.given = given
+        s.mods[f] = m
+        cur = s.cur
+        scopes = s.scopes
+        sel = s.sel
+        s.cur = f
+        s.scopes = []
+        s.sel = []
+        run_file(&s, &b, f, load_text(&s, f))
+        s.cur = cur
+        s.scopes = scopes
+        s.sel = sel
+    if forward:
+        if tail.starts_with("show") or tail.starts_with("hide") or tail.starts_with("as "):
+            sass_fail(&s, "@forward with show, hide or as isn't supported yet")
+            return
+        m = s.mods[f]
+        for k, v in m.vars:
+            s.mods[s.cur].vars[k] = v
+        for k, v in m.mixins:
+            s.mods[s.cur].mixins[k] = v
+        for k, v in m.fns:
+            s.mods[s.cur].fns[k] = v
+    elif ns == "*":
+        s.mods[s.cur].star.push(f)
+    else:
+        s.mods[s.cur].names[ns] = f

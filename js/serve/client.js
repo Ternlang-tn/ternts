@@ -1,0 +1,222 @@
+// The browser side of `ternts serve`: module functions registered by the server's bundles run
+// on first require; changed modules are replaced over a WebSocket (React Fast Refresh).
+// The server puts react-refresh's runtime (self.__RT) and self.__ternts = { env, worker } first.
+(() => {
+  'use strict';
+  const { env, worker } = self.__ternts;
+  const RT = self.__RT;
+  const defs = new Map();        // id -> { deps, fn, nodeEsm, name }
+  const mods = new Map();        // id -> { id, exports, parents, hot, done, stars }
+  const byExports = new WeakMap();
+  const stars = new WeakMap();
+  const has = Object.prototype.hasOwnProperty;
+
+  if (RT && !worker) RT.injectIntoGlobalHook(self);
+  if (!self.global) self.global = self;
+
+  // ---- TypeScript's module helpers
+  function bind(to, from, k, as = k) {
+    Object.defineProperty(to, as, { enumerable: true, configurable: true, get: () => from[k] });
+  }
+  function star(mod, node) {
+    if (mod && mod.__esModule && !node) return mod;
+    const obj = mod !== null && (typeof mod === 'object' || typeof mod === 'function');
+    const seen = obj && !node && stars.get(mod);
+    if (seen) return seen;
+    const r = {};
+    if (obj) for (const k of Object.getOwnPropertyNames(mod)) if (k !== 'default' && !(typeof mod === 'function' && (k === 'arguments' || k === 'caller'))) bind(r, mod, k);
+    r.default = mod;
+    if (obj && !node) stars.set(mod, r);
+    return r;
+  }
+  function exportStar(from, to) {
+    const copy = () => { for (const k in from) if (k !== 'default' && !has.call(to, k)) bind(to, from, k); };
+    copy();
+    const m = from && typeof from === 'object' && byExports.get(from);
+    if (m && !m.done) m.stars.push(copy);          // a cycle: its later exports too
+  }
+  self.__decorate = function (ds, target, key, desc) {
+    const c = arguments.length;
+    let r = c < 3 ? target : desc === null ? Object.getOwnPropertyDescriptor(target, key) : desc;
+    for (let i = ds.length - 1; i >= 0; i--) if (ds[i]) r = (c < 3 ? ds[i](r) : desc === undefined ? ds[i](target, key) : ds[i](target, key, r)) || r;
+    if (c > 2 && r) Object.defineProperty(target, key, r);
+    return r;
+  };
+  self.__param = (i, d) => (t, k) => d(t, k, i);
+  self.__metadata = (k, v) => (typeof Reflect === 'object' && typeof Reflect.metadata === 'function' ? Reflect.metadata(k, v) : undefined);
+
+  // An empty module: whatever is imported from it is a function that does nothing.
+  const nothing = new Proxy({ __esModule: true }, { get: (t, k) => (k === '__esModule' ? true : typeof k === 'symbol' || k === 'then' ? undefined : noop) });
+  const noop = () => noop;
+
+  // ---- modules
+  self.__def = (id, name, deps, fn, nodeEsm) => { defs.set(id, { name, deps, fn, nodeEsm }); };
+
+  function load(id, parent) {
+    let m = mods.get(id);
+    if (m) { if (parent !== undefined) m.parents.add(parent); return m.exports; }
+    const d = defs.get(id);
+    if (!d) throw new Error(`module ${id} isn't loaded`);
+    m = { id, exports: {}, parents: new Set(parent === undefined ? [] : [parent]), hot: null, done: false, stars: [] };
+    mods.set(id, m);
+    byExports.set(m.exports, m);
+    const need = (spec) => {
+      const to = d.deps[spec];
+      if (typeof to === 'string') return to;       // an asset: its URL
+      if (to === -2) return nothing;
+      if (to === undefined || to === -1) throw new Error(`Can't find "${spec}", imported by ${d.name}`);
+      return load(to, id);
+    };
+    const imp = (spec) => {
+      const to = d.deps['import ' + spec];
+      if (typeof to === 'string') return Promise.resolve({ default: to });
+      if (to === -2) return Promise.resolve(nothing);
+      if (to === undefined) return import(/* @vite-ignore */ spec);
+      if (to === -1) return Promise.reject(new Error(`Can't find "${spec}", imported by ${d.name}`));
+      return (defs.has(to) ? Promise.resolve() : chunk(to)).then(() => star(load(to, id), needsNode(d, to)));
+    };
+    const node = (x) => d.nodeEsm && x && x.__esModule && byExports.get(x) && !isEsm(byExports.get(x).id);
+    const meta = { env, url: new URL('/' + d.name, self.location.href).href, hot: hot(m) };
+    const refresh = (n, type, key, hooks) => {
+      if (!RT || !type || (typeof type !== 'function' && typeof type !== 'object')) return;
+      if (/^[A-Z]/.test(n) && RT.isLikelyComponentType(type)) RT.register(type, `${id} ${n}`);
+      if (key && (typeof type === 'function' || type.$$typeof)) RT.setSignature(type, key, false, hooks);
+    };
+    try {
+      d.fn.call(m.exports, m, m.exports, need, imp, meta, (spec) => d.deps['url ' + spec], refresh,
+        (x) => (x && x.__esModule && !node(x) ? x : { default: x }), (x) => star(x, node(x)), exportStar);
+    } catch (e) {
+      mods.delete(id);
+      throw e;
+    }
+    m.done = true;
+    if (m.exports !== null && (typeof m.exports === 'object' || typeof m.exports === 'function')) byExports.set(m.exports, m);
+    for (const f of m.stars) f();
+    if (RT && !worker && !/node_modules/.test(d.name)) registerExports(m);
+    return m.exports;
+  }
+  const isEsm = (id) => defs.get(id).nodeEsm !== 0;  // (0: CommonJS source, 1: ES module, 2: Node's rules)
+  const needsNode = (d, to) => d.nodeEsm === 2 && defs.get(to) && !isEsm(to);
+  self.__start = (ids) => { try { for (const id of ids) load(id); } catch (e) { overlay(e); throw e; } };
+
+  const chunks = new Map();
+  function chunk(id) {
+    if (!chunks.has(id)) chunks.set(id, script(`/@c/${id}`).catch((e) => { chunks.delete(id); throw e; }));
+    return chunks.get(id);
+  }
+  function script(src) {
+    if (worker) return fetch(src).then((r) => r.text()).then((t) => { (0, eval)(t + `\n//# sourceURL=${src}`); });
+    return new Promise((ok, fail) => {
+      const s = document.createElement('script');
+      s.src = src;
+      s.onload = () => { s.remove(); ok(); };
+      s.onerror = () => fail(new Error(`can't load ${src}`));
+      document.head.append(s);
+    });
+  }
+
+  // ---- CSS
+  self.__css = (name, text) => {
+    if (worker) return;
+    let el = document.querySelector(`style[data-ternts=${JSON.stringify(name)}]`);
+    if (!el) {
+      el = document.createElement('style');
+      el.dataset.ternts = name;
+      document.head.append(el);
+    }
+    el.textContent = text;
+  };
+
+  // ---- hot updates
+  function hot(m) {
+    const h = (m.hot = { self: false, on: [], dispose: [], data: {} });
+    return {
+      get data() { return h.data; },
+      accept(a, b) {
+        if (a === undefined || typeof a === 'function') { h.self = true; if (a) h.on.push(a); }
+        else if (b) h.self = false;
+      },
+      dispose(f) { h.dispose.push(f); },
+      prune() {}, on() {}, off() {}, send() {}, decline() {},
+      invalidate() { self.location.reload(); },
+    };
+  }
+  function exportsOf(m) {
+    const x = m.exports, r = [];
+    if (!x || typeof x !== 'object') return r;
+    for (const k of Object.keys(x)) if (k !== '__esModule') r.push([k, x[k]]);
+    return r;
+  }
+  function registerExports(m) {
+    let list;
+    try { list = exportsOf(m); } catch { return; }
+    for (const [k, v] of list) if (v && RT.isLikelyComponentType(v)) RT.register(v, `${m.id} export ${k}`);
+  }
+  const isBoundary = (m) => {
+    const list = RT ? exportsOf(m) : [];
+    return list.length > 0 && list.every(([, v]) => RT.isLikelyComponentType(v));
+  };
+  const accepts = (m) => m.hot.self || /\.(css|scss|sass)$/.test(defs.get(m.id).name) && !/\.module\./.test(defs.get(m.id).name) || isBoundary(m);
+
+  function apply(ids) {
+    const out = new Set(), redo = [];
+    const todo = ids.filter((id) => mods.has(id));
+    while (todo.length) {
+      const id = todo.shift();
+      if (out.has(id)) continue;
+      out.add(id);
+      const m = mods.get(id);
+      if (accepts(m)) { redo.push(m); continue; }
+      const parents = [...m.parents].filter((p) => mods.has(p));
+      if (!parents.length) return self.location.reload();
+      todo.push(...parents);
+    }
+    const old = new Map();
+    for (const id of out) {
+      const m = mods.get(id);
+      for (const f of m.hot.dispose) f(m.hot.data);
+      old.set(id, m);
+      mods.delete(id);
+    }
+    for (const m of redo) {
+      const wasBoundary = !m.hot.self && isBoundary(m);
+      load(m.id);
+      const now = mods.get(m.id);
+      for (const p of m.parents) now.parents.add(p);
+      for (const f of m.hot.on) f(now.exports);
+      if (wasBoundary && !isBoundary(now)) return self.location.reload();
+    }
+    for (const [id, m] of old) if (mods.has(id)) for (const p of m.parents) mods.get(id).parents.add(p);
+    if (RT) RT.performReactRefresh();
+  }
+
+  function overlay(e) {
+    if (worker) return;
+    document.getElementById('ternts-error')?.remove();
+    if (!e) return;
+    const el = document.createElement('pre');
+    el.id = 'ternts-error';
+    el.style.cssText = 'position:fixed;inset:0;margin:0;padding:32px;z-index:2147483647;background:#181818f2;color:#ff8080;font:14px/1.5 ui-monospace,monospace;white-space:pre-wrap;overflow:auto';
+    el.textContent = e.stack && String(e.stack).includes(e.message) ? e.stack : String(e.message || e);
+    el.onclick = () => el.remove();
+    (document.body || document.documentElement).append(el);
+  }
+
+  if (worker) return;
+  self.addEventListener('error', (ev) => { if (ev.error instanceof SyntaxError) overlay(ev.error); });
+  let queue = Promise.resolve();
+  function connect(again) {
+    const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/@ws`);
+    ws.onopen = () => { if (again) location.reload(); };
+    ws.onmessage = (ev) => {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === 'reload') location.reload();
+      else if (msg.type === 'error') overlay(new Error(msg.message));
+      else if (msg.type === 'update') {
+        queue = queue.then(() => script(`/@u/${msg.ids.join(',')}?v=${msg.version}`)).then(() => { overlay(null); apply(msg.changed); }).catch(overlay);
+      }
+    };
+    ws.onclose = () => setTimeout(() => connect(true), 500);
+  }
+  connect(false);
+})();

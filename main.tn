@@ -4,17 +4,26 @@
 #   ternts IN.ts [OUT.js] | --outdir DIR FILE... | --bench N FILE...
 #   ternts build [SRC OUT] [-p tsconfig.json] [--no-spec] [--force] [--watch]
 #   ternts dev [SRC OUT] [--warm] [-- CMD...]
+#   ternts serve [DIR] [--port N] [--host H]      a development server for browser apps (serve/)
 #   ternts --serve [-p tsconfig.json]
 import cli
 import dev
 import fs
 import os
+import serve
 import task
 import time
 import ts
 import tsconfig
 
 fn main():
+    argv = os.args()
+    if len(argv) > 1 and argv[1] == "serve":
+        serve.run(serve_options(argv))
+        return
+    if len(argv) == 3 and argv[1] == "--scss":   # (tests/scss.mjs compares it with dart-sass)
+        serve.print_css(argv[2])
+        return
     a = cli.parse(os.args())
     if not cli.is_async(a):
         cli.run(a)
@@ -29,7 +38,7 @@ fn main():
                 os.eprint("ternts: " + c.err)
                 os.exit(1)
             o = tsconfig.options(c, o, a.jsx_given)
-        serve(o)
+        answer(o)
         return
     p = cli.project(a)
     if rest[0] == "dev":
@@ -37,9 +46,24 @@ fn main():
         return
     watch(p.src, p.out, p.o, cli.has(rest, "--no-spec"), [], false)
 
+fn serve_options(argv: [str]) serve.Options:
+    o = serve.Options(".", 5173, "127.0.0.1")
+    k = 2
+    while k < len(argv):
+        if argv[k] == "--port" and k + 1 < len(argv):
+            o.port = argv[k + 1].to_int(5173)
+            k += 1
+        elif argv[k] == "--host" and k + 1 < len(argv):
+            o.host = argv[k + 1]
+            k += 1
+        else:
+            o.dir = argv[k]
+        k += 1
+    return o
+
 # Requests on stdin, replies on stdout, until stdin closes. The body is read by exact length
 # because a read of "up to n bytes" waits for all n on a pipe.
-fn serve(base: ts.Opts):
+fn answer(base: ts.Opts):
     inp = fs.open("/dev/stdin")
     while true:
         line = inp.read_line()

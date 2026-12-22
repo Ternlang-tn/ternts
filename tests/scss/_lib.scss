@@ -1,0 +1,8 @@
+$brand: #336699 !default;
+$gap: 8px !default;
+$breakpoints: ("sm": 480px, "md": 768px, "lg": 1024px);
+@function space($n) { @return $n * $gap; }
+@function lookup($k) { @if map-has-key($breakpoints, $k) { @return map-get($breakpoints, $k); } @return null; }
+@mixin up($k) { @media (min-width: lookup($k)) { @content; } }
+@mixin button($bg: $brand, $pad...) { background: $bg; padding: $pad; &:hover { background: darken($bg, 10%); } }
+@mixin each-side { @each $s in top, right, bottom, left { &-#{$s} { @content($s); } } }

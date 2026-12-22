@@ -1,0 +1,866 @@
+# SassScript expressions. A value is its CSS text: "1.5rem", "#fff", "a, b", "(k: v, l: w)".
+import fmt
+import math
+
+struct Num:
+    ok: bool
+    v: float
+    unit: str
+
+struct Val:
+    t: str
+    calc: bool              # computed (a variable, call or parenthesis): "/" after it divides
+
+struct Ex:
+    s: str
+    k: int
+
+struct Color:
+    ok: bool
+    r, g, b: float          # 0 .. 255
+    a: float
+
+fn num(t: str) Num:
+    k = 0
+    n = len(t)
+    if k < n and (t.byte(k) == 45 or t.byte(k) == 43):
+        k += 1
+    d = k
+    while k < n and ((t.byte(k) >= 48 and t.byte(k) <= 57) or t.byte(k) == 46):
+        k += 1
+    if k == d or (k == d + 1 and t.byte(d) == 46):
+        return Num(false, 0.0, "")
+    unit = t[k..]
+    for i in 0..len(unit):
+        c = unit.byte(i)
+        if not ((c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 37):
+            return Num(false, 0.0, "")
+    text = t[..k]
+    if text.starts_with("+"):
+        text = text[1..]
+    return Num(true, text.to_float(0.0), unit)
+
+fn show(v: float, unit: str) str:
+    s = fmt.fixed(v, 10)
+    while s.ends_with("0"):
+        s = s[..len(s) - 1]
+    if s.ends_with("."):
+        s = s[..len(s) - 1]
+    if s == "-0":
+        s = "0"
+    return s + unit
+
+fn to_unit(n: Num, unit: str) Num:               # in another unit, when they convert
+    if n.unit == unit or n.unit == "" or unit == "":
+        return Num(true, n.v, unit if unit != "" else n.unit)
+    size = {"px": 1.0, "in": 96.0, "cm": 96.0 / 2.54, "mm": 96.0 / 25.4, "pt": 96.0 / 72.0, "pc": 16.0}
+    if n.unit in size and unit in size:
+        return Num(true, n.v * size[n.unit] / size[unit], unit)
+    span = {"s": 1000.0, "ms": 1.0}
+    if n.unit in span and unit in span:
+        return Num(true, n.v * span[n.unit] / span[unit], unit)
+    return Num(false, 0.0, "")
+
+# ---------------------------------------------------------------- text with #{...}
+
+fn interpolate(s: mut Sass, t: str) str:
+    if t.find("#{") < 0:
+        return t
+    o = ""
+    last = 0
+    k = 0
+    while k + 1 < len(t):
+        if t.byte(k) == 35 and t.byte(k + 1) == 123:
+            e = close_at(t, k + 1)
+            o += t[last..k] + unquote(eval(&s, t[k + 2..e]))
+            last = e + 1
+            k = e
+        k += 1
+    return o + t[last..]
+
+# A declaration's value. Plain CSS is left as written.
+fn eval_css(s: mut Sass, v: str) str:
+    if v.find("$") < 0 and v.find("#{") < 0 and v.find("(") < 0 and (v.find("+") < 0 or v.find("U+") >= 0) and v.find("*") < 0 and v.find(" % ") < 0 and v.find(" - ") < 0 and v.find("==") < 0 and v.find("&") < 0:
+        return collapse(v)
+    return eval(&s, v)
+
+fn eval(s: mut Sass, t: str) str:
+    x = Ex(t, 0)
+    r = ex_comma(&s, &x)
+    ws(&x)
+    if x.k < len(t) and s.err == "":
+        sass_fail(&s, f"can't read the expression `{t.trim()}`")
+    return r.t
+
+fn ws(x: mut Ex) bool:
+    a = x.k
+    while x.k < len(x.s) and (x.s.byte(x.k) == 32 or x.s.byte(x.k) == 10 or x.s.byte(x.k) == 9 or x.s.byte(x.k) == 13):
+        x.k += 1
+    return x.k > a
+
+fn cur(x: Ex) int:
+    return x.s.byte(x.k) if x.k < len(x.s) else -1
+
+fn ahead(x: Ex, w: str) bool:                    # the word w comes next
+    e = x.k + len(w)
+    return e <= len(x.s) and x.s[x.k..e] == w and (e == len(x.s) or not is_word(x.s.byte(e)))
+
+fn at_end(x: Ex) bool:
+    c = cur(x)
+    return c < 0 or c == 44 or c == 41 or c == 93 or c == 125 or c == 58 or c == 59
+
+fn ex_comma(s: mut Sass, x: mut Ex) Val:
+    v = ex_space(&s, &x)
+    ws(&x)
+    if cur(x) != 44:
+        return v
+    parts = [v.t]
+    while cur(x) == 44 and s.err == "":
+        x.k += 1
+        ws(&x)
+        if at_end(x):
+            break
+        parts.push(ex_space(&s, &x).t)
+        ws(&x)
+    return Val(", ".join(parts.filter(fn(p) p != "")), false)
+
+fn ex_space(s: mut Sass, x: mut Ex) Val:
+    ws(&x)
+    if at_end(x):
+        return Val("", false)
+    v = ex_or(&s, &x)
+    parts = [v.t]
+    ws(&x)
+    while not at_end(x) and s.err == "":
+        a = x.k
+        parts.push(ex_or(&s, &x).t)
+        ws(&x)
+        if x.k == a:
+            sass_fail(&s, f"can't read the expression `{x.s.trim()}`")
+    if len(parts) == 1:
+        return v
+    return Val(" ".join(parts.filter(fn(p) p != "" and p != "null")), false)
+
+fn yes(b: bool) Val:
+    return Val("true" if b else "false", true)
+
+fn is_true(v: Val) bool:
+    return v.t != "false" and v.t != "null"
+
+fn ex_or(s: mut Sass, x: mut Ex) Val:
+    a = ex_and(&s, &x)
+    while true:
+        k = x.k
+        ws(&x)
+        if not ahead(x, "or"):
+            x.k = k
+            return a
+        x.k += 2
+        b = ex_and(&s, &x)
+        a = a if is_true(a) else b
+    return a
+
+fn ex_and(s: mut Sass, x: mut Ex) Val:
+    a = ex_cmp(&s, &x)
+    while true:
+        k = x.k
+        ws(&x)
+        if not ahead(x, "and"):
+            x.k = k
+            return a
+        x.k += 3
+        b = ex_cmp(&s, &x)
+        a = b if is_true(a) else a
+    return a
+
+fn same_value(a: str, b: str) bool:
+    x = num(a)
+    y = num(b)
+    if x.ok and y.ok:
+        z = to_unit(y, x.unit)
+        return z.ok and (x.unit == y.unit or (x.unit != "" and y.unit != "")) and abs(x.v - z.v) < 1e-10
+    c = color(a)
+    d = color(b)
+    if c.ok and d.ok:
+        return c == d
+    return unquote(a) == unquote(b)
+
+fn ex_cmp(s: mut Sass, x: mut Ex) Val:
+    a = ex_add(&s, &x)
+    while true:
+        k = x.k
+        ws(&x)
+        c = cur(x)
+        d = x.s.byte(x.k + 1) if x.k + 1 < len(x.s) else 0
+        if (c == 61 or c == 33) and d == 61:
+            x.k += 2
+            b = ex_add(&s, &x)
+            a = yes(same_value(a.t, b.t) == (c == 61))
+        elif c == 60 or c == 62:
+            x.k += 2 if d == 61 else 1
+            b = ex_add(&s, &x)
+            p = num(a.t)
+            q = to_unit(num(b.t), p.unit)
+            if not p.ok or not q.ok:
+                sass_fail(&s, f"can't compare {a.t} and {b.t}")
+            a = yes((p.v < q.v or (d == 61 and p.v == q.v)) if c == 60 else (p.v > q.v or (d == 61 and p.v == q.v)))
+        else:
+            x.k = k
+            return a
+    return a
+
+fn ex_add(s: mut Sass, x: mut Ex) Val:
+    a = ex_mul(&s, &x)
+    while true:
+        k = x.k
+        gap = ws(&x)
+        c = cur(x)
+        after = x.s.byte(x.k + 1) if x.k + 1 < len(x.s) else 32
+        if (c != 43 and c != 45) or (gap and after != 32 and after != 10):   # (a -b is two values)
+            x.k = k
+            return a
+        x.k += 1
+        b = ex_mul(&s, &x)
+        p = num(a.t)
+        q = num(b.t)
+        if p.ok and q.ok:
+            unit = p.unit if p.unit != "" else q.unit
+            q2 = to_unit(q, unit)
+            if not q2.ok:
+                sass_fail(&s, f"{a.t} and {b.t} have incompatible units")
+            a = Val(show(p.v + q2.v if c == 43 else p.v - q2.v, unit), true)
+        elif c == 43:
+            quoted = a.t.starts_with("\"") or a.t.starts_with("'") or (a.t == "" and b.t.starts_with("\""))
+            j = unquote(a.t) + unquote(b.t)
+            a = Val("\"" + j + "\"" if quoted else j, true)
+        else:
+            a = Val(a.t + "-" + b.t, true)
+    return a
+
+fn ex_mul(s: mut Sass, x: mut Ex) Val:
+    a = ex_unary(&s, &x)
+    while true:
+        k = x.k
+        ws(&x)
+        c = cur(x)
+        after = x.s.byte(x.k + 1) if x.k + 1 < len(x.s) else 32
+        if c != 42 and c != 47 and not (c == 37 and (after == 32 or after == 36 or after == 40)):
+            x.k = k
+            return a
+        x.k += 1
+        ws(&x)
+        b = ex_unary(&s, &x)
+        p = num(a.t)
+        q = num(b.t)
+        if c == 47:
+            if p.ok and q.ok and (a.calc or b.calc):
+                a = Val(divide(p, q), true)
+            else:
+                a = Val(a.t + "/" + b.t, false)
+        elif not p.ok or not q.ok:
+            sass_fail(&s, f"can't multiply {a.t} and {b.t}")
+            return a
+        elif c == 42:
+            a = Val(show(p.v * q.v, p.unit if p.unit != "" else q.unit), true)
+        else:
+            a = Val(show(p.v - q.v * math.floor(p.v / q.v), p.unit if p.unit != "" else q.unit), true)
+    return a
+
+fn divide(p: Num, q: Num) str:
+    r = to_unit(q, p.unit) if q.unit != "" else q
+    if q.unit != "" and p.unit != "" and r.ok:
+        return show(p.v / r.v, "")
+    return show(p.v / q.v, p.unit)
+
+fn ex_unary(s: mut Sass, x: mut Ex) Val:
+    ws(&x)
+    if ahead(x, "not"):
+        x.k += 3
+        return yes(not is_true(ex_unary(&s, &x)))
+    c = cur(x)
+    n = x.s.byte(x.k + 1) if x.k + 1 < len(x.s) else 0
+    if (c == 45 or c == 43) and (n == 36 or n == 40 or n == 35):
+        x.k += 1
+        v = ex_primary(&s, &x)
+        p = num(v.t)
+        if p.ok and n != 35:
+            return Val(show(-p.v if c == 45 else p.v, p.unit), true)
+        return Val("-" + v.t, true)
+    return ex_primary(&s, &x)
+
+fn ex_primary(s: mut Sass, x: mut Ex) Val:
+    c = cur(x)
+    t = x.s
+    if c < 0:
+        return Val("", false)
+    if c == 40:
+        e = paren_end(t, x.k)
+        inner = t[x.k + 1..e]
+        x.k = e + 1
+        if len(split_top(inner, 58)) > 1:
+            pairs: [str] = []
+            for p in split_top(inner, 44):
+                kv = split_top(p, 58)
+                if len(kv) >= 2:
+                    v = eval(&s, p[p.find_from(":", len(kv[0])) + 1..])
+                    pairs.push(eval(&s, kv[0]) + ": " + ("(" + v + ")" if len(split_top(v, 44)) > 1 else v))
+            return Val("(" + ", ".join(pairs) + ")", true)
+        v = eval(&s, inner)
+        if v == "":
+            return Val("()", true)
+        return Val("(" + v + ")" if len(split_top(v, 44)) > 1 and (cur(x) == 44 or nested_list(t, x.k)) else v, true)
+    if c == 91:
+        e = paren_end(t, x.k)
+        v = eval(&s, t[x.k + 1..e])
+        x.k = e + 1
+        return Val("[" + v + "]", false)
+    if c == 34 or c == 39:
+        e = css_string_end(t, x.k)
+        v = interpolate(&s, t[x.k + 1..max(e - 1, x.k + 1)])
+        x.k = e
+        return Val("\"" + v + "\"", false)
+    if c == 36:
+        a = x.k + 1
+        x.k = a
+        while is_word(max(cur(x), 0)):
+            x.k += 1
+        name = under(t[a..x.k])
+        v = find_var(&s, name)
+        if v == "\x00":
+            sass_fail(&s, f"undefined variable ${name}")
+        return Val(v, true)
+    if c == 38:
+        x.k += 1
+        return Val(", ".join(s.sel) if len(s.sel) > 0 else "null", false)
+    if c == 33:
+        a = x.k
+        x.k += 1
+        ws(&x)
+        while is_word(max(cur(x), 0)):
+            x.k += 1
+        return Val("!" + t[a + 1..x.k].trim(), false)
+    n = t.byte(x.k + 1) if x.k + 1 < len(t) else 0
+    digit = c >= 48 and c <= 57
+    if digit or (c == 46 and n >= 48 and n <= 57) or ((c == 45 or c == 43) and ((n >= 48 and n <= 57) or n == 46)):
+        a = x.k
+        x.k += 1
+        while x.k < len(t) and ((cur(x) >= 48 and cur(x) <= 57) or cur(x) == 46):
+            x.k += 1
+        if cur(x) == 37:
+            x.k += 1
+        else:
+            while x.k < len(t) and ((cur(x) >= 97 and cur(x) <= 122) or (cur(x) >= 65 and cur(x) <= 90)):
+                x.k += 1
+        p = num(t[a..x.k])
+        return Val(show(p.v, p.unit) if p.ok else t[a..x.k], false)
+    if is_word(c) or c == 35 or c == 64 or c == 92:
+        return ex_name(&s, &x)
+    x.k += 1
+    return Val(t[x.k - 1..x.k], false)
+
+fn nested_list(t: str, k: int) bool:             # another list item follows
+    j = k
+    while j < len(t) and t.byte(j) == 32:
+        j += 1
+    return j < len(t) and t.byte(j) == 40
+
+# An identifier (with interpolations), a hash color, ns.$var, or a call.
+fn ex_name(s: mut Sass, x: mut Ex) Val:
+    t = x.s
+    o = ""
+    made = false
+    while x.k < len(t):
+        c = cur(x)
+        if c == 35 and x.k + 1 < len(t) and t.byte(x.k + 1) == 123:
+            e = close_at(t, x.k + 1)
+            o += unquote(eval(&s, t[x.k + 2..e]))
+            x.k = e + 1
+            made = true
+        elif is_word(c) or (o == "" and (c == 35 or c == 64)):
+            o += t[x.k..x.k + 1]
+            x.k += 1
+        elif c == 92 and x.k + 1 < len(t):
+            o += t[x.k..x.k + 2]
+            x.k += 2
+        else:
+            break
+    if o == "":
+        x.k += 1
+        return Val(t[x.k - 1..x.k], false)
+    if cur(x) == 46 and x.k + 1 < len(t):
+        if t.byte(x.k + 1) == 36:
+            a = x.k + 2
+            x.k = a
+            while is_word(max(cur(x), 0)):
+                x.k += 1
+            name = under(t[a..x.k])
+            m = s.mods[s.cur]
+            if o in m.names and m.names[o] == "sass:math" and name == "pi":
+                return Val(show(math.pi(), ""), true)
+            if not (o in m.names) or not (m.names[o] in s.mods) or not (name in s.mods[m.names[o]].vars):
+                sass_fail(&s, f"undefined variable {o}.${name}")
+                return Val("", false)
+            return Val(s.mods[m.names[o]].vars[name], true)
+        if is_word(t.byte(x.k + 1)) and o in s.mods[s.cur].names:
+            a = x.k
+            x.k += 1
+            while is_word(max(cur(x), 0)):
+                x.k += 1
+            o += t[a..x.k]
+    if cur(x) != 40:
+        return Val(o, false)
+    e = paren_end(t, x.k)
+    args = t[x.k + 1..e]
+    x.k = e + 1
+    if made:
+        return Val(o + "(" + interpolate(&s, args) + ")", false)
+    f = find_proc(&s, o, 1)
+    if f.params != "\x00":
+        return Val(call_fn(&s, f, args), true)
+    return builtin(&s, o, args)
+
+fn paren_end(t: str, i: int) int:
+    d = 0
+    k = i
+    while k < len(t):
+        c = t.byte(k)
+        if c == 34 or c == 39:
+            k = css_string_end(t, k)
+            continue
+        if c == 40 or c == 91 or c == 123:
+            d += 1
+        elif c == 41 or c == 93 or c == 125:
+            d -= 1
+            if d == 0:
+                return k
+        k += 1
+    return len(t)
+
+# ---------------------------------------------------------------- lists and maps
+
+fn strip_parens(v: str) str:
+    if v.starts_with("(") and paren_end(v, 0) == len(v) - 1:
+        return v[1..len(v) - 1].trim()
+    return v
+
+fn list_items(v0: str) [str]:                    # a list's items; a map's are "(k: v)"
+    v = strip_parens(v0)
+    if v == "" or v == "null":
+        return []
+    c = split_top(v, 44)
+    if v0.starts_with("(") and len(c) > 0 and len(split_top(c[0], 58)) > 1:
+        return c.map(fn(p) "(" + p + ")")
+    if len(c) > 1:
+        return c
+    return split_top(v, 32).filter(fn(p) p != "")
+
+fn pair_items(item: str) [str]:                  # one pair of a map -> key, value
+    v = strip_parens(item)
+    kv = split_top(v, 58)
+    if item.starts_with("(") and len(kv) > 1:
+        return [kv[0], v[v.find_from(":", len(kv[0])) + 1..].trim()]
+    return list_items(item)
+
+fn map_find(m: str, key: str) str:
+    for p in list_items(m):
+        kv = pair_items(p)
+        if len(kv) == 2 and same_value(kv[0], key):
+            return strip_parens(kv[1]) if len(split_top(strip_parens(kv[1]), 58)) < 2 else kv[1]
+    return "\x00"
+
+# ---------------------------------------------------------------- colors
+
+const NAMED = {"white": "#ffffff", "black": "#000000", "red": "#ff0000", "green": "#008000", "blue": "#0000ff", "gray": "#808080", "grey": "#808080", "silver": "#c0c0c0", "yellow": "#ffff00", "orange": "#ffa500", "purple": "#800080", "pink": "#ffc0cb", "cyan": "#00ffff", "magenta": "#ff00ff", "lime": "#00ff00", "navy": "#000080", "teal": "#008080", "maroon": "#800000", "olive": "#808000", "aqua": "#00ffff", "fuchsia": "#ff00ff", "brown": "#a52a2a", "gold": "#ffd700", "tomato": "#ff6347", "transparent": "#00000000"}
+
+fn hex_val(c: int) int:
+    if c >= 48 and c <= 57:
+        return c - 48
+    if c >= 97 and c <= 102:
+        return c - 87
+    if c >= 65 and c <= 70:
+        return c - 55
+    return -1
+
+fn color(t: str) Color:
+    bad = Color(false, 0.0, 0.0, 0.0, 1.0)
+    if t.starts_with("#"):
+        h = t[1..]
+        if len(h) == 3 or len(h) == 4:
+            w = ""
+            for k in 0..len(h):
+                w += h[k..k + 1] + h[k..k + 1]
+            h = w
+        if len(h) != 6 and len(h) != 8:
+            return bad
+        v: [float] = []
+        for k in 0..len(h) / 2:
+            a = hex_val(h.byte(k * 2))
+            b = hex_val(h.byte(k * 2 + 1))
+            if a < 0 or b < 0:
+                return bad
+            v.push(float(a * 16 + b))
+        return Color(true, v[0], v[1], v[2], v[3] / 255.0 if len(v) == 4 else 1.0)
+    if t in NAMED:
+        return color(NAMED[t])
+    k = t.find("(")
+    if k < 0 or not t.ends_with(")"):
+        return bad
+    f = t[..k]
+    p = channels(t[k + 1..len(t) - 1])
+    if len(p) < 3:
+        return bad
+    n = p.map(fn(x) num(x))
+    if not n[0].ok or not n[1].ok or not n[2].ok or (len(n) > 3 and not n[3].ok):
+        return bad
+    a = 1.0
+    if len(n) > 3:
+        a = n[3].v / 100.0 if n[3].unit == "%" else n[3].v
+    if f == "rgb" or f == "rgba":
+        k2 = 2.55 if n[0].unit == "%" else 1.0
+        return Color(true, n[0].v * k2, n[1].v * k2, n[2].v * k2, a)
+    if f == "hsl" or f == "hsla":
+        return from_hsl(n[0].v, n[1].v, n[2].v, a)
+    return bad
+
+fn channels(s: str) [str]:                       # "1, 2, 3" or "1 2 3 / 50%"
+    p = split_top(s, 44)
+    if len(p) == 1:
+        p = split_top(s.replace("/", " "), 32).filter(fn(x) x != "")
+    return p
+
+fn from_hsl(h0: float, s0: float, l0: float, a: float) Color:
+    h = h0 / 360.0 - math.floor(h0 / 360.0)
+    s = clamp(s0, 0.0, 100.0) / 100.0
+    l = clamp(l0, 0.0, 100.0) / 100.0
+    m2 = l * (s + 1.0) if l <= 0.5 else l + s - l * s
+    m1 = l * 2.0 - m2
+    return Color(true, hue(m1, m2, h + 1.0 / 3.0) * 255.0, hue(m1, m2, h) * 255.0, hue(m1, m2, h - 1.0 / 3.0) * 255.0, a)
+
+fn hue(m1: float, m2: float, h0: float) float:
+    h = h0
+    if h < 0.0:
+        h += 1.0
+    if h > 1.0:
+        h -= 1.0
+    if h * 6.0 < 1.0:
+        return m1 + (m2 - m1) * h * 6.0
+    if h * 2.0 < 1.0:
+        return m2
+    if h * 3.0 < 2.0:
+        return m1 + (m2 - m1) * (2.0 / 3.0 - h) * 6.0
+    return m1
+
+fn to_hsl(c: Color) (float, float, float):
+    r = c.r / 255.0
+    g = c.g / 255.0
+    b = c.b / 255.0
+    hi = max(r, max(g, b))
+    lo = min(r, min(g, b))
+    d = hi - lo
+    h = 0.0
+    if d > 0.0:
+        if hi == r:
+            h = 60.0 * (g - b) / d
+        elif hi == g:
+            h = 120.0 + 60.0 * (b - r) / d
+        else:
+            h = 240.0 + 60.0 * (r - g) / d
+    if h < 0.0:
+        h += 360.0
+    l = (hi + lo) / 2.0
+    s = 0.0
+    if d > 0.0:
+        s = d / (hi + lo) if l < 0.5 else d / (2.0 - hi - lo)
+    return h, s * 100.0, l * 100.0
+
+fn clamp(v: float, lo: float, hi: float) float:
+    return max(lo, min(hi, v))
+
+const HEX = "0123456789abcdef"
+
+fn channel(v: float) int:                        # (76.49999999999999 is a rounding error away from 76.5)
+    return int(math.floor(clamp(v, 0.0, 255.0) + 0.5 + 1e-9))
+
+fn show_color(c: Color) str:
+    r = channel(c.r)
+    g = channel(c.g)
+    b = channel(c.b)
+    a = clamp(c.a, 0.0, 1.0)
+    if a >= 1.0:
+        o = "#"
+        for v in [r, g, b]:
+            o += HEX[v / 16..v / 16 + 1] + HEX[v % 16..v % 16 + 1]
+        return o
+    no_unit = ""
+    return f"rgba({r}, {g}, {b}, {show(a, no_unit)})"
+
+# ---------------------------------------------------------------- built-in functions
+
+struct Args:
+    pos: [str]
+    named: {str: str}
+
+fn arg(a: Args, i: int, name: str, dflt: str) str:
+    if name in a.named:
+        return a.named[name]
+    return a.pos[i] if i < len(a.pos) else dflt
+
+const PLAIN = " var env url calc min max clamp attr counter counters linear-gradient radial-gradient conic-gradient repeating-linear-gradient repeating-radial-gradient cubic-bezier steps translate translateX translateY translateZ translate3d scale3d scaleX scaleY rotate rotateX rotateY rotateZ rotate3d skew skewX skewY matrix matrix3d perspective blur brightness contrast drop-shadow hue-rotate sepia repeat minmax fit-content format local color-mix light-dark image-set path polygon circle ellipse inset oklch oklab lab lch hwb "
+
+fn builtin(s: mut Sass, name: str, args: str) Val:
+    fname = name
+    k = name.find(".")
+    if k > 0:                                    # math.div: the module's own name for it
+        m = s.mods[s.cur].names.get(name[..k], "")
+        if not m.starts_with("sass:"):
+            sass_fail(&s, f"there's no function `{name}`")
+            return Val("", false)
+        fname = m[5..] + "." + name[k + 1..]
+    if fname == "url" or fname == "progid" or fname == "expression":
+        return Val(name + "(" + interpolate(&s, args) + ")", false)
+    if fname == "calc" or fname == "var" or fname == "env" or fname == "clamp" or ((fname == "min" or fname == "max") and (args.find("(") >= 0 or args.find("%") >= 0)):
+        return Val(name + "(" + vars_in(&s, args) + ")", false)
+    if fname == "if":
+        p = split_top(args, 44)
+        if len(p) == 3:
+            return Val(eval(&s, p[1] if truthy(&s, p[0]) else p[2]), true)
+    a = Args([], {})
+    for p in split_top(args, 44):
+        c = p.find(":")
+        if p.starts_with("$") and c > 0:
+            a.named[under(p[1..c].trim())] = eval(&s, p[c + 1..])
+        elif p.ends_with("..."):
+            for i in list_items(eval(&s, p[..len(p) - 3])):
+                a.pos.push(i)
+        else:
+            a.pos.push(eval(&s, p))
+    if PLAIN.find(" " + fname + " ") < 0 or fname == "min" or fname == "max":
+        v = call_builtin(&s, fname, a)
+        if v != "\x00":
+            return Val(v, true)
+        if k > 0:
+            sass_fail(&s, f"`{name}` isn't supported yet")
+    return Val(name + "(" + ", ".join(a.pos) + ")", false)
+
+fn vars_in(s: mut Sass, t0: str) str:            # calc(...): only variables and #{} are replaced
+    t = interpolate(&s, t0)
+    if t.find("$") < 0:
+        return collapse(t)
+    o = ""
+    k = 0
+    while k < len(t):
+        if t.byte(k) == 36:
+            x = Ex(t, k)
+            o += ex_primary(&s, &x).t
+            k = x.k
+        else:
+            o += t[k..k + 1]
+            k += 1
+    return collapse(o)
+
+fn call_builtin(s: mut Sass, f: str, a: Args) str:
+    n0 = num(arg(a, 0, "number", ""))
+    if f == "math.div":
+        return divide(num(arg(a, 0, "number1", "")), num(arg(a, 1, "number2", "1")))
+    if f == "percentage" or f == "math.percentage":
+        return show(n0.v * 100.0, "%")
+    if n0.ok:
+        if f == "round" or f == "math.round":
+            return show(math.floor(n0.v + 0.5), n0.unit)
+        if f == "ceil" or f == "math.ceil":
+            return show(math.ceil(n0.v), n0.unit)
+        if f == "floor" or f == "math.floor":
+            return show(math.floor(n0.v), n0.unit)
+        if f == "abs" or f == "math.abs":
+            return show(abs(n0.v), n0.unit)
+        if f == "math.pow":
+            return show(math.pow(n0.v, num(arg(a, 1, "exponent", "1")).v), "")
+        if f == "math.sqrt":
+            return show(math.sqrt(n0.v), "")
+        if f == "unit" or f == "math.unit":
+            return "\"" + n0.unit + "\""
+        if f == "unitless" or f == "math.is-unitless":
+            return "true" if n0.unit == "" else "false"
+        if f == "min" or f == "max" or f == "math.min" or f == "math.max":
+            best = a.pos[0]
+            for p in a.pos:
+                q = to_unit(num(p), num(best).unit)
+                if not num(p).ok or not q.ok:
+                    return "\x00"
+                if (q.v < num(best).v) == f.ends_with("min") and q.v != num(best).v:
+                    best = p
+            return best
+    # maps and lists
+    m = arg(a, 0, "map", "")
+    if f == "map-get" or f == "map.get":
+        v = map_find(m, arg(a, 1, "key", ""))
+        for i in 2..len(a.pos):
+            if v != "\x00":
+                v = map_find(v, a.pos[i])
+        return "null" if v == "\x00" else v
+    if f == "map-has-key" or f == "map.has-key":
+        return "false" if map_find(m, arg(a, 1, "key", "")) == "\x00" else "true"
+    if f == "map-keys" or f == "map.keys":
+        return ", ".join(list_items(m).map(fn(p) pair_items(p)[0]))
+    if f == "map-values" or f == "map.values":
+        return ", ".join(list_items(m).map(fn(p) pair_items(p)[1]))
+    if f == "map-merge" or f == "map.merge":
+        out: [str] = []
+        b = arg(a, 1, "map2", "")
+        m1 = arg(a, 0, "map1", "")
+        for p in list_items(m1):
+            kv = pair_items(p)
+            v = map_find(b, kv[0])
+            out.push(kv[0] + ": " + (kv[1] if v == "\x00" else v))
+        for p in list_items(b):
+            if map_find(m1, pair_items(p)[0]) == "\x00":
+                out.push(strip_parens(p))
+        return "(" + ", ".join(out) + ")"
+    l = arg(a, 0, "list", "")
+    if f == "length" or f == "list.length":
+        return str(len(list_items(l)))
+    if f == "nth" or f == "list.nth":
+        it = list_items(l)
+        i = int(num(arg(a, 1, "n", "1")).v)
+        if i < 0:
+            i = len(it) + i + 1
+        if i < 1 or i > len(it):
+            sass_fail(&s, f"nth: the list has {len(it)} items")
+            return ""
+        return it[i - 1]
+    if f == "index" or f == "list.index":
+        for i, it in list_items(l):
+            if same_value(it, arg(a, 1, "value", "")):
+                return str(i + 1)
+        return "null"
+    if f == "append" or f == "list.append" or f == "join" or f == "list.join":
+        it = list_items(l)
+        more = arg(a, 1, "val", arg(a, 1, "list2", ""))
+        sep = arg(a, 2, "separator", "auto")
+        comma = sep == "comma" or (sep == "auto" and len(split_top(strip_parens(l), 44)) > 1)
+        if f.ends_with("join"):
+            for x in list_items(more):
+                it.push(x)
+        else:
+            it.push(more)
+        return (", " if comma else " ").join(it)
+    # strings
+    t = arg(a, 0, "string", "")
+    if f == "unquote" or f == "string.unquote":
+        return unquote(t)
+    if f == "quote" or f == "string.quote":
+        return "\"" + unquote(t) + "\""
+    if f == "str-length" or f == "string.length":
+        return str(len(unquote(t)))
+    if f == "to-upper-case" or f == "string.to-upper-case":
+        return t.upper()
+    if f == "to-lower-case" or f == "string.to-lower-case":
+        return t.lower()
+    if f == "str-index" or f == "string.index":
+        i = unquote(t).find(unquote(arg(a, 1, "substring", "")))
+        return "null" if i < 0 else str(i + 1)
+    if f == "type-of" or f == "meta.type-of":
+        v = arg(a, 0, "value", "")
+        if num(v).ok:
+            return "number"
+        if color(v).ok:
+            return "color"
+        if v == "true" or v == "false":
+            return "bool"
+        if v == "null":
+            return "null"
+        if v.starts_with("(") and len(split_top(strip_parens(v), 58)) > 1:
+            return "map"
+        return "list" if len(list_items(v)) != 1 else "string"
+    return color_fn(&s, f, a)
+
+fn color_fn(s: mut Sass, f: str, a: Args) str:
+    c = color(arg(a, 0, "color", ""))
+    if f == "rgba" or f == "rgb":
+        if c.ok and (len(a.pos) == 2 or "alpha" in a.named):
+            c.a = num(arg(a, 1, "alpha", "1")).v
+            if arg(a, 1, "alpha", "1").ends_with("%"):
+                c.a /= 100.0
+            return show_color(c)
+        c = color(f + "(" + ", ".join(a.pos) + ")")
+        return show_color(c) if c.ok else "\x00"
+    if f == "hsl" or f == "hsla":
+        c = color(f + "(" + ", ".join(a.pos) + ")")
+        return show_color(c) if c.ok else "\x00"
+    if f == "mix" or f == "color.mix":
+        c = color(arg(a, 0, "color1", ""))
+        d = color(arg(a, 1, "color2", ""))
+        if not c.ok or not d.ok:
+            return "\x00"
+        p = num(arg(a, 2, "weight", "50%")).v / 100.0
+        w = p * 2.0 - 1.0
+        ad = c.a - d.a
+        w1 = ((w if w * ad == -1.0 else (w + ad) / (1.0 + w * ad)) + 1.0) / 2.0
+        w2 = 1.0 - w1
+        return show_color(Color(true, c.r * w1 + d.r * w2, c.g * w1 + d.g * w2, c.b * w1 + d.b * w2, c.a * p + d.a * (1.0 - p)))
+    if not c.ok:
+        return "\x00"
+    h, sat, l = to_hsl(c)
+    by = num(arg(a, 1, "amount", "0")).v
+    if f == "lighten":
+        return show_color(from_hsl(h, sat, l + by, c.a))
+    if f == "darken":
+        return show_color(from_hsl(h, sat, l - by, c.a))
+    if f == "saturate" and len(a.pos) == 2:
+        return show_color(from_hsl(h, sat + by, l, c.a))
+    if f == "desaturate":
+        return show_color(from_hsl(h, sat - by, l, c.a))
+    if f == "adjust-hue":
+        return show_color(from_hsl(h + by, sat, l, c.a))
+    if f == "transparentize" or f == "fade-out":
+        c.a -= by
+        return show_color(c)
+    if f == "opacify" or f == "fade-in":
+        c.a += by
+        return show_color(c)
+    if f == "grayscale" or f == "color.grayscale":
+        return show_color(from_hsl(h, 0.0, l, c.a))
+    if f == "complement" or f == "color.complement":
+        return show_color(from_hsl(h + 180.0, sat, l, c.a))
+    if f == "invert" or f == "color.invert":
+        return show_color(Color(true, 255.0 - c.r, 255.0 - c.g, 255.0 - c.b, c.a))
+    if f == "red" or f == "color.red":
+        return show(math.round(c.r), "")
+    if f == "green" or f == "color.green":
+        return show(math.round(c.g), "")
+    if f == "blue" or f == "color.blue":
+        return show(math.round(c.b), "")
+    if f == "alpha" or f == "opacity" or f == "color.alpha" or f == "color.opacity":
+        return show(c.a, "")
+    if f == "hue" or f == "color.hue":
+        return show(h, "deg")
+    if f == "saturation" or f == "color.saturation":
+        return show(sat, "%")
+    if f == "lightness" or f == "color.lightness":
+        return show(l, "%")
+    kind = 0
+    if f == "color.adjust" or f == "adjust-color":
+        kind = 1
+    elif f == "color.scale" or f == "scale-color":
+        kind = 2
+    elif f == "color.change" or f == "change-color":
+        kind = 3
+    if kind == 0:
+        return "\x00"
+    c.r = tune(a, "red", c.r, 255.0, kind)
+    c.g = tune(a, "green", c.g, 255.0, kind)
+    c.b = tune(a, "blue", c.b, 255.0, kind)
+    if "hue" in a.named or "saturation" in a.named or "lightness" in a.named:
+        c = from_hsl(tune(a, "hue", h, 360.0, kind), tune(a, "saturation", sat, 100.0, kind), tune(a, "lightness", l, 100.0, kind), c.a)
+    c.a = tune(a, "alpha", c.a, 1.0, kind)
+    return show_color(c)
+
+fn tune(a: Args, name: str, v: float, top: float, kind: int) float:
+    if not (name in a.named):
+        return v
+    x = num(a.named[name]).v
+    if kind == 1:
+        return v + x
+    if kind == 3:
+        return x
+    return v + (top - v) * x / 100.0 if x > 0.0 else v + v * x / 100.0

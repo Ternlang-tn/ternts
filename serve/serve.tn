@@ -1,0 +1,363 @@
+# `ternts serve [DIR]`: a development server for browser apps. It bundles index.html's modules
+# (TypeScript, JSX, npm packages, CSS) on request, with no Node process, and replaces changed
+# modules in the page. See graph.tn for what's in the bundle and js/serve/client.js for the page.
+import fs
+import http
+import json
+import os
+import task
+import time
+import ts
+import tsconfig
+
+const BUCKET = 1500000      # source bytes in one of the page's scripts, about
+
+struct Site:
+    cfg: Config
+    public: str
+    env: {str: str}
+    runtime: str            # the directory with client.js
+    port: int
+    host: str
+
+struct Live:
+    g: Graph
+    entries: [int]
+    buckets: [[int]]        # the entry's modules, split into scripts
+    in_entry: [bool]
+    version: int
+
+struct Client:
+    id: int
+    out: chan[str]
+
+struct Clients:
+    all: [Client]
+    next: int
+
+struct Options:
+    dir: str
+    port: int
+    host: str
+
+fn fail(msg: str):
+    os.eprint("ternts serve: " + msg)
+    os.exit(1)
+
+fn run(opt: Options):
+    t0 = time.mono_ns()
+    root = real(tsconfig.absolute(opt.dir))
+    if not fs.exists(root + "/index.html"):
+        fail(f"no index.html in {root}")
+    site = load_site(root, opt)
+    index = fs.read(root + "/index.html")
+    entries = page(index, "").entries
+    if len(entries) == 0:
+        fail("index.html has no <script type=\"module\" src=...>")
+    g = Graph([], {})
+    ids: [int] = []
+    fresh: [int] = []
+    for e in entries:
+        p = file_at(root + "/" + e if e.starts_with("/") else tsconfig.join_path(root, e), true)
+        if p == "":
+            fail(f"can't find {e}, which index.html loads")
+        ids.push(module_id(&g, real(p), &fresh))
+    read_from(&g, site.cfg, fresh)
+    live = Live(g, ids, [], [], 1)
+    split_buckets(&live)
+    report(live.g, site.cfg, 0)
+    n = len(live.g.mods)
+    state = task.shared(live)
+    clients = task.shared(Clients([], 1))
+    site.cfg.res = resolver(site.cfg.res.paths)  # (drops what the first read looked up)
+    srv = routes(site, state, clients)
+    srv.listen(site.host, site.port, fn(req) guard(site, req, fn(q) other(site, state.get(), q)))
+    print(f"  ternts serve  {n} modules in {(time.mono_ns() - t0) / 1000000} ms\n  http://localhost:{srv.port}/")
+    os.flush()
+    watch(site, state, clients)
+
+fn load_site(root: str, opt: Options) Site:
+    o = ts.opts()
+    o.use_define = true
+    o.jsx = ts.JSX_DEV
+    paths: [str] = []
+    cdir = upward(root, fn(d) fs.exists(d + "/tsconfig.json"))
+    if cdir != "":
+        # (a solution-style tsconfig.json leaves the app's options to tsconfig.app.json)
+        f = cdir + "/tsconfig.app.json" if fs.exists(cdir + "/tsconfig.app.json") else cdir + "/tsconfig.json"
+        c = tsconfig.load(f)
+        if c.err != "":
+            fail(c.err)
+        o = tsconfig.options(c, ts.opts(), false)
+        if o.jsx != ts.JSX_REACT:
+            o.jsx = ts.JSX_DEV
+        paths = c.paths
+    pub = upward(root, fn(d) fs.stat(d + "/public").is_dir)
+    edir = upward(root, fn(d) fs.exists(d + "/.env") or fs.exists(d + "/.env.development") or fs.exists(d + "/.env.local"))
+    env: {str: str} = {}
+    if edir != "":
+        env = load_env(edir)
+    exe = fs.stat(os.executable())
+    return Site(Config(root, o, resolver(paths), f"{exe.size} {exe.modified} {json.encode(o)}"), pub + "/public" if pub != "" else "", env, runtime_dir(), opt.port, opt.host)
+
+# client.js is beside the program (npm), or in the checkout's js/serve.
+fn runtime_dir() str:
+    d = tsconfig.dir_of(real(os.executable()))
+    for p in [os.env("TERNTS_SERVE_JS", ""), d + "/serve-js", d + "/js/serve", d + "/../js/serve"]:
+        if p != "" and fs.exists(p + "/client.js"):
+            return p
+    fail("can't find its browser runtime (js/serve/client.js)")
+    return ""
+
+# Errors and unresolved imports of modules from `first` on.
+fn report(g: Graph, c: Config, first: int):
+    for id in first..len(g.mods):
+        report_one(g, c, id)
+
+fn report_one(g: Graph, c: Config, id: int):
+    m = g.mods[id]
+    if m.err != "":
+        os.eprint("  error: " + m.err)
+    if not m.user:
+        return
+    for k in 0..len(m.to):
+        if m.deps[k].spec.starts_with("virtual:"):
+            os.eprint(f"  warning: {name_of(c, m.path)}: \"{m.deps[k].spec}\" comes from a Vite plugin; it does nothing here")
+        if m.to[k] == NONE:
+            os.eprint(f"  warning: {name_of(c, m.path)}: can't find \"{m.deps[k].spec}\"")
+
+# npm's modules and the app's go in different scripts, so an edit leaves npm's cached.
+fn split_buckets(l: mut Live):
+    ids = closure(l.g, l.entries, [])
+    l.in_entry = [false] * len(l.g.mods)
+    l.buckets = []
+    for user in [false, true]:
+        cur: [int] = []
+        size = 0
+        for id in ids:
+            l.in_entry[id] = true
+            m = l.g.mods[id]
+            if m.user != user or m.kind == K_ASSET:
+                continue
+            cur.push(id)
+            size += m.size
+            if size >= BUCKET:
+                l.buckets.push(cur)
+                cur = []
+                size = 0
+        if len(cur) > 0:
+            l.buckets.push(cur)
+
+fn js(body: str) http.Response:
+    r = http.status(200, body)
+    r.content_type = "text/javascript; charset=utf-8"
+    r.set_header("Cache-Control", "no-cache")
+    return r
+
+fn cached(req: http.Request, tag: str, make: fn() str) http.Response:
+    q = "\"" + tag + "\""
+    if req.header("if-none-match") == q:
+        r = http.status(304, "")
+        r.set_header("ETag", q)
+        return r
+    r = js(make())
+    r.set_header("ETag", q)
+    return r
+
+fn prelude(s: Site, worker: bool) str:
+    env = "\"MODE\":\"development\",\"DEV\":true,\"PROD\":false,\"SSR\":false,\"BASE_URL\":\"/\""
+    for k, v in s.env:
+        if k.starts_with("VITE_") or k == "MODE":
+            env += "," + json.encode(k) + ":" + json.encode(v)
+    w = "true" if worker else "false"
+    rt = fs.read(s.runtime + "/react-refresh-runtime.js")
+    client = fs.read(s.runtime + "/client.js")
+    return "(()=>{const module={exports:{}},exports=module.exports,process={env:{NODE_ENV:\"development\"}};\n" + rt + "\nself.__RT=module.exports})();\nself.__ternts={env:{" + env + "},worker:" + w + "};\n" + client
+
+fn starts(ids: [int]) str:
+    return f"__start({json.encode(ids)});\n"
+
+fn scripts(l: Live) str:
+    s = "<script src=\"/@ternts/client.js\"></script>"
+    for k in 0..len(l.buckets):
+        s += f"<script defer src=\"/@b/{k}\"></script>"
+    return s + "<script defer src=\"/@ternts/start.js\"></script>"
+
+fn param_id(l: Live, req: http.Request, name: str) int:
+    id = req.param_int(name, -1)
+    return id if id < len(l.g.mods) else -1
+
+fn routes(s: Site, state: shared[Live], clients: shared[Clients]) http.Server:
+    r = http.new_server()
+    get(r, s, "/@ternts/client.js", fn(req) js(prelude(s, false)))
+    get(r, s, "/@ternts/start.js", fn(req) js(starts(state.get().entries)))
+    get(r, s, "/@b/{k}", fn(req) bucket(s, state.get(), req))
+    get(r, s, "/@c/{id}", fn(req) chunk(s, state.get(), req))
+    get(r, s, "/@w/{id}/{name}", fn(req) worker(s, state.get(), req))
+    get(r, s, "/@u/{ids}", fn(req) update(s, state.get(), req))
+    get(r, s, "/@a/{id}/{name}", fn(req) asset(state.get(), req))
+    r.add_route("GET", "/@ws", fn(req) guard(s, req, http.ws_upgrade), fn(req, ws) live_socket(clients, req, ws), http.no_sse, false)
+    return r
+
+fn get(r: http.Server, s: Site, path: str, h: fn(http.Request) http.Response):
+    r.add_route("GET", path, fn(req) guard(s, req, h), http.no_ws, http.no_sse, false)
+
+# Another site's page must not read the source through a name that points here (DNS rebinding).
+fn guard(s: Site, req: http.Request, h: fn(http.Request) http.Response) http.Response:
+    if not local_host(s, req.header("host")):
+        return http.status(403, "ternts serve: unknown host")
+    return h(req)
+
+fn local_host(s: Site, host: str) bool:
+    if s.host != "127.0.0.1":
+        return true
+    k = host.find(":")
+    h = host if k < 0 else host[..k]
+    return h == "localhost" or h == "127.0.0.1" or h.ends_with(".localhost")
+
+fn bucket(s: Site, l: Live, req: http.Request) http.Response:
+    k = req.param_int("k", -1)
+    if k < 0 or k >= len(l.buckets):
+        return http.not_found()
+    return cached(req, stamp(l.g, s.cfg, l.buckets[k]), fn() define_all(l.g, s.cfg, l.buckets[k]))
+
+fn chunk(s: Site, l: Live, req: http.Request) http.Response:
+    id = param_id(l, req, "id")
+    if id < 0:
+        return http.not_found()
+    ids = closure(l.g, [id], l.in_entry)
+    return cached(req, stamp(l.g, s.cfg, ids), fn() define_all(l.g, s.cfg, ids))
+
+fn worker(s: Site, l: Live, req: http.Request) http.Response:
+    id = param_id(l, req, "id")
+    if id < 0:
+        return http.not_found()
+    return js(prelude(s, true) + define_all(l.g, s.cfg, closure(l.g, [id], [])) + starts([id]))
+
+fn update(s: Site, l: Live, req: http.Request) http.Response:
+    ids: [int] = []
+    for x in req.param("ids").split(","):
+        id = x.to_int(-1)
+        if id >= 0 and id < len(l.g.mods):
+            ids.push(id)
+    return js(define_all(l.g, s.cfg, ids))
+
+# Only files the app imports have an address, so nothing else on the disk can be read.
+fn asset(l: Live, req: http.Request) http.Response:
+    id = param_id(l, req, "id")
+    if id < 0 or l.g.mods[id].kind != K_ASSET:
+        return http.not_found()
+    return send_file(l.g.mods[id].path)
+
+const TYPES = {"html": "text/html; charset=utf-8", "css": "text/css; charset=utf-8", "js": "text/javascript; charset=utf-8", "mjs": "text/javascript; charset=utf-8", "json": "application/json", "svg": "image/svg+xml", "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp", "avif": "image/avif", "ico": "image/x-icon", "woff": "font/woff", "woff2": "font/woff2", "ttf": "font/ttf", "otf": "font/otf", "wasm": "application/wasm", "mp4": "video/mp4", "webm": "video/webm", "mp3": "audio/mpeg", "txt": "text/plain; charset=utf-8", "webmanifest": "application/manifest+json", "xml": "application/xml", "pdf": "application/pdf"}
+
+fn send_file(path: str) http.Response:
+    k = len(path)
+    while k > 0 and path.byte(k - 1) != 46 and path.byte(k - 1) != 47:
+        k -= 1
+    r = http.status(200, fs.read(path))
+    r.content_type = TYPES.get(path[k..].lower(), "application/octet-stream")
+    r.set_header("Cache-Control", "no-cache")
+    return r
+
+fn other(s: Site, l: Live, req: http.Request) http.Response:
+    if req.method != "GET" and req.method != "HEAD":
+        return http.not_found()
+    if s.public != "" and req.path != "/":
+        p = tsconfig.normalize(s.public + "/" + req.path)
+        if p.starts_with(s.public + "/") and is_file(p) and real(p).starts_with(real(s.public) + "/"):
+            return send_file(p)
+    last = req.path
+    k = last.find("/")
+    while k >= 0:
+        last = last[k + 1..]
+        k = last.find("/")
+    if req.path.starts_with("/@") or last.find(".") >= 0 and last != "index.html":
+        return http.not_found()
+    r = http.html(page(fs.read(s.cfg.root + "/index.html"), scripts(l)).html)
+    r.set_header("Cache-Control", "no-cache")
+    return r
+
+fn live_socket(clients: shared[Clients], req: http.Request, ws: http.Socket):
+    origin = req.header("origin")
+    k = origin.find("://")
+    if k < 0 or origin[k + 3..] != req.header("host"):
+        ws.close()
+        return
+    out: chan[str] = task.channel(64)
+    id = clients.update(fn(c) add_client(&c, out))
+    sender = task.spawn(fn() send_all(ws, out))
+    msg = ""
+    while ws.next(&msg):
+        pass
+    clients.update(fn(c) drop_client(&c, id))
+    out.close()
+    sender.join()
+
+fn add_client(c: mut Clients, out: chan[str]) int:
+    id = c.next
+    c.next += 1
+    c.all.push(Client(id, out))
+    return id
+
+fn drop_client(c: mut Clients, id: int):
+    c.all = c.all.filter(fn(x) x.id != id)
+
+fn send_all(ws: http.Socket, out: chan[str]):
+    for m in out:
+        if not ws.send(m):
+            return
+
+fn broadcast(clients: shared[Clients], msg: str):
+    for c in clients.get().all:
+        c.out.send(msg)
+
+# Polls the app's own files; npm's don't change under a running server.
+fn watch(s: Site, state: shared[Live], clients: shared[Clients]):
+    page_at = fs.stat(s.cfg.root + "/index.html").modified
+    every = 50
+    while true:
+        time.sleep(every)
+        t0 = time.mono_ns()
+        l = state.get()
+        changed: [int] = []
+        for id in 0..len(l.g.mods):
+            if l.g.mods[id].user:
+                st = fs.stat(l.g.mods[id].path)
+                if st.exists and (st.modified != l.g.mods[id].modified or st.size != l.g.mods[id].size or (len(l.g.mods[id].files) > 0 and newest(l.g.mods[id].files) != l.g.mods[id].files_at)):
+                    changed.push(id)
+        at = fs.stat(s.cfg.root + "/index.html").modified
+        every = max(50, (time.mono_ns() - t0) / 1000000 * 50)
+        if at != page_at:
+            page_at = at
+            broadcast(clients, "{\"type\":\"reload\"}")
+        if len(changed) == 0:
+            continue
+        time.sleep(5)                            # (an editor may still be writing)
+        t1 = time.mono_ns()
+        cfg = s.cfg
+        cfg.res = resolver(cfg.res.paths)        # (files may have come or gone)
+        before = len(l.g.mods)
+        read_from(&l.g, cfg, changed)
+        l.version += 1
+        split_buckets(&l)
+        state.set(l)
+        ids = changed
+        for id in before..len(l.g.mods):
+            if l.g.mods[id].kind != K_ASSET:
+                ids.push(id)
+        names: [str] = []
+        err = ""
+        for id in changed:
+            names.push(name_of(s.cfg, l.g.mods[id].path))
+            report_one(l.g, s.cfg, id)
+            if l.g.mods[id].err != "":
+                err = l.g.mods[id].err
+        report(l.g, s.cfg, before)
+        what = ", ".join(names)
+        print(f"  update {what} ({(time.mono_ns() - t1) / 1000000} ms)")
+        os.flush()
+        if err != "":
+            broadcast(clients, "{\"type\":\"error\",\"message\":" + json.encode(err) + "}")
+        else:
+            broadcast(clients, f"{{\"type\":\"update\",\"version\":{l.version},\"changed\":{json.encode(changed)},\"ids\":{json.encode(ids)}}}")

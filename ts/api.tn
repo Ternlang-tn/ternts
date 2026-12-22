@@ -86,6 +86,9 @@ fn output_esm(o: Opts) bool:
         return false
     return o.esm
 
+# Passes over a file, at most: nearly every one needs one or two.
+const MAX_PASSES = 4
+
 fn transpile_src(source: str, o: Opts, pr: Project, file: str) Output:
     src = source
     if src.starts_with("\u{FEFF}"):
@@ -108,7 +111,7 @@ fn transpile_src(source: str, o: Opts, pr: Project, file: str) Output:
     has_hash = src.find("#") >= 0
     # a TC39-decorated class's static #private members at ES2022 are lowered, as tsc does (class.tn spl)
     spl_file = o.esdec_pass and target_of_opts(o) >= 2022 and src.find("static { _classThis") >= 0 and (has_hash or src.find("accessor") >= 0)
-    for attempt in 0..4:
+    for attempt in 0..MAX_PASSES:
         p = new_p(src, use_define)
         p.hints = hints
         p.forced = forced
@@ -204,7 +207,7 @@ fn transpile_src(source: str, o: Opts, pr: Project, file: str) Output:
             head = finish(&p)
             if p.err != "":
                 return Output("", "", p.err)
-            if check_names(&p) or attempt == 3:
+            if check_names(&p) or attempt == MAX_PASSES - 1:
                 return Output(head, p.out, "")
             forced = p.forced
             continue

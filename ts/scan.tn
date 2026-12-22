@@ -1,0 +1,293 @@
+# For `ternts serve`: reads a CommonJS module (or transpile's CommonJS output) once, and
+# returns what it loads and the text to put in the bundle:
+#   import(x)               -> __import(x)
+#   import.meta             -> __meta
+#   new URL("x", import.meta.url)   -> new URL(__url("x"), location.href)
+#   process.env.NODE_ENV    -> "development"
+# A require in a branch that only runs in production isn't a dependency.
+
+const DEP_REQUIRE = 0
+const DEP_IMPORT = 1        # import("x"): its own chunk
+const DEP_URL = 2           # new URL("x", import.meta.url), url(x) in CSS: a file's address
+
+struct Dep:
+    spec: str
+    kind: int
+
+struct Comp:                # a top-level function React Fast Refresh may track
+    name: str
+    key: str                # the hooks it calls, in order: when this changes, its state is reset
+    hooks: [str]            # its own (not React's) hooks, as expressions
+
+struct Scan:
+    code: str
+    deps: [Dep]
+    comps: [Comp]
+    esm: bool               # has top-level import / export, or import.meta
+    await_at: int           # a top-level `await`'s position (-1: none)
+    open_at: int            # a bracket without its partner (-1: none)
+
+struct Toks:
+    kind, a, b, op, kw: [int]
+    mate: [int]             # a bracket's partner, -1 otherwise
+    depth: [int]            # brackets open before the token
+
+# Can a value end here (so a following "/" divides)?
+fn ends_value(t: Toks, cond: bool) bool:
+    k = len(t.kind) - 1
+    if k < 0:
+        return false
+    kind = t.kind[k]
+    if kind == T_OP:
+        if t.op[k] == 41:
+            return not cond                      # if (x) /re/.test(y)
+        return t.op[k] == 93 or t.op[k] == O_INC or t.op[k] == O_DEC
+    if kind == T_NAME:
+        kw = t.kw[k]
+        if k > 0 and t.kind[k - 1] == T_OP and t.op[k - 1] == 46:
+            return true                          # x.return / 2
+        return not (kw == K_RETURN or kw == K_TYPEOF or kw == K_CASE or kw == K_DO or kw == K_ELSE or kw == K_IN or kw == K_INSTANCEOF or kw == K_NEW or kw == K_VOID or kw == K_DELETE or kw == K_THROW or kw == K_YIELD or kw == K_AWAIT)
+    return kind != T_TPL_HEAD
+
+fn toks(src: str) Toks:
+    p = new_p(src, true)
+    t = Toks([], [], [], [], [], [], [])
+    open: [int] = []                             # open brackets' tokens; a template's "${" too
+    cond = false                                 # the last ")" closed an if/while/for/with head
+    next(&p)
+    while p.tok != T_EOF:
+        if p.tok == T_OP and p.op == 125 and len(open) > 0 and t.kind[open[len(open) - 1]] == T_TPL_HEAD:
+            rescan_tpl(&p)
+            o = open.pop()
+            t.mate[o] = len(t.kind)
+        elif p.tok == T_OP and (p.op == 47 or (p.op == O_ASSIGN and src.byte(p.ts) == 47)) and not ends_value(t, cond):
+            rescan_regex(&p)
+        i = len(t.kind)
+        t.kind.push(p.tok)
+        t.a.push(p.ts)
+        t.b.push(p.te)
+        t.op.push(p.op if p.tok == T_OP else 0)
+        t.kw.push(p.kw if p.tok == T_NAME else 0)
+        t.mate.push(-1)
+        if p.tok == T_OP and (p.op == 41 or p.op == 93 or p.op == 125) and len(open) > 0:
+            o = open.pop()
+            t.mate[o] = i
+            t.mate[i] = o
+            if p.op == 41:
+                cond = o > 0 and t.kind[o - 1] == T_NAME and (t.kw[o - 1] == K_IF or t.kw[o - 1] == K_WHILE or t.kw[o - 1] == K_FOR or t.kw[o - 1] == K_WITH)
+        t.depth.push(len(open))
+        if p.tok == T_TPL_HEAD or (p.tok == T_OP and (p.op == 40 or p.op == 91 or p.op == 123)):
+            open.push(i)
+        next(&p)
+    return t
+
+fn t_op(t: Toks, i: int, op: int) bool:
+    return i >= 0 and i < len(t.kind) and t.kind[i] == T_OP and t.op[i] == op
+
+fn t_is(src: str, t: Toks, i: int, name: str) bool:
+    return i >= 0 and i < len(t.kind) and t.kind[i] == T_NAME and same_text(src, t.a[i], t.b[i] - t.a[i], name)
+
+fn t_str(src: str, t: Toks, i: int) str:
+    s = src[t.a[i] + 1..t.b[i] - 1]
+    if s.find("\\") < 0:
+        return s
+    return s.replace("\\\\", "\x00").replace("\\'", "'").replace("\\\"", "\"").replace("\\/", "/").replace("\x00", "\\")
+
+# process.env.NODE_ENV at i (5 tokens)
+fn is_node_env(src: str, t: Toks, i: int) bool:
+    return t_is(src, t, i, "process") and not t_op(t, i - 1, 46) and t_op(t, i + 1, 46) and t_is(src, t, i + 2, "env") and t_op(t, i + 3, 46) and t_is(src, t, i + 4, "NODE_ENV")
+
+# At `if`: [first, last] of the tokens that can't run in development, or [0, -1].
+fn dead_branch(src: str, t: Toks, i: int) (int, int):
+    if not t_op(t, i + 1, 40) or t.mate[i + 1] != i + 9 or i + 10 >= len(t.kind):
+        return 0, -1
+    sv = -1
+    op = -1
+    if is_node_env(src, t, i + 2) and t.kind[i + 8] == T_STR:
+        sv = i + 8
+        op = i + 7
+    elif t.kind[i + 2] == T_STR and is_node_env(src, t, i + 4):
+        sv = i + 2
+        op = i + 3
+    if sv < 0:
+        return 0, -1
+    same = t_str(src, t, sv) == "development"
+    holds = false
+    if t.op[op] == O_EQ2 or t.op[op] == O_EQ3:
+        holds = same
+    elif t.op[op] == O_NE or t.op[op] == O_NE2:
+        holds = not same
+    else:
+        return 0, -1
+    e = statement_end(t, i + 10)
+    if not holds:
+        return i + 10, e
+    if e + 1 < len(t.kind) and t.kind[e + 1] == T_NAME and t.kw[e + 1] == K_ELSE and e + 2 < len(t.kind):
+        return e + 2, statement_end(t, e + 2)
+    return 0, -1
+
+# The last token of a block, or of a simple statement that ends in ";" (else: nothing).
+fn statement_end(t: Toks, i: int) int:
+    if t_op(t, i, 123):
+        return max(t.mate[i], i - 1)
+    if t.kind[i] == T_NAME and (t.kw[i] == K_IF or t.kw[i] == K_FOR or t.kw[i] == K_WHILE or t.kw[i] == K_TRY or t.kw[i] == K_SWITCH or t.kw[i] == K_DO):
+        return i - 1
+    k = i
+    while k < len(t.kind) and t.depth[k] >= t.depth[i]:
+        if t_op(t, k, 59) and t.depth[k] == t.depth[i]:
+            return k
+        k += 1
+    return i - 1
+
+# Does a .js file use ES module syntax (so it needs transpiling)?
+fn is_es_module(src: str) bool:
+    if src.find("import") < 0 and src.find("export") < 0:
+        return false
+    t = toks(src)
+    for i in 0..len(t.kind):
+        if t.kind[i] != T_NAME:
+            continue
+        if t.kw[i] == K_EXPORT and t.depth[i] == 0 and not t_op(t, i - 1, 46):
+            return true
+        if t.kw[i] == K_IMPORT and not t_op(t, i - 1, 46):
+            if t_op(t, i + 1, 46) and t_is(src, t, i + 2, "meta"):
+                return true
+            if t.depth[i] == 0 and not t_op(t, i + 1, 40) and not t_op(t, i + 1, 46):
+                return true
+    return false
+
+fn scan(src: str, want_comps: bool) Scan:
+    t = toks(src)
+    r = Scan("", [], [], false, -1, -1)
+    n = len(t.kind)
+    last = 0
+    dead_a = 0
+    dead_b = -1
+    fn_depth = 0
+    i = 0
+    while i < n:
+        if t.kind[i] != T_NAME:
+            i += 1
+            continue
+        kw = t.kw[i]
+        if kw == K_IF:
+            a, b = dead_branch(src, t, i)
+            if b >= a and b >= 0:
+                dead_a = a
+                dead_b = b
+        elif kw == K_AWAIT and t.depth[i] == 0:
+            r.await_at = t.a[i]
+        elif kw == K_REQUIRE and not (i >= dead_a and i <= dead_b) and not t_op(t, i - 1, 46):
+            if t_op(t, i + 1, 40) and i + 3 < n and t.kind[i + 2] == T_STR and t_op(t, i + 3, 41):
+                add_dep(&r, t_str(src, t, i + 2), DEP_REQUIRE)
+                i += 4
+                continue
+        elif kw == K_IMPORT and not t_op(t, i - 1, 46):
+            if t_op(t, i + 1, 40):
+                r.code += src[last..t.a[i]] + "__import"
+                last = t.b[i]
+                if i + 3 < n and t.kind[i + 2] == T_STR and (t_op(t, i + 3, 41) or t_op(t, i + 3, 44)):
+                    add_dep(&r, t_str(src, t, i + 2), DEP_IMPORT)
+                elif i + 2 < n and t.kind[i + 2] == T_TPL_HEAD and src[t.a[i + 2] + 1..t.b[i + 2]].starts_with("."):
+                    add_dep(&r, template_pattern(src, t, i + 2), DEP_IMPORT)
+            elif t_op(t, i + 1, 46) and t_is(src, t, i + 2, "meta"):
+                r.code += src[last..t.a[i]] + "__meta"
+                last = t.b[i + 2]
+                i += 3
+                continue
+        elif kw == K_NEW and t_is(src, t, i + 1, "URL") and url_of_meta(src, t, i):
+            q = t.kind[i + 3] == T_STR
+            spec = t_str(src, t, i + 3) if q else src[t.a[i + 3] + 1..t.b[i + 3] - 1]
+            if spec.starts_with("./") or spec.starts_with("../"):
+                r.code += src[last..t.a[i]] + "new URL(__url(" + src[t.a[i + 3]..t.b[i + 3]] + "), location.href)"
+                last = t.b[t.mate[i + 2]]
+                add_dep(&r, spec, DEP_URL)
+                i = t.mate[i + 2] + 1
+                continue
+        elif kw == 0 and is_node_env(src, t, i):
+            r.code += src[last..t.a[i]] + "\"development\""
+            last = t.b[i + 4]
+            i += 5
+            continue
+        i += 1
+    r.code += src[last..]
+    for k in 0..n:
+        if t.mate[k] < 0 and (t.kind[k] == T_TPL_HEAD or (t.kind[k] == T_OP and (t.op[k] == 40 or t.op[k] == 91 or t.op[k] == 123 or t.op[k] == 41 or t.op[k] == 93 or t.op[k] == 125))):
+            r.open_at = t.a[k]
+            break
+    if want_comps:
+        find_comps(src, t, &r.comps)
+    return r
+
+# `./locales/${lang}.json` -> "./locales/*.json": any file it may name
+fn template_pattern(src: str, t: Toks, i: int) str:
+    out = ""
+    k = i
+    while t.kind[k] == T_TPL_HEAD:
+        out += src[t.a[k] + 1..t.b[k] - 2] + "*"
+        if t.mate[k] < 0:
+            return out
+        k = t.mate[k]
+    return out + src[t.a[k] + 1..t.b[k] - 1]
+
+# new URL("x", import.meta.url) with `new` at i
+fn url_of_meta(src: str, t: Toks, i: int) bool:
+    if i + 10 >= len(t.kind) or not t_op(t, i + 2, 40):
+        return false
+    if t.kind[i + 3] != T_STR and not (t.kind[i + 3] == T_TPL and src.byte(t.a[i + 3]) == 96):
+        return false
+    return t_op(t, i + 4, 44) and t.kw[i + 5] == K_IMPORT and t_is(src, t, i + 7, "meta") and t_is(src, t, i + 9, "url") and t.mate[i + 2] >= i + 10 and t.mate[i + 2] <= i + 11
+
+fn add_dep(r: mut Scan, spec: str, kind: int):
+    for d in r.deps:
+        if d.spec == spec and d.kind == kind:
+            return
+    r.deps.push(Dep(spec, kind))
+
+const REACT_HOOKS = " useState useReducer useEffect useLayoutEffect useMemo useCallback useRef useContext useImperativeHandle useDebugValue useId useDeferredValue useTransition useInsertionEffect useSyncExternalStore useOptimistic useFormStatus useFormState useActionState useEffectEvent "
+
+fn is_hook_name(s: str) bool:
+    return len(s) > 3 and s.starts_with("use") and s.byte(3) >= 65 and s.byte(3) <= 90
+
+# Top-level `function Name` and `const Name = ...` whose name is a component's or a hook's.
+fn find_comps(src: str, t: Toks, out: mut [Comp]):
+    n = len(t.kind)
+    for i in 0..n:
+        if t.depth[i] != 0 or t.kind[i] != T_NAME or i + 2 >= n or t.kind[i + 1] != T_NAME:
+            continue
+        kw = t.kw[i]
+        name = src[t.a[i + 1]..t.b[i + 1]]
+        up = name.byte(0) >= 65 and name.byte(0) <= 90
+        if not up and not is_hook_name(name):
+            continue
+        end = i
+        if kw == K_FUNCTION and t_op(t, i + 2, 40):
+            end = t.mate[t.mate[i + 2] + 1] if t.mate[i + 2] > 0 and t.mate[i + 2] + 1 < n else i
+        elif (kw == K_CONST or kw == K_LET or kw == K_VAR) and t_op(t, i + 2, 61):
+            end = i + 3
+            while end < n and not (t.depth[end] == 0 and t_op(t, end, 59)):
+                end += 1
+        else:
+            continue
+        c = Comp(name, "", [])
+        for k in i + 2..min(end, n):
+            if t.kind[k] != T_NAME or not is_hook_name(src[t.a[k]..t.b[k]]):
+                continue
+            hook = src[t.a[k]..t.b[k]]
+            call = -1
+            if t_op(t, k + 1, 40):
+                call = k + 1
+            elif t_op(t, k + 1, 41) and t_op(t, k + 2, 40):      # (0, react_1.useState)(...)
+                call = k + 2
+            if call < 0:
+                continue
+            c.key += hook
+            if (hook == "useState" or hook == "useReducer") and t.mate[call] > call:
+                c.key += "(" + src[t.b[call]..t.a[t.mate[call]]] + ")"
+            c.key += "\n"
+            if REACT_HOOKS.find(" " + hook + " ") < 0:
+                s = k
+                while s >= 2 and t_op(t, s - 1, 46) and t.kind[s - 2] == T_NAME:
+                    s -= 2
+                c.hooks.push(src[t.a[s]..t.b[k]])
+        out.push(c)
