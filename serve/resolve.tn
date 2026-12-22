@@ -11,10 +11,17 @@ const BUILTINS = " assert async_hooks buffer child_process cluster console const
 
 struct Resolver:
     paths: [str]            # tsconfig's (see tsconfig.Config)
-    seen: task.SharedMap         # what was looked up already
+    aliases: [Alias]        # the Vite config's
+    root: str               # "/x" is in it, or else in `public`
+    public: str
+    seen: task.SharedMap    # what was looked up already
 
-fn resolver(paths: [str]) Resolver:
-    return Resolver(paths, task.shared_map())
+fn plain_resolver() Resolver:
+    return Resolver([], [], "", "", task.shared_map())
+
+# The same with nothing looked up yet.
+fn forget(r: Resolver) Resolver:
+    return Resolver(r.paths, r.aliases, r.root, r.public, task.shared_map())
 
 fn is_file(p: str) bool:
     s = fs.stat(p)
@@ -38,11 +45,18 @@ fn resolve(r: Resolver, spec: str, dir: str, esm: bool) str:
     r.seen.put(key, p)
     return p
 
-fn lookup(r: Resolver, spec: str, dir: str, esm: bool) str:
+fn lookup(r: Resolver, name: str, dir: str, esm: bool) str:
+    spec, changed = aliased(r.aliases, name)
+    if changed and spec.starts_with("."):
+        return file_at(tsconfig.join_path(r.root, spec), esm)
     if spec.starts_with("./") or spec.starts_with("../") or spec == "." or spec == "..":
         return file_at(tsconfig.join_path(dir, spec), esm)
     if spec.starts_with("/"):
-        return file_at(spec, esm)
+        for at in [r.root, "", r.public]:
+            f = file_at(at + spec, esm)
+            if f != "":
+                return f
+        return ""
     if spec.starts_with("node:") or spec.starts_with("virtual:"):   # (virtual: a Vite plugin's)
         return EMPTY
     if spec.starts_with("#"):
@@ -56,10 +70,10 @@ fn lookup(r: Resolver, spec: str, dir: str, esm: bool) str:
     p = from_paths(r, spec, esm)
     if p != "":
         return p
-    name, sub = split_name(spec)
+    pkg, sub = split_name(spec)
     d = dir
     while true:
-        base = d + "/node_modules/" + name
+        base = d + "/node_modules/" + pkg
         if fs.exists(base):
             b = browser_map(r, package_dir(r, dir)).field(spec)
             if b.is_false():
@@ -157,6 +171,26 @@ fn in_package(r: Resolver, pkg: str, sub: str, esm: bool) str:
         t = exports_target(ex, "." if sub == "" else "./" + sub, esm)
         return "" if t == "" else file_at(tsconfig.join_path(pkg, t), esm)
     return file_at(pkg if sub == "" else pkg + "/" + sub, esm)
+
+# A package's stylesheet: @import "pkg" or "pkg/x.css" ("style" in its package.json).
+fn package_css(r: Resolver, spec: str, dir: str) str:
+    pkg, sub = split_name(spec)
+    d = dir
+    while true:
+        base = d + "/node_modules/" + pkg
+        if fs.exists(base):
+            v = manifest(base)
+            t = v.field("exports").field("." if sub == "" else "./" + sub).field("style").str_or("")
+            if t == "" and sub == "":
+                t = v.field("style").str_or("")
+            if t == "":
+                p = in_package(r, base, sub, true)
+                return real(p) if p != "" else real(base + "/" + sub) if is_file(base + "/" + sub) else ""
+            return real(tsconfig.join_path(base, t))
+        if d == "/" or d == "":
+            return ""
+        d = tsconfig.dir_of(d)
+    return ""
 
 # "exports" (or "imports") -> the target for a key, "" when it has none.
 fn exports_target(ex: json.Value, key: str, esm: bool) str:

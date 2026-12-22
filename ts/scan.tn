@@ -19,8 +19,15 @@ struct Comp:                # a top-level function React Fast Refresh may track
     key: str                # the hooks it calls, in order: when this changes, its state is reset
     hooks: [str]            # its own (not React's) hooks, as expressions
 
+struct Glob:                # import.meta.glob(patterns, options); its place in the code: globs_mark
+    patterns: [str]
+    eager: bool
+    query: str              # "?raw", ...
+    name: str               # the export to take ("": the module)
+
 struct Scan:
     code: str
+    globs: [Glob]
     deps: [Dep]
     comps: [Comp]
     esm: bool               # has top-level import / export, or import.meta
@@ -158,7 +165,7 @@ fn is_es_module(src: str) bool:
 
 fn scan(src: str, want_comps: bool) Scan:
     t = toks(src)
-    r = Scan("", [], [], false, -1, -1)
+    r = Scan("", [], [], [], false, -1, -1)
     n = len(t.kind)
     last = 0
     dead_a = 0
@@ -190,6 +197,13 @@ fn scan(src: str, want_comps: bool) Scan:
                     add_dep(&r, t_str(src, t, i + 2), DEP_IMPORT)
                 elif i + 2 < n and t.kind[i + 2] == T_TPL_HEAD and src[t.a[i + 2] + 1..t.b[i + 2]].starts_with("."):
                     add_dep(&r, template_pattern(src, t, i + 2), DEP_IMPORT)
+            elif t_op(t, i + 1, 46) and t_is(src, t, i + 2, "meta") and (t_is(src, t, i + 4, "glob") or t_is(src, t, i + 4, "globEager")) and t_op(t, i + 5, 40) and t.mate[i + 5] > 0:
+                r.code += src[last..t.a[i]] + globs_mark(len(r.globs))
+                r.globs.push(read_glob(src, t, i + 5, t_is(src, t, i + 4, "globEager")))
+                i = t.mate[i + 5]
+                last = t.b[i]
+                i += 1
+                continue
             elif t_op(t, i + 1, 46) and t_is(src, t, i + 2, "meta"):
                 r.code += src[last..t.a[i]] + "__meta"
                 last = t.b[i + 2]
@@ -218,6 +232,32 @@ fn scan(src: str, want_comps: bool) Scan:
     if want_comps:
         find_comps(src, t, &r.comps)
     return r
+
+fn globs_mark(k: int) str:
+    return f"\x00glob{k}\x00"
+
+fn read_glob(src: str, t: Toks, open: int, eager: bool) Glob:
+    g = Glob([], eager, "", "")
+    end = t.mate[open]
+    k = open + 1
+    stop = t.mate[k] if t_op(t, k, 91) and t.mate[k] > 0 else k
+    while k <= stop:
+        if t.kind[k] == T_STR or t.kind[k] == T_TPL:
+            g.patterns.push(t_str(src, t, k))
+        k += 1
+    while k < end:
+        if t_op(t, k + 1, 58) and k + 2 < end:
+            v = t_str(src, t, k + 2) if t.kind[k + 2] == T_STR else ""
+            if t_is(src, t, k, "eager"):
+                g.eager = t.kw[k + 2] == K_TRUE
+            elif t_is(src, t, k, "import"):
+                g.name = v if v != "*" else ""
+            elif t_is(src, t, k, "query") or t_is(src, t, k, "as"):
+                g.query = v if v == "" or v.starts_with("?") else "?" + v
+                if t_is(src, t, k, "as") and g.name == "" and v != "":
+                    g.name = "default"           # (as: "raw" gives the text itself)
+        k += 1
+    return g
 
 # `./locales/${lang}.json` -> "./locales/*.json": any file it may name
 fn template_pattern(src: str, t: Toks, i: int) str:

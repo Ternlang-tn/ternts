@@ -7,7 +7,9 @@ fn statements(p: mut P, top: bool):
 # Remove a whole statement (an interface, a type alias, `declare ...`) at `start`, keeping ASI the same.
 fn drop_from(p: mut P, start: int):
     emit_to(&p, start)
-    if p.last_asi and continues(&p):
+    p.dropped_at = start
+    p.dropped_semi = p.last_asi and continues(&p)
+    if p.dropped_semi:
         put(&p, ";")
     p.last_asi = false
     skip_pe(&p)
@@ -37,7 +39,16 @@ fn end_stmt(p: mut P):
 fn next_on_line(p: mut P) LexState:
     return peek_tok(&p)
 
+# A removed statement leaves the one before it last: without a ";", what's lowered to start with
+# "(" after it still needs one.
 fn statement(p: mut P, top: bool):
+    start = p.ts
+    asi = p.last_asi
+    any_statement(&p, top)
+    if asi and p.dropped_at == start and not p.dropped_semi:
+        p.last_asi = true
+
+fn any_statement(p: mut P, top: bool):
     start = p.ts
     emb = false
     if p.embedded:                               # the body of an if/else/loop/with (not a block)

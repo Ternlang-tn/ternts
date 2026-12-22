@@ -14,6 +14,7 @@ const BUCKET = 1500000      # source bytes in one of the page's scripts, about
 
 struct Site:
     cfg: Config
+    set: Settings
     public: str
     env: {str: str}
     runtime: str            # the directory with client.js
@@ -37,7 +38,7 @@ struct Clients:
 
 struct Options:
     dir: str
-    port: int
+    port: int               # 0 and "": the config's, or the defaults
     host: str
 
 fn fail(msg: str):
@@ -46,11 +47,15 @@ fn fail(msg: str):
 
 fn run(opt: Options):
     t0 = time.mono_ns()
-    root = real(tsconfig.absolute(opt.dir))
+    set = read_settings(real(tsconfig.absolute(opt.dir)))
+    root = real(set.root)
+    set.root = root
     if not fs.exists(root + "/index.html"):
         fail(f"no index.html in {root}")
-    site = load_site(root, opt)
-    index = fs.read(root + "/index.html")
+    site = load_site(root, opt, set)
+    index, bad = ejs(fs.read(root + "/index.html"), set)
+    if bad != "":
+        fail(bad)
     entries = page(index, "").entries
     if len(entries) == 0:
         fail("index.html has no <script type=\"module\" src=...>")
@@ -69,14 +74,16 @@ fn run(opt: Options):
     n = len(live.g.mods)
     state = task.shared(live)
     clients = task.shared(Clients([], 1))
-    site.cfg.res = resolver(site.cfg.res.paths)  # (drops what the first read looked up)
+    site.cfg.res = forget(site.cfg.res)  # (drops what the first read looked up)
     srv = routes(site, state, clients)
     srv.listen(site.host, site.port, fn(req) guard(site, req, fn(q) other(site, state.get(), q)))
-    print(f"  ternts serve  {n} modules in {(time.mono_ns() - t0) / 1000000} ms\n  http://localhost:{srv.port}/")
+    print(f"  ternts serve  {n} modules in {(time.mono_ns() - t0) / 1000000} ms\n  http://localhost:{srv.port}{set.base}")
+    for n in set.notes:
+        print("  note: " + n)
     os.flush()
     watch(site, state, clients)
 
-fn load_site(root: str, opt: Options) Site:
+fn load_site(root: str, opt: Options, set: Settings) Site:
     o = ts.opts()
     o.use_define = true
     o.jsx = ts.JSX_DEV
@@ -93,12 +100,26 @@ fn load_site(root: str, opt: Options) Site:
             o.jsx = ts.JSX_DEV
         paths = c.paths
     pub = upward(root, fn(d) fs.stat(d + "/public").is_dir)
+    pub = pub + "/public" if pub != "" else ""
+    if set.public != "":
+        pub = "" if set.public == "-" else dir_setting(set, set.public)
     edir = upward(root, fn(d) fs.exists(d + "/.env") or fs.exists(d + "/.env.development") or fs.exists(d + "/.env.local"))
+    if set.env_dir != "":
+        edir = dir_setting(set, set.env_dir)
     env: {str: str} = {}
     if edir != "":
         env = load_env(edir)
     exe = fs.stat(os.executable())
-    return Site(Config(root, o, resolver(paths), f"{exe.size} {exe.modified} {json.encode(o)}"), pub + "/public" if pub != "" else "", env, runtime_dir(), opt.port, opt.host)
+    build = f"{exe.size} {exe.modified} {json.encode(o)} {set.svg_all} {set.scss_head}"
+    res = Resolver(paths, set.aliases, root, pub, task.shared_map())
+    port = opt.port if opt.port > 0 else set.port if set.port > 0 else 5173
+    host = opt.host if opt.host != "" else set.host if set.host != "" and set.host != "localhost" else "127.0.0.1"
+    shown = {"MODE": "development", "BASE_URL": set.base, "DEV": "true", "PROD": "false"}
+    for k, v in env:
+        for pre in set.prefixes:
+            if k.starts_with(pre):
+                shown[k] = v
+    return Site(Config(root, o, res, set.svg_all, set.scss_head, build), set, pub, shown, runtime_dir(), port, host)
 
 # client.js is beside the program (npm), or in the checkout's js/serve.
 fn runtime_dir() str:
@@ -122,7 +143,8 @@ fn report_one(g: Graph, c: Config, id: int):
         return
     for k in 0..len(m.to):
         if m.deps[k].spec.starts_with("virtual:"):
-            os.eprint(f"  warning: {name_of(c, m.path)}: \"{m.deps[k].spec}\" comes from a Vite plugin; it does nothing here")
+            if not m.deps[k].spec.starts_with("virtual:pwa-"):
+                os.eprint(f"  warning: {name_of(c, m.path)}: \"{m.deps[k].spec}\" comes from a Vite plugin; it does nothing here")
         if m.to[k] == NONE:
             os.eprint(f"  warning: {name_of(c, m.path)}: can't find \"{m.deps[k].spec}\"")
 
@@ -165,14 +187,14 @@ fn cached(req: http.Request, tag: str, make: fn() str) http.Response:
     return r
 
 fn prelude(s: Site, worker: bool) str:
-    env = "\"MODE\":\"development\",\"DEV\":true,\"PROD\":false,\"SSR\":false,\"BASE_URL\":\"/\""
+    env = "\"DEV\":true,\"PROD\":false,\"SSR\":false"
     for k, v in s.env:
-        if k.starts_with("VITE_") or k == "MODE":
+        if k != "DEV" and k != "PROD":
             env += "," + json.encode(k) + ":" + json.encode(v)
     w = "true" if worker else "false"
     rt = fs.read(s.runtime + "/react-refresh-runtime.js")
     client = fs.read(s.runtime + "/client.js")
-    return "(()=>{const module={exports:{}},exports=module.exports,process={env:{NODE_ENV:\"development\"}};\n" + rt + "\nself.__RT=module.exports})();\nself.__ternts={env:{" + env + "},worker:" + w + "};\n" + client
+    return "(()=>{const module={exports:{}},exports=module.exports,process={env:{NODE_ENV:\"development\"}};\n" + rt + "\nself.__RT=module.exports})();\nself.__ternts={env:{" + env + "},worker:" + w + "};\n" + defines_js(s.set) + client
 
 fn starts(ids: [int]) str:
     return f"__start({json.encode(ids)});\n"
@@ -260,7 +282,16 @@ fn send_file(path: str) http.Response:
     r.set_header("Cache-Control", "no-cache")
     return r
 
-fn other(s: Site, l: Live, req: http.Request) http.Response:
+fn other(s: Site, l: Live, asked: http.Request) http.Response:
+    via = proxy_for(s.set, asked.path)
+    if via >= 0 and not asked.path.starts_with("/@"):
+        return proxied(s.set, via, asked)
+    req = asked
+    if s.set.base != "/":
+        if req.path.starts_with(s.set.base):
+            req.path = req.path[len(s.set.base) - 1..]
+        elif req.path == "/" or req.path + "/" == s.set.base:
+            return http.redirect(s.set.base)
     if req.method != "GET" and req.method != "HEAD":
         return http.not_found()
     if s.public != "" and req.path != "/":
@@ -274,7 +305,10 @@ fn other(s: Site, l: Live, req: http.Request) http.Response:
         k = last.find("/")
     if req.path.starts_with("/@") or last.find(".") >= 0 and last != "index.html":
         return http.not_found()
-    r = http.html(page(fs.read(s.cfg.root + "/index.html"), scripts(l)).html)
+    index, bad = ejs(fs.read(s.cfg.root + "/index.html"), s.set)
+    if bad != "":
+        return http.status(500, "ternts serve: " + bad)
+    r = http.html(page(html_env(index, s.env), scripts(l)).html)
     r.set_header("Cache-Control", "no-cache")
     return r
 
@@ -314,6 +348,7 @@ fn broadcast(clients: shared[Clients], msg: str):
 
 # Polls the app's own files; npm's don't change under a running server.
 fn watch(s: Site, state: shared[Live], clients: shared[Clients]):
+    set_at = fs.stat(s.set.file).modified
     page_at = fs.stat(s.cfg.root + "/index.html").modified
     every = 50
     while true:
@@ -331,12 +366,16 @@ fn watch(s: Site, state: shared[Live], clients: shared[Clients]):
         if at != page_at:
             page_at = at
             broadcast(clients, "{\"type\":\"reload\"}")
+        if s.set.file != "" and fs.stat(s.set.file).modified != set_at:
+            set_at = fs.stat(s.set.file).modified
+            print(f"  {name_of(s.cfg, s.set.file)} changed: restart to use it")
+            os.flush()
         if len(changed) == 0:
             continue
         time.sleep(5)                            # (an editor may still be writing)
         t1 = time.mono_ns()
         cfg = s.cfg
-        cfg.res = resolver(cfg.res.paths)        # (files may have come or gone)
+        cfg.res = forget(cfg.res)        # (files may have come or gone)
         before = len(l.g.mods)
         read_from(&l.g, cfg, changed)
         l.version += 1

@@ -71,7 +71,7 @@ fn compile_scss(path: str, src: str, res: Resolver) SassOut:
 
 fn print_css(path: str):
     f = real(path)
-    r = compile_scss(f, fs.read(f), resolver([]))
+    r = compile_scss(f, fs.read(f), plain_resolver())
     if r.err != "":
         os.eprint(r.err)
         os.exit(1)

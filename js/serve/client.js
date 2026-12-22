@@ -48,6 +48,9 @@
   // An empty module: whatever is imported from it is a function that does nothing.
   const nothing = new Proxy({ __esModule: true }, { get: (t, k) => (k === '__esModule' ? true : typeof k === 'symbol' || k === 'then' ? undefined : noop) });
   const noop = () => noop;
+  // vite-plugin-pwa's modules: there's no service worker in development.
+  const pwa = { __esModule: true, registerSW: noop, useRegisterSW: () => ({ needRefresh: [false, noop], offlineReady: [false, noop], updateServiceWorker: async () => {} }) };
+  const virtual = (spec) => (spec.startsWith('virtual:pwa-register') ? pwa : nothing);
 
   // ---- modules
   self.__def = (id, name, deps, fn, nodeEsm) => { defs.set(id, { name, deps, fn, nodeEsm }); };
@@ -63,14 +66,15 @@
     const need = (spec) => {
       const to = d.deps[spec];
       if (typeof to === 'string') return to;       // an asset: its URL
-      if (to === -2) return nothing;
+      if (to === -2) return virtual(spec);
+      if (to === -1 && /\.(css|scss)(\?|$)/.test(d.name)) { console.warn(`Can't find the stylesheet "${spec}", imported by ${d.name}`); return {}; }
       if (to === undefined || to === -1) throw new Error(`Can't find "${spec}", imported by ${d.name}`);
       return load(to, id);
     };
     const imp = (spec) => {
       const to = d.deps['import ' + spec];
       if (typeof to === 'string') return Promise.resolve({ default: to });
-      if (to === -2) return Promise.resolve(nothing);
+      if (to === -2) return Promise.resolve(virtual(spec));
       if (to === undefined) return import(/* @vite-ignore */ spec);
       if (to === -1) return Promise.reject(new Error(`Can't find "${spec}", imported by ${d.name}`));
       return (defs.has(to) ? Promise.resolve() : chunk(to)).then(() => star(load(to, id), needsNode(d, to)));

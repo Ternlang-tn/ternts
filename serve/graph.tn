@@ -3,6 +3,7 @@
 import crypto
 import fs
 import json
+import re
 import ts
 import tsconfig
 
@@ -11,6 +12,9 @@ const K_CSS = 1
 const K_JSON = 2
 const K_ASSET = 3           # served as it is; importing it gives its URL
 const K_RAW = 4             # "x.txt?raw": its text
+const K_SVG = 5             # "x.svg?react": a component
+const K_INLINE = 6          # "x.css?inline": its text, not put in the page
+const K_WORKER = 7          # "x.ts?worker": a class that starts it
 
 const NONE = -1             # an import that names no file
 const NOTHING = -2          # an import of an empty module
@@ -32,6 +36,8 @@ struct Config:
     root: str               # the app's directory
     opts: ts.Opts           # for .ts, .tsx and .jsx files
     res: Resolver
+    svg_all: bool           # an imported .svg is a component without ?react too
+    scss_head: str          # put before every .scss file of the app
     build: str              # this program's own version: a new one makes new text
 
 struct Text:
@@ -46,6 +52,12 @@ fn kind_of(path: str, query: str) int:
         return K_RAW
     if query == "url":
         return K_ASSET
+    if query == "react":
+        return K_SVG
+    if query == "inline" and (path.ends_with(".css") or path.ends_with(".scss")):
+        return K_INLINE
+    if query == "worker" or query == "sharedworker":
+        return K_WORKER
     for e in [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx", ".jsx"]:
         if path.ends_with(e):
             return K_JS
@@ -75,12 +87,20 @@ fn compile(c: Config, path: str, kind: int) Text:
         return Text("module.exports=" + json.encode(src) + ";", [], 0, "", [])
     if kind == K_JSON:
         return Text("module.exports=" + (src if src.trim() != "" else "{}") + ";", [], 0, "", [])
-    if kind == K_CSS:
+    if kind == K_SVG:
+        code, err = svg_component(src)
+        if err != "":
+            return Text("", [], 0, f"{name_of(c, path)}: {err}", [])
+        return Text(code, [ts.Dep("react", ts.DEP_REQUIRE)], 1, "", [])
+    if kind == K_WORKER:
+        self_ = "./" + path[len(tsconfig.dir_of(path)) + 1..]
+        return Text(f"module.exports=function(o){{return new Worker(__url({json.encode(self_)}),o)}};", [ts.Dep(self_, ts.DEP_URL)], 0, "", [])
+    if kind == K_CSS or kind == K_INLINE:
         files: [str] = []
         if path.ends_with(".sass"):
             return Text("", [], 0, f"{name_of(c, path)}: the indented Sass syntax isn't supported yet (.scss is)", [])
         if path.ends_with(".scss"):
-            sc = compile_scss(path, src, c.res)
+            sc = compile_scss(path, c.scss_head + src if is_user(path) else src, c.res)
             if sc.err != "":
                 return Text("", [], 0, f"{name_of(c, path)}: {sc.err}", sc.files)
             src = sc.css
@@ -89,6 +109,8 @@ fn compile(c: Config, path: str, kind: int) Text:
         if path.find(".module.") > 0:
             local = "_" + crypto.hex(crypto.sha256(path))[..6]
         r = css_module(src, name_of(c, path), local)
+        if kind == K_INLINE:
+            r.code = "const __css=(n,t)=>{module.exports=t};" + r.code
         return Text(r.code, r.deps, 0, "", files)
     node = 1
     user = is_user(path)
@@ -120,13 +142,132 @@ fn compile(c: Config, path: str, kind: int) Text:
         return Text("", s.deps, 1, f"{name_of(c, path)}{at}: a bracket here is never closed", [])
     if s.await_at >= 0:
         return Text("", s.deps, 1, f"{name_of(c, path)}: top-level await isn't supported yet", [])
+    dirs: [str] = []
     code = s.code
+    for k in 0..len(s.globs):
+        code = code.replace(ts.globs_mark(k), glob_object(c, s.globs[k], path, &s.deps, &dirs))
     for m in s.comps:
         hooks = ",".join(m.hooks)
         code += f"\n__refresh({json.encode(m.name)},{m.name},{json.encode(m.key)},()=>[{hooks}]);"
     if node_esm(c.res, path):
         node = 2
-    return Text(code, s.deps, node, "", [])
+    return Text(code, s.deps, node, "", dirs)
+
+# What import.meta.glob(...) gives: {"./a.ts": () => import("./a.ts")}. The directories it looks in
+# are watched, for files that come and go.
+fn glob_object(c: Config, g: ts.Glob, path: str, deps: mut [ts.Dep], dirs: mut [str]) str:
+    here = tsconfig.dir_of(path)
+    found: [str] = []
+    for given in g.patterns:
+        if given.starts_with("!"):
+            continue
+        p, changed = aliased(c.res.aliases, given)
+        full = p if changed and p.starts_with("/") else c.root + p if p.starts_with("/") else tsconfig.join_path(here, p)
+        cut = len(full)
+        for k in 0..len(full):
+            if full.byte(k) == 42 or full.byte(k) == 63 or full.byte(k) == 91 or full.byte(k) == 123:
+                cut = k
+                break
+        while cut > 0 and full.byte(cut - 1) != 47:
+            cut -= 1
+        list: [str] = []
+        walk_files(full[..max(cut - 1, 0)], full.find("**") >= 0 or full[cut..].find("/") >= 0, &list, &dirs)
+        want = re.must(glob_regex(full))
+        for f in list:
+            if want.test(f) and f != path:
+                key = f[len(c.root)..] if (p.starts_with("/") or changed) and f.starts_with(c.root + "/") else relative_to(here, f)
+                if not (key in found):
+                    found.push(key)
+    out: [str] = []
+    for key in found.sorted():
+        if excluded(c, g, here, key):
+            continue
+        spec = json.encode(key + g.query)
+        pick = "" if g.name == "" else "[" + json.encode(g.name) + "]"
+        if g.eager:
+            add_css_deps_to(&deps, key + g.query, ts.DEP_REQUIRE)
+            out.push(f"{json.encode(key)}:__importStar(require({spec})){pick}")
+        else:
+            add_css_deps_to(&deps, key + g.query, ts.DEP_IMPORT)
+            then = "" if pick == "" else f".then((m)=>m{pick})"
+            out.push(f"{json.encode(key)}:()=>__import({spec}){then}")
+    return "({" + ",".join(out) + "})"
+
+fn excluded(c: Config, g: ts.Glob, here: str, key: str) bool:
+    full = c.root + key if key.starts_with("/") else tsconfig.join_path(here, key)
+    for given in g.patterns:
+        if given.starts_with("!"):
+            p = given[1..]
+            if not p.starts_with("/") and not p.starts_with("."):
+                p = "**/" + p
+            if re.must(glob_regex(c.root + p if p.starts_with("/") else tsconfig.join_path(here, p))).test(full):
+                return true
+    return false
+
+fn add_css_deps_to(deps: mut [ts.Dep], spec: str, kind: int):
+    for d in deps:
+        if d.spec == spec and d.kind == kind:
+            return
+    deps.push(ts.Dep(spec, kind))
+
+fn walk_files(dir: str, deep: bool, out: mut [str], dirs: mut [str]):
+    if not fs.stat(dir).is_dir:
+        return
+    dirs.push(dir)
+    for name in fs.list(dir):
+        if name.starts_with(".") or name == "node_modules":
+            continue
+        p = dir + "/" + name
+        if fs.stat(p).is_dir:
+            if deep:
+                walk_files(p, true, &out, &dirs)
+        else:
+            out.push(p)
+
+fn relative_to(dir: str, f: str) str:
+    d = dir
+    up = "./"
+    while not f.starts_with(d + "/"):
+        d = tsconfig.dir_of(d)
+        up = "../" if up == "./" else up + "../"
+        if d == "/" or d == "":
+            return up + f[1..]
+    return up + f[len(d) + 1..]
+
+fn glob_regex(p: str) str:
+    out = "^"
+    i = 0
+    open = 0
+    while i < len(p):
+        c = p.byte(i)
+        if c == 42 and i + 1 < len(p) and p.byte(i + 1) == 42:
+            i += 2
+            if i < len(p) and p.byte(i) == 47:
+                i += 1
+                out += "(?:.*/)?"
+            else:
+                out += ".*"
+            continue
+        if c == 42:
+            out += "[^/]*"
+        elif c == 63:
+            out += "[^/]"
+        elif c == 123:
+            out += "(?:"
+            open += 1
+        elif c == 125 and open > 0:
+            out += ")"
+            open -= 1
+        elif c == 44 and open > 0:
+            out += "|"
+        elif c == 91 or c == 93:
+            out += p[i..i + 1]
+        elif c >= 128:
+            out += p[i..i + 1]
+        else:
+            out += re.escape(p[i..i + 1])
+        i += 1
+    return out + "$"
 
 struct Found:
     text: Text
@@ -152,9 +293,13 @@ fn find_all(c: Config, key: str) Found:
     for d in deps:
         spec, q = split_query(d.spec)
         to = resolve(c.res, spec, dir, t.node > 0)
+        if to == "" and (kind_of(path, query) == K_CSS or kind_of(path, query) == K_INLINE) and spec.starts_with("./"):
+            to = package_css(c.res, spec[2..], dir)     # (CSS writes "pkg/x.css" as it would "x.css")
         if to != "" and to != EMPTY and d.kind == ts.DEP_URL and kind_of(to, "") != K_JS:
             q = "url"
-        if q != "raw" and q != "url":
+        if q == "" and c.svg_all and to.ends_with(".svg") and d.kind != ts.DEP_URL and is_user(path):
+            q = "react"
+        if q != "raw" and q != "url" and q != "react" and q != "inline" and q != "worker" and q != "sharedworker":
             q = ""
         f.files.push(to + "?" + q if q != "" and to != "" and to != EMPTY else to)
     return f
@@ -202,6 +347,12 @@ fn module_id(g: mut Graph, key: str, fresh: mut [int]) int:
 fn key_of(m: Mod) str:
     if m.kind == K_RAW:
         return m.path + "?raw"
+    if m.kind == K_SVG:
+        return m.path + "?react"
+    if m.kind == K_INLINE:
+        return m.path + "?inline"
+    if m.kind == K_WORKER:
+        return m.path + "?worker"
     if m.kind == K_ASSET and kind_of(m.path, "") != K_ASSET:
         return m.path + "?url"
     return m.path
@@ -296,7 +447,7 @@ fn define(g: Graph, c: Config, id: int) str:
     if t.err != "":
         code = "throw new SyntaxError(" + json.encode(t.err) + ");"
     map = ",".join(deps)
-    return f"__def({id},{json.encode(name_of(c, m.path))},{{{map}}},function({PARAMS}){{" + code + f"\n}},{t.node});\n"
+    return f"__def({id},{json.encode(name_of(c, key_of(m)))},{{{map}}},function({PARAMS}){{" + code + f"\n}},{t.node});\n"
 
 const PARAMS = "module,exports,require,__import,__meta,__url,__refresh,__importDefault,__importStar,__exportStar"
 

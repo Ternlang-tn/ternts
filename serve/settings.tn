@@ -1,0 +1,416 @@
+# What `ternts serve` takes from a Vite config: its settings, and what each plugin would do.
+# The common plugins' work is built in; the rest are named at startup.
+import fs
+import http
+import json
+import os
+import re
+import tsconfig
+
+struct Alias:
+    name: str               # an import's exact name, or its first part ("" for a pattern)
+    pattern: str
+    to: str
+
+struct Proxy:
+    pre: str                # a path's start, or "^..." for a pattern
+    target: str
+    host: bool              # send the target's own Host (changeOrigin)
+    rewrite: V
+
+struct Settings:
+    file: str               # the config ("" without one)
+    notes: [str]            # what doesn't apply here
+    root: str
+    base: str
+    public: str             # "" the default, "-" none
+    env_dir: str
+    prefixes: [str]
+    defines: [str]          # pairs: name, JavaScript expression
+    aliases: [Alias]
+    port: int               # 0: not set
+    host: str
+    proxies: [Proxy]
+    svg_all: bool           # every imported .svg is a component, not only "x.svg?react"
+    ejs: bool               # index.html is a template
+    ejs_data: V
+    scss_head: str          # css.preprocessorOptions.scss.additionalData
+    eval: Eval              # for the functions in it (a proxy's rewrite)
+
+const CONFIGS = ["vite.config.ts", "vite.config.mts", "vite.config.js", "vite.config.mjs", "vite.config.cts", "vite.config.cjs"]
+
+fn no_settings(root: str) Settings:
+    return Settings("", [], root, "/", "", "", ["VITE_"], [], [], 0, "", [], false, false, V.VUndef, "", evaluator("", root + "/x"))
+
+fn read_settings(dir: str) Settings:
+    s = no_settings(dir)
+    for f in CONFIGS:
+        if is_file(dir + "/" + f):
+            s.file = dir + "/" + f
+            break
+    if s.file == "":
+        return s
+    v, e = eval_config(s.file)
+    s.eval = e
+    if v is VObj(keys, vals):
+        for k in 0..len(keys):
+            setting(&s, keys[k], vals[k])
+    else:
+        s.notes.push(f"can't read its settings ({why_not(v)}); using the defaults")
+    return s
+
+fn why_not(v: V) str:
+    if v is VUnk(w):
+        return w
+    return describe(v)
+
+fn note_unknown(s: mut Settings, name: str, v: V):
+    s.notes.push(f"{name}: can't work it out ({why_not(v)}); left out")
+
+fn dir_setting(s: Settings, v: str) str:
+    return v if v.starts_with("/") else tsconfig.join_path(s.root, "./" + v)
+
+fn want_str(s: mut Settings, name: str, v: V, or_else: str) str:
+    match v:
+        VStr(t):
+            return t
+        VUndef:
+            return or_else
+        _:
+            note_unknown(&s, name, v)
+            return or_else
+
+fn setting(s: mut Settings, key: str, v: V):
+    e = s.eval
+    match key:
+        "root":
+            t = want_str(&s, key, v, "")
+            if t != "":
+                s.root = dir_setting(s, t)
+        "base":
+            t = want_str(&s, key, v, "/")
+            if t.find("://") >= 0 or t == "" or t == "./":
+                t = "/"                          # (Vite's dev server does the same)
+            s.base = t if t.ends_with("/") else t + "/"
+        "publicDir":
+            if v is VBool(b):
+                s.public = "-" if not b else ""
+            else:
+                s.public = want_str(&s, key, v, "")
+        "envDir":
+            s.env_dir = want_str(&s, key, v, "")
+        "envPrefix":
+            s.prefixes = texts(v)
+        "define":
+            if v is VObj(names, vals):
+                for k in 0..len(names):
+                    if vals[k] is VStr(t):
+                        s.defines.push(names[k])
+                        s.defines.push(t)
+                        continue
+                    t, ok = to_json(vals[k])
+                    if ok:
+                        s.defines.push(names[k])
+                        s.defines.push(t)
+                    else:
+                        note_unknown(&s, "define." + names[k], vals[k])
+            else:
+                note_unknown(&s, key, v)
+        "resolve":
+            read_aliases(&s, member(e, v, "alias"))
+        "server":
+            read_server(&s, v)
+        "css":
+            scss = member_or(e, member_or(e, v, "preprocessorOptions"), "scss")
+            head = member_or(e, scss, "additionalData")
+            s.scss_head = want_str(&s, "css.preprocessorOptions.scss.additionalData", head, "")
+            if not is_missing(member_or(e, member_or(e, v, "preprocessorOptions"), "less")):
+                s.notes.push("css.preprocessorOptions.less: Less isn't supported")
+        "plugins":
+            read_plugin(&s, v)
+        _:
+            pass                                 # (build, preview, optimizeDeps, test, ...: not the dev server's)
+
+fn is_missing(v: V) bool:
+    match v:
+        VUndef:
+            return true
+        _:
+            return false
+
+fn member_or(e: Eval, v: V, name: str) V:
+    return V.VUndef if is_missing(v) else member(e, v, name)
+
+fn read_aliases(s: mut Settings, v: V):
+    if v is VObj(keys, vals):
+        for k in 0..len(keys):
+            add_alias(&s, V.VStr(keys[k]), vals[k])
+    elif v is VArr(items):
+        for x in items:
+            add_alias(&s, member(s.eval, x, "find"), member(s.eval, x, "replacement"))
+    elif not is_missing(v):
+        note_unknown(&s, "resolve.alias", v)
+
+fn add_alias(s: mut Settings, find: V, to: V):
+    if to is VStr(t):
+        if find is VStr(f):
+            s.aliases.push(Alias(f, "", t))
+            return
+        if find is VRe(p):
+            match re.compile(p):
+                Ok(r):
+                    s.aliases.push(Alias("", p, t))
+                Err(m):
+                    s.notes.push(f"resolve.alias: the pattern /{p}/ isn't supported ({m}); left out")
+            return
+    name, ok = text_of(find)
+    note_unknown(&s, "resolve.alias " + name, to)
+
+fn read_server(s: mut Settings, v: V):
+    e = s.eval
+    port = member(e, v, "port")
+    if port is VNum(x):
+        s.port = int(x)
+    elif not is_missing(port):
+        note_unknown(&s, "server.port", port)
+    host = member(e, v, "host")
+    if host is VStr(h):
+        s.host = h
+    if host is VBool(b):
+        s.host = "0.0.0.0" if b else ""
+    if truth(member(e, v, "https")) != 0:
+        s.notes.push("server.https: only http is supported")
+    list = member(e, v, "proxy")
+    if list is VObj(keys, vals):
+        for k in 0..len(keys):
+            p = Proxy(keys[k], "", false, V.VUndef)
+            if vals[k] is VStr(t):
+                p.target = t
+            else:
+                p.target = text_or(member(e, vals[k], "target"), "")
+                p.host = truth(member(e, vals[k], "changeOrigin")) == 1
+                p.rewrite = member(e, vals[k], "rewrite")
+                if truth(member(e, vals[k], "ws")) == 1:
+                    s.notes.push(f"server.proxy {keys[k]}: WebSockets aren't passed on, only requests")
+            if p.target.ends_with("/"):
+                p.target = p.target[..len(p.target) - 1]
+            if p.target == "" or p.target == "undefined":
+                note_unknown(&s, "server.proxy " + keys[k], vals[k])
+            else:
+                s.proxies.push(p)
+    elif not is_missing(list):
+        note_unknown(&s, "server.proxy", list)
+
+# Built in, or only for production builds.
+const FINE = " @vitejs/plugin-react @vitejs/plugin-react-swc @vitejs/plugin-react-refresh vite-tsconfig-paths vite-plugin-sitemap vite-plugin-compression vite-plugin-compression2 rollup-plugin-visualizer vite-bundle-visualizer vite-bundle-analyzer @vitejs/plugin-legacy vite-plugin-inspect vite-plugin-dts vite-plugin-imagemin vite-plugin-image-optimizer vite-plugin-static-copy-build @rollup/plugin-terser vite-plugin-minify vite-plugin-webfont-dl vite-plugin-css-injected-by-js vite-plugin-singlefile vite-plugin-lib-inject-css @sentry/vite-plugin vite-plugin-remove-console vite-plugin-full-reload "
+const FRAMEWORKS = {"@sveltejs/kit/vite": "SvelteKit", "@sveltejs/vite-plugin-svelte": "Svelte", "@vitejs/plugin-vue": "Vue", "@vitejs/plugin-vue2": "Vue", "vite-plugin-solid": "Solid", "@builder.io/qwik/optimizer": "Qwik", "@remix-run/dev": "Remix", "@react-router/dev/vite": "React Router's framework mode", "@tanstack/react-start/plugin/vite": "TanStack Start", "@analogjs/vite-plugin-angular": "Angular", "astro/config": "Astro"}
+
+fn read_plugin(s: mut Settings, v: V):
+    match v:
+        VArr(items):
+            for x in items:
+                read_plugin(&s, x)
+        VCall(mod, name, args):
+            known_plugin(&s, mod, name, args)
+        VRef(mod, name):
+            known_plugin(&s, mod, name, [])
+        VObj(keys, vals):
+            s.notes.push(f"plugin \"{text_or(member(s.eval, v, "name"), "(written in the config)")}\": the config's own plugins don't run here")
+        VUnk(w):
+            s.notes.push(f"a plugin it can't work out ({w}): it doesn't run here")
+        VFn(id):
+            s.notes.push("a plugin that's a function: it doesn't run here")
+        _:
+            pass                                 # false, null, undefined: off
+
+fn known_plugin(s: mut Settings, mod: str, name: str, args: [V]):
+    e = s.eval
+    opt = cfg_arg(args, 0)
+    if mod in FRAMEWORKS:
+        fail(f"{FRAMEWORKS[mod]} isn't supported: this server is for React and plain TypeScript apps")
+    if FINE.find(" " + mod + " ") >= 0:
+        return
+    match mod:
+        "vite-plugin-svgr":
+            for p in texts(member_or(e, opt, "include")):
+                if p.ends_with(".svg"):
+                    s.svg_all = true
+        "vite-plugin-ejs":
+            s.ejs = true
+            s.ejs_data = overlaid(s.ejs_data if not is_missing(s.ejs_data) else V.VObj([], []), opt)
+        "vite-plugin-html":
+            data = member_or(e, member_or(e, opt, "inject"), "data")
+            if not is_missing(data):
+                s.ejs = true
+                s.ejs_data = overlaid(V.VObj([], []), data)
+        "vite-plugin-pwa":
+            pass                                 # (no service worker in development, its default)
+        "vite-plugin-checker":
+            s.notes.push("vite-plugin-checker: no type checking here; run `tsc --noEmit --watch` beside it")
+        "@tanstack/router-plugin/vite" | "@tanstack/router-vite-plugin":
+            s.notes.push(f"{mod}: routes come from the generated routeTree.gen.ts as it is; run `tsr watch` to add routes")
+        "@tailwindcss/vite":
+            s.notes.push("@tailwindcss/vite: Tailwind isn't supported yet, so its classes have no styles")
+        _:
+            who = "this app's own plugin" if mod.starts_with(".") else "it"
+            s.notes.push(f"plugin {name if name != "default" else mod} ({mod}): {who} doesn't run here")
+
+# ---------------------------------------------------------------- aliases
+
+# An import's name after the config's aliases, and whether one applied.
+fn aliased(aliases: [Alias], spec: str) (str, bool):
+    for a in aliases:
+        if a.pattern != "":
+            r = re.must(a.pattern)
+            if r.test(spec):
+                return r.replace_first(spec, a.to), true
+        elif spec == a.name:
+            return a.to, true
+        elif spec.starts_with(a.name if a.name.ends_with("/") else a.name + "/"):
+            return a.to + spec[len(a.name)..], true
+    return spec, false
+
+# ---------------------------------------------------------------- defines
+
+# As in Vite's dev server, a define is a global: `__APP__`, or `process.env.X` in an object.
+fn defines_js(s: Settings) str:
+    out = ""
+    made: {str: bool} = {}
+    for k in 0..len(s.defines) / 2:
+        name = s.defines[2 * k]
+        if name.starts_with("import.meta.env."):
+            out += f"self.__ternts.env[{json.encode(name[16..])}]=({s.defines[2 * k + 1]});\n"
+            continue
+        parts = name.split(".")
+        at = "self"
+        for j in 0..len(parts) - 1:
+            at += "[" + json.encode(parts[j]) + "]"
+            if not (at in made):
+                made[at] = true
+                out += f"{at}??={{}};\n"
+        out += f"{at}[{json.encode(parts[len(parts) - 1])}]=({s.defines[2 * k + 1]});\n"
+    return out
+
+# ---------------------------------------------------------------- the proxy
+
+fn proxy_for(s: Settings, path: str) int:
+    for k in 0..len(s.proxies):
+        p = s.proxies[k].pre
+        if p.starts_with("^"):
+            if re.compile(p) is Ok(r):
+                if r.test(path):
+                    return k
+        elif path.starts_with(p):
+            return k
+    return -1
+
+const HOP = " connection keep-alive proxy-connection transfer-encoding upgrade te trailer content-length host accept-encoding "
+
+fn proxied(s: Settings, k: int, req: http.Request) http.Response:
+    p = s.proxies[k]
+    path = req.path + ("?" + req.raw_query if req.raw_query != "" else "")
+    if p.rewrite is VFn(id):
+        e = s.eval
+        e.steps = 0
+        if invoke(&e, id, [V.VStr(path)]) is VStr(t):
+            path = t
+        else:
+            return http.status(500, f"ternts serve: can't work out server.proxy {p.pre}'s rewrite")
+    heads = ""
+    for name, v in req.headers():
+        if HOP.find(" " + name + " ") < 0:
+            heads += http.header_line(name, v)
+    if not p.host:
+        heads += http.header_line("X-Forwarded-Host", req.header("host"))
+    cr = http.ClientRequest(req.method, p.target + path, heads, req.body, 120000, 0)
+    match http.try_fetch(cr):
+        Ok(r):
+            out = http.status(r.status, r.body)
+            out.content_type = r.content_type
+            for line in r.headers.split("\r\n"):
+                c = line.find(":")
+                if c > 0 and HOP.find(" " + line[..c].lower() + " ") < 0 and line[..c].lower() != "content-type":
+                    out.headers += line + "\r\n"
+            return out
+        Err(m):
+            return http.status(502, f"ternts serve: {p.target} didn't answer ({m})")
+
+# ---------------------------------------------------------------- index.html
+
+# <% if (x) { %> ... <% } else { %> ... <% } %>, <%= x %>, <%- x %>, as vite-plugin-ejs has them.
+fn ejs(html: str, s: Settings) (str, str):
+    if not s.ejs or html.find("<%") < 0:
+        return html, ""
+    out = ""
+    on_: [bool] = []                             # each open block: is it shown?
+    done: [bool] = []                            # ... and has a branch of it been?
+    data = V.VObj(["NODE_ENV", "isDev"], [V.VStr("development"), V.VBool(true)])
+    data = overlaid(data, s.ejs_data)
+    i = 0
+    while true:
+        k = html.find_from("<%", i)
+        if k < 0:
+            break
+        shown = not (false in on_)
+        if shown:
+            out += html[i..k]
+        e = html.find_from("%>", k)
+        if e < 0:
+            return html, "index.html: a <% without its %>"
+        code = html[k + 2..e]
+        i = e + 2
+        if code.starts_with("#"):
+            continue
+        if code.starts_with("=") or code.starts_with("-"):
+            if shown:
+                v = template_value(s, code[1..], data)
+                t, ok = text_of(v)
+                if not ok:
+                    return html, f"index.html: can't work out <%{code}%> ({why_not(v)})"
+                out += html_escape(t) if code.starts_with("=") else t
+            continue
+        c = code.trim()
+        if c.starts_with("}"):
+            if len(on_) == 0:
+                return html, "index.html: a <% } %> too many"
+            c = c[1..].trim()
+            on_.pop()
+            was = done.pop()
+            if c == "" or c == ";":
+                continue
+            if not c.starts_with("else"):
+                return html, f"index.html: <%{code}%> isn't supported"
+            c = c[4..].trim()
+            if c == "{":
+                on_.push(not was)
+                done.push(true)
+                continue
+            t = not was and truth(template_value(s, c[2..len(c) - 1], data)) == 1
+            on_.push(t)
+            done.push(was or t)
+            continue
+        if not (c.starts_with("if") and c.ends_with("{")):
+            return html, f"index.html: <%{code}%> isn't supported (if, else and values are)"
+        t = truth(template_value(s, c[2..len(c) - 1], data)) == 1
+        on_.push(t)
+        done.push(t)
+    return out + html[i..], ""
+
+fn html_escape(s: str) str:
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&#34;")
+
+fn template_value(s: Settings, code: str, data: V) V:
+    e = evaluator(code, s.root + "/index.html")
+    if data is VObj(keys, vals):
+        for k in 0..len(keys):
+            e.scopes[0].vars[keys[k]] = vals[k]
+    return value(&e)
+
+# %VITE_X%, %MODE%, %BASE_URL%
+fn html_env(html: str, env: {str: str}) str:
+    if html.find("%") < 0:
+        return html
+    out = html
+    for k, v in env:
+        out = out.replace("%" + k + "%", v)
+    return out

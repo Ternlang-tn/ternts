@@ -47,7 +47,7 @@ fn main():
     watch(p.src, p.out, p.o, cli.has(rest, "--no-spec"), [], false)
 
 fn serve_options(argv: [str]) serve.Options:
-    o = serve.Options(".", 5173, "127.0.0.1")
+    o = serve.Options(".", 0, "")
     k = 2
     while k < len(argv):
         if argv[k] == "--port" and k + 1 < len(argv):

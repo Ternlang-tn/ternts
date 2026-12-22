@@ -1,0 +1,103 @@
+# "x.svg?react": the drawing as a React component, as vite-plugin-svgr makes it (props go on <svg>).
+import json
+
+fn svg_component(src: str) (str, str):
+    a = svg_tag(src)
+    if a < 0:
+        return "", "no <svg> in it"
+    i = a + 4
+    n = len(src)
+    attrs: [str] = []
+    while i < n and src.byte(i) != 62 and not (src.byte(i) == 47 and i + 1 < n and src.byte(i + 1) == 62):
+        if src.byte(i) <= 32:
+            i += 1
+            continue
+        s = i
+        while i < n and src.byte(i) > 32 and src.byte(i) != 61 and src.byte(i) != 62 and src.byte(i) != 47:
+            i += 1
+        name = src[s..i]
+        while i < n and src.byte(i) <= 32:
+            i += 1
+        if i >= n or src.byte(i) != 61:
+            i = max(i, s + 1)
+            continue
+        i += 1
+        while i < n and src.byte(i) <= 32:
+            i += 1
+        if i >= n or (src.byte(i) != 34 and src.byte(i) != 39):
+            return "", "an attribute without quotes"
+        e = src.find_from(src[i..i + 1], i + 1)
+        if e < 0:
+            return "", "an attribute's quote is never closed"
+        v = src[i + 1..e]
+        i = e + 1
+        if name == "style":
+            attrs.push("style:" + style_object(v))
+        else:
+            attrs.push(json.encode(react_attr(name)) + ":" + json.encode(entities(v)))
+    inner = ""
+    if i < n and src.byte(i) == 62:
+        e = src.find_from("</svg>", i)
+        if e < 0:
+            return "", "<svg> is never closed"
+        k = src.find_from("</svg>", e + 1)
+        while k >= 0:                            # (nested ones: the last closes it)
+            e = k
+            k = src.find_from("</svg>", e + 1)
+        inner = src[i + 1..e].trim()
+    html = f",dangerouslySetInnerHTML:{{__html:{json.encode(inner)}}}" if inner != "" else ""
+    attrs.push("...props")
+    code = "const R=require(\"react\");const C=(props)=>R.createElement(\"svg\",{" + ",".join(attrs) + html + "});C.displayName=\"Svg\";Object.defineProperty(exports,\"__esModule\",{value:true});exports.default=C;exports.ReactComponent=C;"
+    return code, ""
+
+# The <svg> tag, past any <?xml?>, <!DOCTYPE> and comments.
+fn svg_tag(src: str) int:
+    i = 0
+    while true:
+        k = src.find_from("<", i)
+        if k < 0:
+            return -1
+        if src[k..].starts_with("<!--"):
+            e = src.find_from("-->", k)
+            if e < 0:
+                return -1
+            i = e + 3
+        elif src[k..].starts_with("<svg") and k + 4 < len(src) and (src.byte(k + 4) <= 32 or src.byte(k + 4) == 62):
+            return k
+        else:
+            i = k + 1
+    return -1
+
+fn entities(s: str) str:
+    if s.find("&") < 0:
+        return s
+    return s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&#39;", "'").replace("&amp;", "&")
+
+# stroke-width -> strokeWidth, xlink:href -> xlinkHref; aria-* and data-* stay
+fn react_attr(name: str) str:
+    if name == "class":
+        return "className"
+    if name.starts_with("aria-") or name.starts_with("data-"):
+        return name
+    return camel(name)
+
+fn camel(name: str) str:
+    out = ""
+    up = false
+    for k in 0..len(name):
+        c = name.byte(k)
+        if c == 45 or c == 58:
+            up = true
+        else:
+            out += name[k..k + 1].upper() if up else name[k..k + 1]
+            up = false
+    return out
+
+fn style_object(v: str) str:
+    out: [str] = []
+    for d in entities(v).split(";"):
+        c = d.find(":")
+        if c > 0:
+            k = d[..c].trim()
+            out.push(json.encode(k if k.starts_with("--") else camel(k)) + ":" + json.encode(d[c + 1..].trim()))
+    return "{" + ",".join(out) + "}"

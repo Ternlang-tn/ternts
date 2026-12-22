@@ -35,10 +35,16 @@ npx ternts dev --warm     # build, run, and restart on save
 ternts serve              # React + TypeScript on http://localhost:5173
 ```
 
-One binary: no Node process and no config. It has Fast Refresh, CSS, CSS modules, SCSS, npm
-packages, workers, `import()`, `.env` files and tsconfig `paths`. It doesn't read a Vite config or
-run Vite plugins, and there is no production bundling yet. Also missing: source maps, top-level
-await, `import.meta.glob` and SCSS `@extend`.
+One binary, no Node process. It has Fast Refresh, CSS, CSS modules, SCSS, npm packages, workers,
+`import()`, `import.meta.glob`, `.env` files and tsconfig `paths`.
+
+It reads `vite.config.ts` without running it: `base`, `define`, `resolve.alias`, `server.proxy`,
+`server.port`, `envDir`, `envPrefix`, `publicDir` and SCSS `additionalData`. These plugins are built
+in: React, tsconfig paths, svgr, EJS (`if`/`else` and values) and the PWA plugin's modules. Other
+Vite plugins don't run; it names each one it skips when it starts.
+
+Still missing: Tailwind, source maps, top-level await, SCSS `@extend`, WebSockets through the proxy
+and production builds.
 
 Excalidraw's app, from starting the server to its canvas in a fresh Chrome tab, and the server's
 memory 2 s later (macOS footprint, all processes; median of 3, M-series Mac in normal use):
