@@ -1,0 +1,139 @@
+# Tailwind's own v3 plugins whose code the config reader can't run: typography (its styles are read
+# from the installed package, with the app's changes to them) and container queries. And the
+# data: URIs that forms makes.
+import re
+import tw
+
+const NAMED_SVG = "aqua 00ffff|azure f0ffff|beige f5f5dc|bisque ffe4c4|black 000000|blue 0000ff|brown a52a2a|coral ff7f50|cornsilk fff8dc|crimson dc143c|darkblue 00008b|darkcyan 008b8b|darkgrey a9a9a9|darkred 8b0000|deeppink ff1493|dimgrey 696969|gold ffd700|green 008000|grey 808080|honeydew f0fff0|hotpink ff69b4|indigo 4b0082|ivory fffff0|khaki f0e68c|lavender e6e6fa|lime 00ff00|linen faf0e6|maroon 800000|moccasin ffe4b5|navy 000080|oldlace fdf5e6|olive 808000|orange ffa500|orchid da70d6|peru cd853f|pink ffc0cb|plum dda0dd|purple 800080|red ff0000|salmon fa8072|seagreen 2e8b57|seashell fff5ee|sienna a0522d|silver c0c0c0|skyblue 87ceeb|snow fffafa|tan d2b48c|teal 008080|thistle d8bfd8|tomato ff6347|violet ee82ee|wheat f5deb3|white ffffff"
+
+fn svg_uri3(svg: str) str:                       # mini-svg-data-uri
+    s = re.must("\\s+").replace_all(svg.trim(), " ")
+    if s.find("#") >= 0:
+        for one in NAMED_SVG.split("|"):
+            k = one.find(" ")
+            h = one[k + 1..]
+            pattern = "#" + h + "(ff)?"
+            if h[..1] == h[1..2] and h[2..3] == h[3..4] and h[4..5] == h[5..6]:
+                pattern += "|#" + h[..1] + h[2..3] + h[4..5] + "f?"
+            s = re.must("(?i)(?:" + pattern + ")\\b").replace_all(s, one[..k])
+    out = "data:image/svg+xml,"
+    for i in 0..len(s):
+        c = s.byte(i)
+        if c == 34:
+            out += "'"
+        elif c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122 or "-_.!~*'() =:/".find(s[i..i + 1]) >= 0 and c < 128:
+            out += s[i..i + 1]
+        else:
+            out += "%" + "0123456789abcdef"[c / 16..c / 16 + 1] + "0123456789abcdef"[c % 16..c % 16 + 1]
+    return out
+
+# ---------------------------------------------------------------- typography
+
+const PROSE = "headings h1, h2, h3, h4, h5, h6, th|h1|h2|h3|h4|h5|h6|p|a|blockquote|figure|figcaption|strong|em|kbd|code|pre|ol|ul|li|dl|dt|dd|table|thead|tr|th|td|img|picture|video|hr|lead [class~=\"lead\"]"
+
+fn typography3(w: mut World3, opts: V):
+    ev = w.t.evals[0]
+    name = text_or(member_or(ev, opts, "className"), "prose")
+    name = "prose" if name == "undefined" else name
+    legacy = text_or(member_or(ev, opts, "target"), "") == "legacy"
+    for one in PROSE.split("|"):
+        k = one.find(" ")
+        tag = one if k < 0 else one[..k]
+        sel = one if k < 0 else one[k + 1..]
+        forms: [str] = []
+        if legacy:
+            for x in sel.split(", "):
+                forms.push("& " + x)
+        else:
+            forms.push(f"& :is({in_where3(w, sel, name, "DEFAULT")})")
+        var3(&w, f"{name}-{tag}", forms)
+    styles = theme_at(ev, w.t.theme, "typography")
+    if styles is VObj(ks, vs):
+        for i, mod in ks:
+            css = V.VObj([], [])
+            given = member_or(ev, vs[i], "css")
+            if given is VArr(items):
+                for x in items:
+                    css = laid3(css, x)
+            else:
+                css = laid3(css, given)
+            if css is VObj(sels, bodies):
+                keys: [str] = []
+                for j, k in sels:
+                    nested = false
+                    if bodies[j] is VObj(a, b):
+                        nested = not legacy
+                    keys.push(in_where3(w, k, name, mod) if nested else k)
+                added3(&w, V.VObj(["." + name + ("" if mod == "DEFAULT" else "-" + mod)], [V.VObj(keys, bodies)]), true)
+
+# One set of styles over another: objects by key, arrays by place.
+fn laid3(a: V, b: V) V:
+    if b is VObj(kb, vb):
+        keys: [str] = []
+        vals: [V] = []
+        if a is VObj(ka, va):
+            keys = ka
+            vals = va
+        at: {str: int} = {}
+        for i, k in keys:
+            at[k] = i
+        for i, k in kb:
+            if is_missing(vb[i]) and k in at:
+                continue
+            if k in at:
+                old = vals[at[k]]
+                vals[at[k]] = laid3(old, vb[i])
+            else:
+                at[k] = len(keys)
+                keys.push(k)
+                vals.push(laid3(V.VUndef, vb[i]))
+        return V.VObj(keys, vals)
+    return b
+
+fn in_where3(w: World3, sel: str, name: str, mod: str) str:
+    head = ""
+    if sel.starts_with(">"):
+        head = f".{name} " if mod == "DEFAULT" else f".{name}-{mod} "
+    bare, tail = trailing3(sel)
+    no = f"[class~=\"{w.prefix}not-{name}\"]"
+    return f":where({head}{bare}):not(:where({no},{no} *)){tail}"
+
+# "ol > li::marker" -> "ol > li", "::marker": the pseudo-elements a list's selectors end in, if the same.
+fn trailing3(sel: str) (str, str):
+    parts = tw.split_top(sel, 44)
+    tail = ""
+    while true:
+        found = ""
+        for p in parts:
+            x = last_element3(p)
+            if x == "":
+                continue
+            if found != "" and found != x:
+                return ",".join(parts), tail
+            found = x
+        if found == "":
+            return (sel if tail == "" else ",".join(parts)), tail
+        for i in 0..len(parts):
+            if last_element3(parts[i]) == found:
+                parts[i] = parts[i][..len(parts[i]) - len(found)]
+        tail = found + tail
+    return sel, tail
+
+fn last_element3(s: str) str:
+    i = len(s)
+    while i > 0 and word3(s.byte(i - 1)):
+        i -= 1
+    return s[i - 2..] if i > 1 and i < len(s) and s.byte(i - 1) == 58 and s.byte(i - 2) == 58 else ""
+
+# ---------------------------------------------------------------- container queries
+
+fn containers3(w: mut World3):
+    vals: {str: V} = {"DEFAULT": V.VStr("inline-size"), "normal": V.VStr("normal")}
+    w.order += 1
+    add_line3(&w, Line3("", "@container", w.prefix + "@container", false, ["any"], "any", "container-type:{v};", "", w.order, vals, -1, -1, false))
+    sizes = theme_at(w.t.evals[0], w.t.theme, "containers")
+    if sizes is VObj(ks, vs):
+        for i, k in ks:
+            dyn3(&w, "@" + k, "@container", "")
+            w.vars["@" + k].value = text3(vs[i])
+    dyn3(&w, "@", "@container", "")

@@ -59,6 +59,7 @@ struct Size3:
     kind: str
     value: float
     bit: int
+    label: str              # a named container
 
 struct World3:
     t: Tw3
@@ -190,6 +191,13 @@ fn add_fixed3(w: mut World3, name: str, f: Fixed3):
     w.fixed[name] = had
 
 # Declarations and nested blocks -> flat rules under the selector `sel`.
+fn inside3(outer: str, inner: str) str:          # ".a, .b" and "&:hover, i" -> each with each
+    out: [str] = []
+    for o in tw.split_top(outer, 44):
+        for i in tw.split_top(inner, 44):
+            out.push(i.trim().replace("&", o.trim()) if i.find("&") >= 0 else o.trim() + " " + i.trim())
+    return ", ".join(out)
+
 fn rules_of3(nodes: [tw.Node], sel: str) [Node3]:
     out: [Node3] = []
     body: [tw.Node] = []
@@ -209,12 +217,7 @@ fn rules_of3(nodes: [tw.Node], sel: str) [Node3]:
                 x.ats.push(n.name)
                 out.push(x)
         else:
-            inner = n.name
-            if inner.find("&") >= 0:
-                inner = inner.replace("&", sel) if sel != "&" and sel != "" else inner
-            elif sel != "":
-                inner = sel + " " + inner
-            for r in rules_of3(n.kids, inner):
+            for r in rules_of3(n.kids, n.name if sel == "" else inside3(sel, n.name)):
                 out.push(r)
     if len(body) > 0:
         out.push(Node3([], sel, body))
@@ -457,6 +460,8 @@ fn attribute3(v: str) str:                       # state=open -> state="open"
     return f"{v[..k]}=\"{x}\""
 
 # The forms a variant that takes a value has with this one.
+const HOLE3 = "\x01value\x01"     # where a plugin's variant puts its value
+
 fn formed3(w: World3, v: Var3, value: str, mod: str) [str]:
     who = ""
     if v.pre != "" or v.kind == "group" or v.kind == "peer":
@@ -483,6 +488,14 @@ fn formed3(w: World3, v: Var3, value: str, mod: str) [str]:
             if x.find(":") < 0:
                 x += ": var(--tw)"
             return ["@supports " + (x if x.starts_with("(") and x.ends_with(")") else f"({x})")]
+        "fn":
+            out: [str] = []
+            for f in v.forms:
+                out.push(f.replace(HOLE3, value))
+            return out
+        "@container":
+            c = value.byte(0) if value != "" else 0
+            return [f"@container {mod} (min-width: {value})".replace("  ", " ")] if c == 46 or c >= 48 and c <= 57 else []
         "min":
             return [f"@media (min-width: {value})"] if w.simple else []
         "max":

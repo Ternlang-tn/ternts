@@ -49,9 +49,9 @@ rest, with the same rules in the same order as Tailwind's own compiler over its 
 aren't supported.
 
 So is Tailwind CSS v3, with `tailwind.config.js` (or `.ts`), presets, `@layer`, `@apply`, `theme()`
-and plugins such as `tailwindcss-animate`, checked against 3.4.17 the same way
-(`tests/tailwind3.mjs`). `@tailwindcss/typography`, `@tailwindcss/forms`,
-`@tailwindcss/container-queries` and `matchVariant` don't work yet.
+and plugins: `tailwindcss-animate`, Tailwind's own four (typography, forms, aspect-ratio,
+container-queries) and those an app writes itself. It's checked against 3.4.17 the same way
+(`tests/tailwind3.mjs`). A plugin it can't read is named when the server starts.
 
 Still missing: source maps, top-level await, SCSS `@extend`, WebSockets through the proxy
 and production builds.

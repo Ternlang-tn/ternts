@@ -1,6 +1,7 @@
 # vite.config.ts, read without running it: a small evaluator for what configs are made of
 # (objects, arrays, templates, consts, small functions, path.resolve, fileURLToPath, process.env,
 # loadEnv, defineConfig). Whatever it can't work out is VUnk, which settings.tn reports.
+import fmt
 import fs
 import json
 import math
@@ -53,6 +54,7 @@ struct Eval:
     parents: [str]          # the files whose imports led here
     read: [str]             # a Tailwind config's imports, and theirs
 
+const EVERY = "(?:)"             # begins a /pattern/g (it matches nothing by itself)
 const MAX_STEPS = 200000
 
 fn evaluator(src: str, file: str) Eval:
@@ -593,6 +595,14 @@ fn text_of(v: V) (str, bool):
             return "null", true
         VUndef:
             return "undefined", true
+        VArr(items):
+            out: [str] = []
+            for x in items:
+                s, ok = text_of(x)
+                if not ok:
+                    return "", false
+                out.push(s)
+            return ",".join(out), true
         _:
             return "", false
 
@@ -764,7 +774,7 @@ fn primary(e: mut Eval) V:
         while cut > 0 and s.byte(cut) != 47:
             cut -= 1
         flags = "(?i)" if s[cut..].find("i") >= 0 else ""
-        return V.VRe(flags + s[1..cut].replace("\\/", "/"))
+        return V.VRe(flags + (EVERY if s[cut + 1..].find("g") >= 0 else "") + s[1..cut].replace("\\/", "/"))
     if k == ts.T_TPL:
         e.i += 1
         return V.VStr(cook(e.src[e.t.a[at] + 1..e.t.b[at] - 1]))
@@ -1072,6 +1082,8 @@ fn known_call(e: mut Eval, mod: str, name: str, a: [V]) V:
                 return V.VBool(fs.exists(p))
     if mod == "process" and name == "cwd":
         return V.VStr(e.dir)
+    if mod == "mini-svg-data-uri":
+        return V.VStr(svg_uri3(arg_str(a, 0, "")))
     if mod != "":
         return V.VCall(mod, name, a)
     if name == "process.cwd":
@@ -1086,6 +1098,33 @@ fn known_call(e: mut Eval, mod: str, name: str, a: [V]) V:
         return V.VStr(s) if ok else V.VUnk("JSON.stringify of something it can't read")
     if name == "JSON.parse":
         return parsed(arg_str(a, 0, ""))
+    if (name == "parseInt" or name == "Number.parseInt") and number(cfg_arg(a, 1)) == 16.0:
+        s = arg_str(a, 0, "")
+        n = 0
+        while n < len(s) and hex2(s[n..n + 1]) >= 0:
+            n += 1
+        return V.VNum(float(hex2(s[..n]))) if n > 0 else V.VNum(0.0 / 0.0)
+    if name == "isNaN" or name == "Number.isNaN":
+        if v is VNum(x):
+            return V.VBool(x != x)
+        return V.VBool(false) if name == "Number.isNaN" else V.VUnk("isNaN()")
+    if name.starts_with("Math."):
+        x = number(v)
+        match name:
+            "Math.round":
+                return V.VNum(math.floor(x + 0.5))
+            "Math.floor":
+                return V.VNum(math.floor(x))
+            "Math.ceil":
+                return V.VNum(math.ceil(x))
+            "Math.abs":
+                return V.VNum(abs(x))
+            "Math.min":
+                return V.VNum(min(x, number(cfg_arg(a, 1))))
+            "Math.max":
+                return V.VNum(max(x, number(cfg_arg(a, 1))))
+            _:
+                return V.VUnk(name + "()")
     if name == "Number" or name == "parseInt" or name == "Number.parseInt" or name == "parseFloat":
         return V.VNum(number(v))
     if name == "String":
@@ -1236,6 +1275,29 @@ fn method(e: mut Eval, v: V, name: str, a: [V]) V:
                 if equal_values(x, cfg_arg(a, 0), false) == 1:
                     return V.VBool(true)
             return V.VBool(false)
+        if name == "every":
+            for k in 0..len(items):
+                t = truth(call(&e, cfg_arg(a, 0), [items[k], V.VNum(float(k))]))
+                if t != 1:
+                    return V.VBool(false) if t == 0 else V.VUnk("every()")
+            return V.VBool(true)
+        if name == "forEach":
+            for k in 0..len(items):
+                call(&e, cfg_arg(a, 0), [items[k], V.VNum(float(k))])
+            return V.VUndef
+        if name == "reduce":
+            out = cfg_arg(a, 1)
+            for k in 0..len(items):
+                if k == 0 and len(a) < 2:
+                    out = items[0]
+                else:
+                    out = call(&e, cfg_arg(a, 0), [out, items[k], V.VNum(float(k))])
+            return out
+        if name == "slice":
+            b, t = slice_of(a, len(items), true)
+            return V.VArr(items[b..max(b, t)])
+        if name == "reverse":
+            return V.VArr(items.reversed())
         if name == "join":
             out: [str] = []
             for x in items:
@@ -1248,7 +1310,8 @@ fn method(e: mut Eval, v: V, name: str, a: [V]) V:
                 if cfg_arg(a, 0) is VRe(src):
                     match re.compile(src):
                         Ok(r):
-                            return V.VStr(r.replace_all(s, to) if name == "replaceAll" else r.replace_first(s, to))
+                            t = to.replace("$&", "${0}")
+                            return V.VStr(r.replace_all(s, t) if name == "replaceAll" or src.find(EVERY) >= 0 else r.replace_first(s, t))
                         Err(m):
                             return V.VUnk("the pattern /" + src + "/")
                 from_s = arg_str(a, 0, "\x00")
@@ -1268,17 +1331,40 @@ fn method(e: mut Eval, v: V, name: str, a: [V]) V:
             return V.VStr(s.lower())
         if name == "toUpperCase":
             return V.VStr(s.upper())
+        if name == "substring" or name == "slice":
+            b, t = slice_of(a, len(s), name == "slice")
+            return V.VStr(s[b..t] if b < t else "")
+        if name == "indexOf":
+            return V.VNum(float(s.find(arg_str(a, 0, "\x00"))))
+        if name == "concat":
+            out = s
+            for x in a:
+                out += text_or(x, "")
+            return V.VStr(out)
         if name == "split":
             out: [V] = []
             for x in s.split(arg_str(a, 0, "\x00")):
                 out.push(V.VStr(x))
             return V.VArr(out)
+    if v is VNum(x):
+        if name == "toFixed":
+            return V.VStr(fmt.fixed(x, int(number(cfg_arg(a, 0)))))
     if name == "toString":
         s, ok = text_of(v)
         if ok:
             return V.VStr(s)
     m = member(e, v, name)
     return call(&e, m, a)
+
+fn slice_of(a: [V], n: int, from_end: bool) (int, int):
+    out: [int] = [0, n]
+    for k in 0..min(len(a), 2):
+        if a[k] is VNum(x):
+            i = int(x)
+            if i < 0:
+                i = i + n if from_end else 0
+            out[k] = max(0, min(i, n))
+    return out[0], out[1]
 
 # A value as JSON; false when part of it isn't known.
 fn to_json(v: V) (str, bool):

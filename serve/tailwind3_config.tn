@@ -14,6 +14,8 @@ struct Plugin3:
     e: int
     handler: V
     source: int             # whose list it's in: the last source's run first
+    package: str            # the npm package it came from
+    opts: V                 # what that was called with
 
 struct Tw3:
     evals: [Eval]
@@ -251,11 +253,11 @@ fn add_source(t: mut Tw3, c: Config, e: int, v: V, of_plugin: bool):
 fn add_plugin(t: mut Tw3, c: Config, e: int, p: V, depth: int, at: int):
     match p:
         VFn(id):
-            t.plugins.push(Plugin3(e, p, at))
+            t.plugins.push(Plugin3(e, p, at, "", V.VUndef))
         VObj(ks, vs):
             h = member(t.evals[e], p, "handler")
             if h is VFn(id):
-                t.plugins.push(Plugin3(e, h, at))
+                t.plugins.push(Plugin3(e, h, at, "", V.VUndef))
             conf = member(t.evals[e], p, "config")
             if conf is VObj(k2, v2):
                 add_source(&t, c, e, conf, true)
@@ -270,7 +272,7 @@ fn add_plugin(t: mut Tw3, c: Config, e: int, p: V, depth: int, at: int):
                     if conf is VFn(id):
                         conf = invoke(&t.evals[e], id, [none])
                 if h is VFn(id):
-                    t.plugins.push(Plugin3(e, h, at))
+                    t.plugins.push(Plugin3(e, h, at, "", V.VUndef))
                 if conf is VObj(k2, v2):
                     add_source(&t, c, e, conf, true)
             else:
@@ -293,6 +295,14 @@ fn package_file(t: Tw3, c: Config, e: int, mod: str) str:
     return "" if file == EMPTY or file in t.evals[e].parents else file
 
 fn package_plugin(t: mut Tw3, c: Config, e: int, mod: str, a: [V], depth: int, at: int):
+    n = len(t.plugins)
+    read_package3(&t, c, e, mod, a, depth, at)
+    for k in n..len(t.plugins):
+        if t.plugins[k].package == "":
+            t.plugins[k].package = mod
+            t.plugins[k].opts = without_functions(cfg_arg(a, 0))
+
+fn read_package3(t: mut Tw3, c: Config, e: int, mod: str, a: [V], depth: int, at: int):
     file = package_file(t, c, e, mod) if depth < 5 else ""
     if file == "":
         t.notes.push(f"tailwind: can't find the plugin {mod}")
@@ -306,7 +316,7 @@ fn package_plugin(t: mut Tw3, c: Config, e: int, mod: str, a: [V], depth: int, a
             h = cfg_arg(args, 0)
             conf = cfg_arg(args, 1)
             if h is VFn(id):
-                t.plugins.push(Plugin3(n, invoke(&t.evals[n], id, [without_functions(a[0])]), at))
+                t.plugins.push(Plugin3(n, invoke(&t.evals[n], id, [without_functions(a[0])]), at, "", V.VUndef))
             if conf is VFn(id):
                 got = invoke(&t.evals[n], id, [without_functions(a[0])])
                 if got is VObj(ks, vs):
@@ -363,8 +373,22 @@ fn is_list_of_objects(v: V) bool:
 fn extended(a: V, b: V) V:
     if b is VUnk(why):                           # (what it can't read takes nothing away)
         return a
+    if a is VArr(old):
+        if is_list_of_objects(a):
+            out = old
+            if b is VArr(more):
+                for x in more:
+                    out.push(x)
+            else:
+                out.push(b)
+            return V.VArr(out)
     if b is VArr(items):
-        return merged(a, b) if is_list_of_objects(a) else b
+        if a is VObj(ka, va) and is_list_of_objects(b):
+            out = [a]
+            for x in items:
+                out.push(x)
+            return V.VArr(out)
+        return b
     if a is VObj(ka, va):
         if b is VObj(kb, vb):
             keys = ka

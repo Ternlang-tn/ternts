@@ -244,9 +244,11 @@ fn compare3(a: Rule3, b: Rule3) int:
             top = max(x.bit, y.bit)
             if not same_above3(a.bits, b.bits, top):
                 continue
-            d = x.value - y.value if x.kind == "min" else y.value - x.value
+            d = y.value - x.value if x.kind == "max" else x.value - y.value
             if d != 0.0:
                 return 1 if d > 0.0 else -1
+            if x.label != y.label:
+                return 1 if x.label == "" or y.label != "" and x.label > y.label else -1
     for i in 0..min(len(a.bits), len(b.bits)):
         if a.bits[i] != b.bits[i]:
             return a.bits[i] - b.bits[i]
@@ -304,7 +306,7 @@ fn selector3(w: World3, r: Rule3, what: str) str:
     for one in tw.split_top(r.node.sel, 44):
         s = one.trim()
         if s.find("&") < 0:
-            if r.fmt == "" and what.starts_with("."):
+            if not r.vlayer and what.starts_with("."):
                 out.push(s)
             continue
         f = s.replace("&", r.fmt) if r.fmt != "" else s

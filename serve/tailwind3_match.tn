@@ -510,7 +510,7 @@ fn value3(w: World3, l: Line3, m: str, alone: bool) Got3:
         if k >= 0:
             a = m[k + 1..]
             t = theme_at(w.t.evals[0], w.t.theme, l.mods)
-            x = member_or(w.t.evals[0], t, a)
+            x = V.VStr(a) if l.mods == "any" and not boxed3(a) else member_or(w.t.evals[0], t, a)
             if known3(x):
                 mod = text3(x)
             elif boxed3(a):
@@ -554,6 +554,9 @@ fn made3(w: mut World3, l: Line3, g: Got3) [Node3]:
         if alt.starts_with(v + "=") and v != "":
             return rules_of3(tw.parse(alt[len(v) + 1..]), "&")
     match l.plugin:
+        "@container":
+            named = f"container-name:{g.mod};" if g.mod != "" else ""
+            return [Node3([], "&", tw.parse(f"container-type:{v};{named}"))]
         "fontSize":
             size = v
             more = ""
@@ -680,7 +683,11 @@ fn nodes_of3(v: V) [tw.Node]:
 fn plugins3(w: mut World3):
     for k in 0..len(w.t.plugins):
         p = w.t.plugins[k]
-        if p.handler is VFn(id):
+        if p.package == "@tailwindcss/typography":
+            typography3(&w, p.opts)
+        elif p.package == "@tailwindcss/container-queries":
+            containers3(&w)
+        elif p.handler is VFn(id):
             w.t.evals[p.e].calls = []
             w.t.evals[p.e].theme = w.t.theme
             w.t.evals[p.e].steps = 0
@@ -697,8 +704,13 @@ fn plugin_call3(w: mut World3, e: int, name: str, a: [V]):
         "addComponents":
             added3(&w, cfg_arg(a, 0), true)
         "addBase":
-            for n in nodes_of3(cfg_arg(a, 0)):
-                w.base.push(n)
+            for r in rules_of3(nodes_of3(cfg_arg(a, 0)), ""):
+                x = tw.Node(tw.BLOCK, r.sel, "", r.body)
+                if r.sel == "":
+                    x = r.body[0]
+                for at in r.ats:
+                    x = tw.Node(tw.BLOCK, at, "", [x])
+                w.base.push(x)
         "addVariant":
             forms = texts(cfg_arg(a, 1))
             if len(forms) > 0:
@@ -707,6 +719,8 @@ fn plugin_call3(w: mut World3, e: int, name: str, a: [V]):
                 w.t.notes.push(f"tailwind: a plugin's variant {arg_str(a, 0, "")}: is a function; it has no effect")
         "matchUtilities":
             matched3(&w, e, a, false)
+        "matchVariant":
+            variant3(&w, e, a)
         "matchComponents":
             matched3(&w, e, a, true)
         _:
@@ -716,6 +730,38 @@ fn added3(w: mut World3, v: V, comp: bool):
     for n in nodes_of3(v):
         w.order += 1
         register3(&w, n, comp, true)
+
+# matchVariant("nth", (v) => `&:nth-child(${v})`, {values, sort}): called once, with a hole for v.
+fn variant3(w: mut World3, e: int, a: [V]):
+    name = arg_str(a, 0, "")
+    forms: [str] = []
+    if cfg_arg(a, 1) is VFn(id):
+        forms = texts(invoke(&w.t.evals[e], id, [V.VStr(HOLE3), V.VObj([], [])]))
+    if len(forms) == 0 or name == "@":
+        w.t.notes.push(f"tailwind: can't read a plugin's variant {name}; it has no effect")
+        return
+    o = cfg_arg(a, 2)
+    sorts = ""
+    if member_or(w.t.evals[e], o, "sort") is VFn(id):
+        one = V.VObj(["value"], [V.VStr("1")])
+        two = V.VObj(["value"], [V.VStr("2")])
+        sorts = ("-" if number(invoke(&w.t.evals[e], id, [one, two])) > 0.0 else "+") + name
+    names: [str] = []
+    vals: [str] = []
+    if member_or(w.t.evals[e], o, "values") is VObj(ks, vs):
+        for i, k in ks:
+            if k != "DEFAULT":
+                names.push(name + "-" + k)
+                vals.push(text3(vs[i]))
+            else:
+                names.push(name)
+                vals.push(text3(vs[i]))
+    if not (name in names):
+        names.push(name)
+        vals.push("")
+    for i, n in names:
+        w.vars[n] = Var3(w.free, forms, "fn", "", vals[i], sorts, [], false)
+        w.free += len(forms)
 
 fn matched3(w: mut World3, e: int, a: [V], comp: bool):
     o = cfg_arg(a, 1)
@@ -736,7 +782,7 @@ fn matched3(w: mut World3, e: int, a: [V], comp: bool):
     if cfg_arg(a, 0) is VObj(ks, vs):
         for i, k in ks:
             if vs[i] is VFn(id):
-                add_line3(&w, Line3("", "", w.prefix + k, neg, types, "", "", "", w.order, vals, e, id, comp))
+                add_line3(&w, Line3("", "", w.prefix + k, neg, types, "any" if text_or(member_or(ev, o, "modifiers"), "") == "any" else "", "", "", w.order, vals, e, id, comp))
 
 # A rule with classes: under each of them. Without one it's always there.
 fn register3(w: mut World3, n: tw.Node, comp: bool, pre: bool):
@@ -993,10 +1039,11 @@ fn varied3(w: World3, given: str, rules: [Rule3]) [Rule3]:
                 return out
     if name.ends_with("]") and not name.starts_with("["):
         b = name.find("[")
-        if b < 2 or name.byte(b - 1) != 45:
+        at_sign = b == 1 and name.byte(0) == 64
+        if not at_sign and (b < 2 or name.byte(b - 1) != 45):
             return out
         value = name[b + 1..len(name) - 1]
-        name = name[..b - 1]
+        name = "@" if at_sign else name[..b - 1]
         has = true
     v = Var3(0, [], "", "", "", "", [], false)
     if boxed3(name):
@@ -1019,9 +1066,14 @@ fn varied3(w: World3, given: str, rules: [Rule3]) [Rule3]:
         return out
     size: [Size3] = []
     if v.kind == "min" or v.kind == "" and v.sorts != "":
-        size.push(Size3("min", number3(value if v.kind == "min" else v.sorts), v.bit))
+        size.push(Size3("min", number3(value if v.kind == "min" else v.sorts), v.bit, ""))
     elif v.kind == "max":
-        size.push(Size3("max", number3(value if has else v.sorts), v.bit))
+        size.push(Size3("max", number3(value if has else v.sorts), v.bit, ""))
+    elif v.kind == "fn" and v.sorts != "":
+        n = number3(value)
+        size.push(Size3(v.sorts, -n if v.sorts.starts_with("-") else n, v.bit, ""))
+    elif v.kind == "@container":
+        size.push(Size3("@container", number3(value), v.bit, mod))
     for i, f in v.forms:
         for r in rules:
             if r.app:

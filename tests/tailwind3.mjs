@@ -141,4 +141,20 @@ await compare('own config', conf, SHEET, [...ownOnly, ...USED, ...some(9)]);
 await compare('important', write('tailwind.config.js', "module.exports = { content: [], important: true, darkMode: 'selector' }"), ALL, [...some(40), 'dark:p-2', 'md:hover:p-2', '!p-3', 'container']);
 await compare('important selector', write('tailwind.config.js', "module.exports = { content: [], important: '#app', darkMode: ['class', '[data-mode=\"dark\"]'] }"), ALL, [...some(40), 'dark:p-2', 'md:hover:p-2', 'group-hover:p-2', 'before:p-2', 'space-x-2', 'container']);
 await compare('prefix', write('tailwind.config.js', "module.exports = { content: [], prefix: 'tw-', corePlugins: { preflight: false, float: false }, theme: { screens: { a: '10px', b: { min: '20px', max: '30px' }, c: { raw: 'print' } }, colors: { x: '#123' } } }"), ALL, ['tw-p-4', 'tw--mt-2', '-tw-mt-2', 'p-4', 'hover:tw-p-4', 'tw-group', 'group-hover:tw-p-4', 'tw-bg-x', 'tw-bg-red-500', 'tw-float-left', 'a:tw-p-1', 'b:tw-p-1', 'c:tw-p-1', 'max-a:tw-p-1', 'tw-animate-spin', 'tw-container', 'tw-space-x-2']);
+
+// Tailwind's own plugins, when they're installed beside it.
+const own3 = path.join(path.dirname(T), '@tailwindcss');
+if (fs.existsSync(own3 + '/typography')) {
+  fs.symlinkSync(own3, dir + '/node_modules/@tailwindcss');
+  const with3 = (name, text, words) => compare(name, write('tailwind.config.js', `module.exports = { content: [], ${text} }`), ALL, words.split(' '));
+  const PROSE = 'prose prose-sm prose-base prose-lg prose-2xl prose-invert prose-slate prose-red max-w-prose prose-a:text-red-500 prose-headings:mt-2 prose-lead:p-1 dark:prose-invert not-prose md:prose-xl hover:prose-li:p-2';
+  await with3('typography', "plugins: [require('@tailwindcss/typography')]", PROSE);
+  await with3('typography, changed', "prefix: 'x-', theme: { extend: { typography: ({ theme }) => ({ DEFAULT: { css: { color: theme('colors.red.500'), a: { '&:hover': { color: 'blue' } }, 'h1, h2': { margin: 0 } } }, tiny: { css: [{ fontSize: '9px', '> *': { padding: '1px' } }, { p: { margin: 0 } }] } }) } }, plugins: [require('@tailwindcss/typography')({ className: 'rich' })]", 'x-rich x-rich-tiny x-rich-lg rich-a:x-p-2 md:x-rich x-not-rich x-p-2');
+  const FORMS = 'form-input form-textarea form-select form-multiselect form-checkbox form-radio md:form-input lg:hover:form-checkbox focus:form-radio p-2';
+  await with3('forms', "plugins: [require('@tailwindcss/forms')]", FORMS);
+  await with3('forms, classes only', "theme: { extend: { colors: { gray: { 500: '#ffffff' } } } }, plugins: [require('@tailwindcss/forms')({ strategy: 'class' })]", FORMS);
+  await with3('aspect ratio', "plugins: [require('@tailwindcss/aspect-ratio')]", 'aspect-w-16 aspect-h-9 md:aspect-w-4 aspect-none');
+  await with3('container queries', "theme: { extend: { containers: { huge: '100rem' } } }, plugins: [require('@tailwindcss/container-queries')]", '@container @container/main @container-normal/x @lg:p-4 @lg/main:p-4 @[300px]:p-4 @[300px]/b:p-4 @[300px]/a:p-4 @[9rem]:p-4 @[foo]:p-4 @xs:p-4 @7xl:p-4 @huge:p-4 @sm:@lg:p-1 md:@lg:p-1 hover:@lg/main:p-1');
+  await with3('matchVariant', "plugins: [({ matchVariant }) => { matchVariant('nth', (v) => `&:nth-child(${v})`, { values: { 1: '1', 3: '3', 2: '2' }, sort: (a, b) => parseInt(b.value) - parseInt(a.value) }); matchVariant('in', (v) => [`.${v} &`, `#${v} &`], { values: { a: 'aa', DEFAULT: 'dd' } }) }]", 'nth-1:p-1 nth-2:p-1 nth-3:p-1 nth-[5]:p-1 nth-[4]:p-1 in:p-1 in-a:p-1 in-[zz]:p-1');
+}
 fs.rmSync(dir, { recursive: true, force: true });
