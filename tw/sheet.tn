@@ -468,13 +468,14 @@ fn rules(s: mut Sheet, classes: [str], named: bool) ([Node], [str]):
         elif base.starts_with("!"):
             strong = true
             base = base[1..]
-        u = utility(s.w, base)
-        if not u.ok:
+        us = utilities(s.w, base)
+        if len(us) == 0:
             continue
         ok = true
         steps = [Step([], "&")]
         mine: [int] = []
-        extra: [Node] = []
+        before: [Node] = []
+        groups: [int] = []
         for k in 0..len(parts):
             p = parts[len(parts) - 1 - k]
             if not (p in index):
@@ -492,22 +493,20 @@ fn rules(s: mut Sheet, classes: [str], named: bool) ([Node], [str]):
             mine.push(index[p])
             if wr.extra != "":
                 for d in parse(wr.extra):
-                    extra.push(d)
+                    before.push(d)
             if wr.group > 0:
-                u.groups.push(wr.group)
+                groups.push(wr.group)
         if not ok:
             continue
-        for g in u.groups:
+        for g in groups:
             s.groups[g] = true
-        key = sort_key(s.w.t, u) + natural(c)
-        for d in u.nodes:                        # (a declaration said twice counts the last time)
-            for i in 0..len(extra):
-                if d.kind == DECL and extra[i].kind == DECL and extra[i].name == d.name and extra[i].value == d.value:
-                    extra[i].kind = LINE
-            extra.push(d)
-        extra = extra.filter(fn(d) d.kind != LINE)
-        all.push(Rule(key, c, steps, inlined(s, importantly(extra) if strong else extra)))
-        uses.push(mine)
+        for u in us:
+            for g in u.groups:
+                s.groups[g] = true
+            key = sort_key(s.w.t, u) + natural(c)
+            extra = after(before, u.nodes)
+            all.push(Rule(key, c, steps, inlined(s, importantly(extra) if strong else extra)))
+            uses.push(mine)
     place = ranks(s.w, vars)
     for i in 0..len(all):
         at: [int] = []
@@ -519,7 +518,15 @@ fn rules(s: mut Sheet, classes: [str], named: bool) ([Node], [str]):
             pre += pad4(x)
         all[i].key = pre + " " + all[i].key
     out: [Node] = []
+    merged: [Rule] = []
     for r in all.sort_by(fn(r) r.key):
+        k = len(merged) - 1
+        if k >= 0 and merged[k].name == r.name:  # (two utilities of one name, with nothing between them)
+            old = merged[k].nodes
+            merged[k].nodes = after(old, r.nodes)
+        else:
+            merged.push(r)
+    for r in merged:
         me = "." + class_escape(r.name) if named else "&"
         for st in r.steps:
             x = Node(BLOCK, st.sel.replace("&", me), "", r.nodes)
@@ -530,8 +537,19 @@ fn rules(s: mut Sheet, classes: [str], named: bool) ([Node], [str]):
             out.push(x)
     good: [str] = []
     for r in all:
-        good.push(r.name)
+        if len(good) == 0 or good[len(good) - 1] != r.name:
+            good.push(r.name)
     return out, good
+
+# `more` after `nodes`; a declaration said twice counts the last time.
+fn after(nodes: [Node], more: [Node]) [Node]:
+    out = nodes
+    for d in more:
+        for i in 0..len(out):
+            if d.kind == DECL and out[i].kind == DECL and out[i].name == d.name and out[i].value == d.value:
+                out[i].kind = LINE
+        out.push(d)
+    return out.filter(fn(d) d.kind != LINE)
 
 fn ranks(w: World, vars: [Vr]) [int]:            # each variant's place among them (equal ones share it)
     order: [int] = []

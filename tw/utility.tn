@@ -401,6 +401,18 @@ fn valued(w: World, root: str, value: str, m: str) Utility:
         return pick(w, root, "p", m, ["{n}", value[..len(value) - 1]], "")
     return no_utility()
 
+# Every utility a class names: Tailwind's own and each @utility of the stylesheet, a rule apiece.
+fn utilities(w: World, name: str) [Utility]:
+    out: [Utility] = []
+    u = utility(w, name)
+    if u.ok:
+        out.push(u)
+    parts = split_top(name, 47)
+    if len(w.users) > 0 and name != "" and (len(parts) == 1 or len(parts) == 2 and parts[1] != ""):
+        for x in user_utilities(w, parts[0], parts[1] if len(parts) == 2 else ""):
+            out.push(x)
+    return out
+
 fn utility(w: World, name: str) Utility:
     parts = split_top(name, 47)
     if len(parts) > 2 or name == "":
@@ -411,9 +423,6 @@ fn utility(w: World, name: str) Utility:
         return no_utility()
     if base.starts_with("["):
         return property(base, m)
-    mine = user_utility(w, base, m)
-    if mine.ok:
-        return mine
     u = pick(w, base, "s:", m, [], "")
     if u.ok:
         return u
@@ -454,21 +463,17 @@ fn property(base: str, m: str) Utility:          # [mask-type:luminance]
 
 # ---------------------------------------------------------------- @utility
 
-fn user_utility(w: World, base: str, m: str) Utility:
-    out = no_utility()
+fn user_utilities(w: World, base: str, m: str) [Utility]:
+    out: [Utility] = []
     for u in w.users:
         if not u.takes:
             if u.name == base and m == "":
-                for n in u.kids:
-                    out.nodes.push(n)
-                out.ok = true
+                out.push(Utility(true, u.kids, [], ""))
         elif base.starts_with(u.name + "-") and len(base) > len(u.name) + 1:
             used = false
             kids = fill(w, u.kids, asked(base[len(u.name) + 1..]), m, &used)
             if used:
-                for n in kids:
-                    out.nodes.push(n)
-                out.ok = true
+                out.push(Utility(true, kids, [], ""))
     return out
 
 # --value(...) and --modifier(...) in a declaration; one that can't be resolved goes.

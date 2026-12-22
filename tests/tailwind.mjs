@@ -34,11 +34,16 @@ const tidy = (s) => s.replace(/\s+/g, ' ').replace(/ ?([,>~+]) ?/g, '$1').trim()
 function flat(nodes) {                   // [context, selector, declarations] in order
   const out = [];
   const go = (ns, ats, sel) => {
-    const d = ns.filter((n) => n.p).map((n) => `${n.p}:${tidy(n.v)}`);
-    if (ats.at(-1)?.startsWith('@property')) d.sort();
-    if (sel === ':root,:host') for (const x of d) out.push([ats.join(' '), sel, x]);
-    else if (d.length) out.push([ats.join(' '), sel, d.join(';')]);
+    let d = [];
+    const put = () => {                  // (declarations after a nested rule stay after it)
+      if (ats.at(-1)?.startsWith('@property')) d.sort();
+      if (sel === ':root,:host') for (const x of d) out.push([ats.join(' '), sel, x]);
+      else if (d.length) out.push([ats.join(' '), sel, d.join(';')]);
+      d = [];
+    };
     for (const n of ns) {
+      if (n.p) { d.push(`${n.p}:${tidy(n.v)}`); continue; }
+      put();
       if (n.at) { if (n.at !== '@layer theme, base, components, utilities') out.push([ats.join(' '), sel, n.at]); }
       else if (n.kids) {
         if (n.n.startsWith('@')) go(n.kids, [...ats, tidy(n.n)], sel);
@@ -46,6 +51,7 @@ function flat(nodes) {                   // [context, selector, declarations] in
         else { const outer = top(sel).length > 1 ? `:is(${sel})` : sel; go(n.kids, ats, tidy(n.n.includes('&') ? n.n.split('&').join(outer) : outer + ' ' + n.n)); }
       }
     }
+    put();
   };
   go(nodes, [], '');
   return out;
@@ -103,6 +109,8 @@ await compare('own stylesheet', `@import url("https://x.test/a.css"); @import 't
 @layer components { .btn { @apply rounded-card bg-surface px-4 py-2 md:px-6 hover:bg-brand; color: theme(--color-ink); &:focus { @apply shadow-glow; } } .on { @variant dark { color: red; } @variant hover { color: blue; } @media (width >= theme(--breakpoint-md)) { color: green; } } }`,
   ['bg-brand', 'bg-red-500', 'bg-surface/50', 'text-tiny', 'font-display', 'font-body', '3xl:flex', 'dark:bg-ink', 'tall:p-3', 'any-hover:p-3', 'p-2.5', 'animate-pop', 'rounded-card', 'shadow-glow', 'shadow-glow/50', 'shadow-brand', 'tab-4', 'tab-[8]', 'scroll-hidden', 'hover:scroll-hidden', 'box-4', 'box-[3px]', 'box-4/50', 'group-dark:flex', 'not-dark:flex', 'dark:hover:p-1', 'hover:dark:p-1']);
 
+await compare('utilities over Tailwind\'s own', `@import "tailwindcss"; @utility container { margin-inline: auto; padding-inline: 2rem; @media (width >= 1400px) { max-width: 1400px; } }
+@utility flex { color: red; } @utility flex { top: 1px; } @utility p-* { left: --value(integer); } @utility text-* { bottom: --value(integer); } .x { @apply container flex p-4; }`, ['container', 'md:container', 'flex', 'flex!', 'hover:flex', 'p-4', 'p-px', 'z-10', 'm-1', 'text-sm', 'text-4', 'container!']);
 await compare('cleared namespaces', `@import "tailwindcss"; @theme { --font-*: initial; --font-body: Inter; --text-*: initial; --text-xs: 7px; --inset-*: initial; --radius-*: initial; }
 .a { @apply font-medium! text-xs! font-body; }`, ['font-medium', 'font-sans', 'font-body', 'font-bold!', 'text-sm', 'text-xs', 'text-shadow-sm', 'inset-shadow-sm', 'rounded-lg', 'rounded-full', 'text-red-500!']);
 
