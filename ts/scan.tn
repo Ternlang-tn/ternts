@@ -13,6 +13,7 @@ const DEP_URL = 2           # new URL("x", import.meta.url), url(x) in CSS: a fi
 struct Dep:
     spec: str
     kind: int
+    names: [str]            # a require's: the names used, when only those are ([]: the module)
 
 struct Comp:                # a top-level function React Fast Refresh may track
     name: str
@@ -163,7 +164,7 @@ fn is_es_module(src: str) bool:
                 return true
     return false
 
-fn scan(src: str, want_comps: bool) Scan:
+fn scan(src: str, want_comps: bool, want_names: bool) Scan:
     t = toks(src)
     r = Scan("", [], [], [], false, -1, -1)
     n = len(t.kind)
@@ -231,6 +232,11 @@ fn scan(src: str, want_comps: bool) Scan:
             break
     if want_comps:
         find_comps(src, t, &r.comps)
+    if want_names:
+        used = names_used(src, t)
+        for k in 0..len(r.deps):
+            if r.deps[k].kind == DEP_REQUIRE and r.deps[k].spec in used:
+                r.deps[k].names = used[r.deps[k].spec]
     return r
 
 fn globs_mark(k: int) str:
@@ -282,7 +288,7 @@ fn add_dep(r: mut Scan, spec: str, kind: int):
     for d in r.deps:
         if d.spec == spec and d.kind == kind:
             return
-    r.deps.push(Dep(spec, kind))
+    r.deps.push(Dep(spec, kind, []))
 
 const REACT_HOOKS = " useState useReducer useEffect useLayoutEffect useMemo useCallback useRef useContext useImperativeHandle useDebugValue useId useDeferredValue useTransition useInsertionEffect useSyncExternalStore useOptimistic useFormStatus useFormState useActionState useEffectEvent "
 

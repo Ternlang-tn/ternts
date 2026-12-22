@@ -146,4 +146,4 @@ fn add_css_dep(r: mut Css, spec: str, kind: int):
     for d in r.deps:
         if d.spec == spec and d.kind == kind:
             return
-    r.deps.push(ts.Dep(spec, kind))
+    r.deps.push(ts.Dep(spec, kind, []))

@@ -1,0 +1,162 @@
+# What an ES module exports, and where each name comes from: read from the source's tokens, for
+# `ternts serve` to load the file that defines a name rather than a package's whole index.
+
+struct Export:
+    name: str
+    spec: str               # re-exported from here ("": it's the module's own)
+    of: str                 # its name there
+
+struct ModExports:
+    names: [Export]
+    stars: [str]            # export * from "x"
+    known: bool             # false: it exports something this can't name
+
+fn exports_of(src: str) ModExports:
+    t = toks(src)
+    r = ModExports([], [], true)
+    imported: {str: Export} = {}
+    locals: [Export] = []                        # export {a as b}: name b, of a
+    n = len(t.kind)
+    i = 0
+    while i < n:
+        at = i
+        i += 1
+        if t.kind[at] != T_NAME or t.depth[at] != 0 or t_op(t, at - 1, 46):
+            continue
+        if t.kw[at] == K_IMPORT:
+            if t_op(t, i, 40) or t_op(t, i, 46) or i >= n or t.kind[i] == T_STR:
+                continue
+            from_at = from_of(src, t, i)
+            if from_at < 0:
+                r.known = false
+                return r
+            spec = t_str(src, t, from_at)
+            if t.kind[i] == T_NAME:              # import D, ...
+                name = src[t.a[i]..t.b[i]]
+                imported[name] = Export(name, spec, "default")
+            while i < from_at:
+                if t_op(t, i, 123):
+                    for e in name_list(src, t, i):
+                        imported[e.name] = Export(e.name, spec, e.of)
+                    i = t.mate[i]
+                i += 1
+            continue
+        if t.kw[at] != K_EXPORT or i >= n:
+            continue
+        if t_op(t, i, 42):
+            from_at = from_of(src, t, i)
+            if from_at < 0:
+                r.known = false
+                return r
+            if t_is(src, t, i + 1, "as"):
+                r.names.push(Export(token_name(src, t, i + 2), "", ""))
+            else:
+                r.stars.push(t_str(src, t, from_at))
+            i = from_at + 1
+        elif t_op(t, i, 123):
+            list = name_list(src, t, i)
+            i = t.mate[i] + 1
+            if t_is(src, t, i, "from") and i + 1 < n and t.kind[i + 1] == T_STR:
+                for e in list:
+                    r.names.push(Export(e.name, t_str(src, t, i + 1), e.of))
+                i += 2
+            else:
+                for e in list:
+                    locals.push(e)
+        elif t.kw[i] == K_DEFAULT:
+            r.names.push(Export("default", "", ""))
+        elif t.kw[i] == K_VAR or t.kw[i] == K_LET or t.kw[i] == K_CONST:
+            i += 1
+            r.names.push(Export(src[t.a[i]..t.b[i]] if i < n else "", "", ""))
+            if i >= n or t.kind[i] != T_NAME:    # export const {a, b} = ...
+                r.known = false
+                return r
+            while i < n and not (t.depth[i] == 0 and (t_op(t, i, 59) or (t.kind[i] == T_NAME and (t.kw[i] == K_EXPORT or t.kw[i] == K_IMPORT)))):
+                if t.depth[i] == 0 and t_op(t, i, 44) and i + 1 < n:
+                    if t.kind[i + 1] != T_NAME:
+                        r.known = false
+                        return r
+                    r.names.push(Export(src[t.a[i + 1]..t.b[i + 1]], "", ""))
+                i += 1
+        else:                                    # export [async] function [*] f, export class C
+            while i < n and ((t.kind[i] == T_NAME and (t.kw[i] == K_ASYNC or t.kw[i] == K_FUNCTION or t.kw[i] == K_CLASS)) or t_op(t, i, 42)):
+                i += 1
+            if i >= n or t.kind[i] != T_NAME or i == at + 1:
+                r.known = false
+                return r
+            r.names.push(Export(src[t.a[i]..t.b[i]], "", ""))
+    for e in locals:
+        if e.of in imported:
+            r.names.push(Export(e.name, imported[e.of].spec, imported[e.of].of))
+        else:
+            r.names.push(Export(e.name, "", ""))
+    return r
+
+# The string after `from` in an import or export whose names start at i (-1: none).
+fn from_of(src: str, t: Toks, i: int) int:
+    k = i
+    while k + 1 < len(t.kind) and not t_op(t, k, 59):
+        if t_op(t, k, 123) and t.mate[k] > k:
+            k = t.mate[k]
+        elif t_is(src, t, k, "from") and t.kind[k + 1] == T_STR:
+            return k + 1
+        k += 1
+    return -1
+
+fn token_name(src: str, t: Toks, i: int) str:
+    if i >= len(t.kind):
+        return ""
+    return t_str(src, t, i) if t.kind[i] == T_STR else src[t.a[i]..t.b[i]]
+
+# {a, b as c}: `of` is the name before `as`, `name` the one after.
+fn name_list(src: str, t: Toks, open: int) [Export]:
+    out: [Export] = []
+    k = open + 1
+    while k < t.mate[open]:
+        of = token_name(src, t, k)
+        name = of
+        k += 1
+        if t_is(src, t, k, "as") and not t_op(t, k + 1, 44) and k + 1 < t.mate[open]:
+            name = token_name(src, t, k + 1)
+            k += 2
+        out.push(Export(name, "", of))
+        if t_op(t, k, 44):
+            k += 1
+    return out
+
+# Which names a transpiled module takes from each module it requires: `const m_1 = require("m")`
+# used only as `m_1.name`. A module used any other way isn't in the result.
+fn names_used(src: str, t: Toks) {str: [str]}:
+    spec_of: {str: str} = {}
+    used: {str: [str]} = {}
+    whole: {str: bool} = {}
+    for i in 0..len(t.kind):
+        if t.kind[i] != T_NAME:
+            continue
+        if t.kw[i] == K_REQUIRE and not t_op(t, i - 1, 46) and t_op(t, i + 1, 40) and i + 3 < len(t.kind) and t.kind[i + 2] == T_STR:
+            spec = t_str(src, t, i + 2)
+            if i > 2 and t_op(t, i - 1, 61) and t.kind[i - 2] == T_NAME and (t.kw[i - 3] == K_CONST or t.kw[i - 3] == K_VAR) and t_op(t, i + 3, 41) and t_op(t, i + 4, 59):
+                spec_of[src[t.a[i - 2]..t.b[i - 2]]] = spec
+                if not (spec in used):
+                    used[spec] = []
+            else:
+                whole[spec] = true
+    if len(spec_of) == 0:
+        return used
+    for i in 0..len(t.kind):
+        if t.kind[i] != T_NAME or t.b[i] - t.a[i] < 3 or src.byte(t.b[i] - 1) > 57 or src.byte(t.b[i] - 1) < 48 or t_op(t, i - 1, 46):
+            continue                             # (tsc's names for them end in a number)
+        name = src[t.a[i]..t.b[i]]
+        if not (name in spec_of) or (i > 0 and t.kind[i - 1] == T_NAME and (t.kw[i - 1] == K_CONST or t.kw[i - 1] == K_VAR)):
+            continue
+        spec = spec_of[name]
+        if t_op(t, i + 1, 46) and i + 2 < len(t.kind) and t.kind[i + 2] == T_NAME:
+            x = src[t.a[i + 2]..t.b[i + 2]]
+            if not (x in used[spec]):
+                used[spec].push(x)
+        else:
+            whole[spec] = true
+    for spec in whole.keys():
+        if spec in used:
+            used.remove(spec)
+    return used

@@ -36,7 +36,9 @@ ternts serve              # React + TypeScript on http://localhost:5173
 ```
 
 One binary, no Node process. It has Fast Refresh, CSS, CSS modules, SCSS, npm packages, workers,
-`import()`, `import.meta.glob`, `.env` files and tsconfig `paths`.
+`import()`, `import.meta.glob`, `.env` files and tsconfig `paths`. Importing a few names from a big
+package's index (an icon library, `date-fns`) loads the files that define them, not all of it, when
+the package's `sideEffects` allows that.
 
 It reads `vite.config.ts` without running it: `base`, `define`, `resolve.alias`, `server.proxy`,
 `server.port`, `envDir`, `envPrefix`, `publicDir` and SCSS `additionalData`. These plugins are built

@@ -1,0 +1,111 @@
+# An import from a package's index loads the files that define the names it uses, not the whole
+# index, when the package says loading it has no side effects ("sideEffects" in its package.json).
+# A bundler does the same for production; here it keeps an icon library's thousands of files out.
+import fs
+import re
+import task
+import ts
+import tsconfig
+
+const DEPTH = 24            # re-exports followed at most
+
+# The files that define `names` of the module at `file`: each one's name here, file (spec) and name
+# there (of). Empty when the module itself has to be loaded.
+fn trace_all(r: Resolver, file: str, names: [str]) [ts.Export]:
+    none: [ts.Export] = []
+    if not skippable(r, file):
+        return none
+    out: [ts.Export] = []
+    for n in names:
+        at, name = trace(r, file, n, 0)
+        if at == "" or at == file:
+            return none
+        out.push(ts.Export(n, at, name))
+    return out
+
+# May a file be left out when only what it re-exports is used?
+fn skippable(r: Resolver, file: str) bool:
+    return file.find("/node_modules/") >= 0 and (file.ends_with(".js") or file.ends_with(".mjs")) and pure(r, file)
+
+# Its package.json says "sideEffects": false, or lists other files.
+fn pure(r: Resolver, file: str) bool:
+    pkg = package_dir(r, tsconfig.dir_of(file))
+    list = r.exports.get_or("p " + pkg, "\x01")
+    if list == "\x01":
+        v = manifest(pkg).field("sideEffects")
+        list = "*"
+        if is_false(v):
+            list = ""
+        elif v.size() > 0:
+            list = ""
+            for x in v.elems():
+                list += x.str_or("*") + "\n"
+        r.exports.put("p " + pkg, list)
+    if list == "":
+        return true
+    rel = file[len(pkg) + 1..]
+    for g in list.split("\n"):
+        p = g[2..] if g.starts_with("./") else g
+        if p == "":
+            continue
+        any = p if p.find("/") >= 0 else "**/" + p
+        if re.must(glob_regex(any)).test(rel):
+            return false
+    return true
+
+# Where `name` of the module at `file` is defined: that file and its name there. The file is `file`
+# itself when that can't be told; "" when `file` surely doesn't export it.
+fn trace(r: Resolver, file: str, name: str, depth: int) (str, str):
+    if depth > DEPTH or not skippable(r, file):
+        return file, name
+    kind = read_exports(r, file)
+    if kind == "?":
+        return file, name
+    hit = r.exports.get_or(f"n {file}\x00{name}", "\x01")
+    dir = tsconfig.dir_of(file)
+    if hit == "":
+        return file, name
+    if hit != "\x01":
+        k = hit.find("\x00")
+        to = resolve(r, hit[..k], dir, true)
+        of = hit[k + 1..]
+        if not is_module(to) or (of == "default" and read_exports(r, to) == "?"):
+            return file, name                    # (CommonJS: its default depends on who imports it)
+        at, there = trace(r, to, of, depth + 1)
+        if at == "":
+            return file, name
+        return at, there
+    if name == "default" or kind == "":
+        return "", ""
+    for s in kind.split("\n"):
+        if s == "":
+            continue
+        to = resolve(r, s, dir, true)
+        if not is_module(to) or read_exports(r, to) == "?":
+            return file, name
+        at, there = trace(r, to, name, depth + 1)
+        if at == to and there == name and r.exports.get_or(f"n {to}\x00{name}", "\x01") == "\x01":
+            return file, name                    # (it can't be told whether that has it)
+        if at != "":
+            return at, there
+    return "", ""
+
+fn is_module(file: str) bool:
+    return file != "" and file != EMPTY and file.find("/node_modules/") >= 0 and (file.ends_with(".js") or file.ends_with(".mjs"))
+
+# Reads a file's exports into r.exports, once. Returns what it has `export *` from, a line each, or
+# "?" when its names can't all be told (CommonJS).
+fn read_exports(r: Resolver, file: str) str:
+    hit = r.exports.get_or("s " + file, "\x01")
+    if hit != "\x01":
+        return hit
+    src = fs.read(file)
+    out = "?"
+    if ts.is_es_module(src):
+        x = ts.exports_of(src)
+        if x.known:
+            for e in x.names:
+                r.exports.put(f"n {file}\x00{e.name}", "" if e.spec == "" else e.spec + "\x00" + e.of)
+            out = "\n".join(x.stars)
+    r.exports.put("s " + file, out)
+    return out

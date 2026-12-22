@@ -15,13 +15,14 @@ struct Resolver:
     root: str               # "/x" is in it, or else in `public`
     public: str
     seen: task.SharedMap    # what was looked up already
+    exports: task.SharedMap # what packages' files export (trace)
 
 fn plain_resolver() Resolver:
-    return Resolver([], [], "", "", task.shared_map())
+    return Resolver([], [], "", "", task.shared_map(), task.shared_map())
 
 # The same with nothing looked up yet.
 fn forget(r: Resolver) Resolver:
-    return Resolver(r.paths, r.aliases, r.root, r.public, task.shared_map())
+    return Resolver(r.paths, r.aliases, r.root, r.public, task.shared_map(), r.exports)
 
 fn is_file(p: str) bool:
     s = fs.stat(p)

@@ -115,7 +115,7 @@ fn load_site(root: str, opt: Options, set: Settings) Site:
         env = load_env(edir)
     exe = fs.stat(os.executable())
     build = f"{exe.size} {exe.modified} {json.encode(o)} {set.svg_all} {set.scss_head}"
-    res = Resolver(paths, set.aliases, root, pub, task.shared_map())
+    res = Resolver(paths, set.aliases, root, pub, task.shared_map(), task.shared_map())
     port = opt.port if opt.port > 0 else set.port if set.port > 0 else 5173
     host = opt.host if opt.host != "" else set.host if set.host != "" and set.host != "localhost" else "127.0.0.1"
     shown = {"MODE": "development", "BASE_URL": set.base, "DEV": "true", "PROD": "false"}

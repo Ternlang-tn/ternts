@@ -69,6 +69,7 @@
       if (to === -2) return virtual(spec);
       if (to === -1 && /\.(css|scss)(\?|$)/.test(d.name)) { console.warn(`Can't find the stylesheet "${spec}", imported by ${d.name}`); return {}; }
       if (to === undefined || to === -1) throw new Error(`Can't find "${spec}", imported by ${d.name}`);
+      if (typeof to === 'object') return pick(to, id);
       return load(to, id);
     };
     const imp = (spec) => {
@@ -98,6 +99,17 @@
     for (const f of m.stars) f();
     if (RT && !worker && !/node_modules/.test(d.name)) registerExports(m);
     return m.exports;
+  }
+  // Names imported from a package's index, each from the module that defines it.
+  function pick(names, id) {
+    const x = Object.defineProperty({}, '__esModule', { value: true });
+    for (const k in names) {
+      const [to, name] = names[k];
+      load(to, id);
+      const m = mods.get(to);
+      Object.defineProperty(x, k, { enumerable: true, get: () => m.exports[name] });
+    }
+    return x;
   }
   const isEsm = (id) => defs.get(id).nodeEsm !== 0;  // (0: CommonJS source, 1: ES module, 2: Node's rules)
   const needsNode = (d, to) => d.nodeEsm === 2 && defs.get(to) && !isEsm(to);
