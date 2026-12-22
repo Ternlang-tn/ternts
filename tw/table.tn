@@ -1,0 +1,83 @@
+# js/serve/tailwind.txt: Tailwind's utilities and variants as templates (tools/tailwind-table.mjs).
+
+struct Line:
+    kind: str
+    group: int              # the @property rules it needs (0: none)
+    sort: str               # what it sorts by, when not its own (see the generator)
+    body: int
+
+struct Step:                # a variant's effect: `ats` around it, and "&" in `sel` for what it wraps
+    ats: [str]
+    sel: str
+
+struct Variant:
+    order: int
+    kind: str               # s static, f functional, c compound, b breakpoint
+    steps: [Step]
+    extra: str              # declarations it adds (before's content)
+    group: int
+    joins: int              # what may take it in: 1 at-rules, 2 selectors (not- both; group-, has-... the last)
+
+struct Table:
+    order: {str: int}       # each property's place, for sorting
+    props: {str: str}       # @property rules: syntax|inherits|initial
+    groups: [str]
+    variants: {str: Variant}
+    bodies: [str]
+    roots: {str: bool}      # that take a value
+    first: {str: int}       # a root's first line; its lines follow each other
+    count: {str: int}
+    lines: [Line]
+
+fn load(text: str) Table:
+    t = Table({}, {}, [""], {}, [], {}, {}, {}, [])
+    part = ""
+    for l in text.split("\n"):
+        if l.starts_with("#") and l.find(" ") < 0:
+            part = l
+            continue
+        if part == "#bodies":
+            t.bodies.push(l)
+            continue
+        if l == "":
+            continue
+        match part:
+            "#order":
+                for i, p in l.split(" "):
+                    t.order[p] = i
+            "#props":
+                k = l.find("|")
+                t.props[l[..k]] = l[k + 1..]
+            "#groups":
+                t.groups.push(l)
+            "#roots":
+                for r in l.split(" "):
+                    t.roots[r] = true
+            "#variants":
+                x = l.split("\t")
+                steps: [Step] = []
+                if len(x) > 3 and x[3] != "":
+                    for s in x[3].split(" ;; "):
+                        ats = s.split(" >> ")
+                        sel = ats.pop()
+                        steps.push(Step(ats, sel))
+                t.variants[x[0]] = Variant(x[1].to_int(0), x[2], steps, x[4] if len(x) > 4 else "", x[5].to_int(0) if len(x) > 5 else 0, x[6].to_int(2) if len(x) > 6 else 2)
+            "#lines":
+                x = l.split("\t")
+                if not (x[0] in t.first):
+                    t.first[x[0]] = len(t.lines)
+                    t.count[x[0]] = 0
+                t.count[x[0]] += 1
+                t.lines.push(Line(x[1], x[2].to_int(0), x[3], x[4].to_int(0)))
+            _:
+                pass
+    return t
+
+fn line_of(t: Table, root: str, kind: str) int:
+    if not (root in t.first):
+        return -1
+    a = t.first[root]
+    for k in a..a + t.count[root]:
+        if t.lines[k].kind == kind:
+            return k
+    return -1

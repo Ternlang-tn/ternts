@@ -1,0 +1,13 @@
+# tests/tailwind.mjs runs this: TABLE SHEET CLASSES NODE_MODULES -> the CSS.
+import fs
+import os
+import tw
+
+fn main():
+    a = os.args()
+    t = tw.load(fs.read(a[1]))
+    dir = a[4] + "/tailwindcss/"
+    r = tw.compile(t, fs.read(a[2]), a[2], fs.read(a[3]).split("\n"), fn(spec, from_) dir + ("index.css" if spec == "tailwindcss" else spec[12..] + ("" if spec.ends_with(".css") else ".css")))
+    if r.err != "":
+        os.eprint(r.err)
+    print(r.css)

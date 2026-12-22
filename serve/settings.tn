@@ -250,7 +250,7 @@ fn known_plugin(s: mut Settings, mod: str, name: str, args: [V]):
         "@tanstack/router-plugin/vite" | "@tanstack/router-vite-plugin":
             s.notes.push(f"{mod}: routes come from the generated routeTree.gen.ts as it is; run `tsr watch` to add routes")
         "@tailwindcss/vite":
-            s.notes.push("@tailwindcss/vite: Tailwind isn't supported yet, so its classes have no styles")
+            pass                                 # (built in: tw/)
         _:
             who = "this app's own plugin" if mod.starts_with(".") else "it"
             s.notes.push(f"plugin {name if name != "default" else mod} ({mod}): {who} doesn't run here")

@@ -1,0 +1,753 @@
+# A Tailwind stylesheet and the classes its app uses -> CSS. See table.tn for where the utilities
+# come from; what isn't here: JavaScript plugins and configs (@plugin, @config), prefix().
+import fs
+import tsconfig
+
+struct Out:
+    css: str
+    files: [str]            # stylesheets it imports
+    err: str
+    notes: [str]
+    sources: [str]          # @source: directories and globs to look for classes in too
+    classes: [str]          # the given ones that are classes
+
+struct Sheet:
+    w: World
+    files: [str]
+    heads: [str]            # imports the browser does itself
+    notes: [str]
+    sources: [str]
+    more: [str]             # @source inline(...)
+    used: {str: bool}       # theme variables
+    groups: {int: bool}
+    err: str
+
+fn is_tailwind(src: str) bool:
+    return src.find("tailwindcss") >= 0 or src.find("@tailwind ") >= 0 or src.find("@apply ") >= 0 or src.find("@theme") >= 0 or src.find("@reference ") >= 0
+
+fn compile(t: Table, src: str, file: str, classes: [str], find: fn(str, str) str) Out:
+    w = World(t, Theme([], {}, {}, []), [], {}, false)
+    s = Sheet(w, [], [], [], [], [], {}, {}, "")
+    nodes = imports(&s, parse(src), file, tsconfig.dir_of(file), find, 0)
+    nodes = collect(&s, nodes, false)
+    given = classes
+    for c in s.more:
+        given.push(c)
+    good: [str] = []
+    made: [Node] = []
+    if has_utilities(nodes):
+        made, good = rules(&s, given, true)
+    nodes = finish(&s, nodes, made)
+    for i in 0..len(nodes):
+        note_used(&s, nodes[i])
+    theme, frames = theme_nodes(s)
+    nodes = place_theme(nodes, theme)
+    for f in frames:
+        nodes.push(f)
+    for g, on in s.groups:
+        for p in t.groups[g].split(" "):
+            nodes.push(property_rule(t, p))
+    seen: {str: bool} = {}
+    out: [Node] = []
+    for x in nodes:
+        if x.name.starts_with("@property "):
+            if x.name in seen:
+                continue
+            seen[x.name] = true
+        out.push(x)
+    head = ""
+    for h in s.heads:
+        head += h + ";\n"
+    return Out(head + show(out, ""), s.files, s.err, s.notes, s.sources, good)
+
+fn property_rule(t: Table, name: str) Node:
+    x = t.props[name].split("|")
+    kids = [Node(DECL, "syntax", x[0] if len(x) == 3 else "|".join(x[..len(x) - 2]), []), Node(DECL, "inherits", x[len(x) - 2], [])]
+    if x[len(x) - 1] != "":
+        kids.push(Node(DECL, "initial-value", x[len(x) - 1], []))
+    return Node(BLOCK, "@property " + name, "", kids)
+
+# ---------------------------------------------------------------- @import
+
+fn imports(s: mut Sheet, nodes: [Node], file: str, root: str, find: fn(str, str) str, depth: int) [Node]:
+    out: [Node] = []
+    for n in nodes:
+        ref = n.name.starts_with("@reference ")
+        if n.kind == LINE and (n.name.starts_with("@source \"") or n.name.starts_with("@source '")):
+            p = n.name[9..len(n.name) - 1]
+            out.push(Node(LINE, "@source \"" + (p if p.starts_with("/") else tsconfig.join_path(tsconfig.dir_of(file), p)) + "\"", "", []))
+            continue
+        if n.kind != LINE or not (n.name.starts_with("@import ") or ref):
+            out.push(n)
+            continue
+        rest = n.name[(11 if ref else 8)..].trim()
+        spec = ""
+        if rest.starts_with("url("):
+            e = close_of(rest, 3)
+            spec = rest[4..e].trim()
+            rest = rest[min(e + 1, len(rest))..].trim()
+            if spec.starts_with("\"") or spec.starts_with("'"):
+                spec = spec[1..len(spec) - 1]
+        elif rest != "" and (rest.byte(0) == 34 or rest.byte(0) == 39):
+            e = string_end(rest, 0)
+            spec = rest[1..e - 1]
+            rest = rest[e..].trim()
+        if spec == "" or spec.starts_with("http:") or spec.starts_with("https:") or spec.starts_with("//") or spec.starts_with("data:"):
+            s.heads.push(n.name)
+            continue
+        path = find(spec, tsconfig.dir_of(file))
+        if path == "":
+            s.err = f"can't find the stylesheet \"{spec}\""
+            continue
+        if depth > 40:
+            s.err = f"\"{spec}\" imports itself"
+            continue
+        if not (path in s.files):
+            s.files.push(path)
+        kids = imports(&s, parse(fs.read(path)), path, root, find, depth + 1)
+        dir = tsconfig.dir_of(path)
+        if dir != root and dir != tsconfig.dir_of(file):
+            kids = rebased(kids, from_dir(root, dir))
+        media: [str] = []
+        for o in split_top(rest, 32):
+            if o == "" or o.starts_with("source("):
+                if o.starts_with("source(\"") or o.starts_with("source('"):
+                    s.sources.push(tsconfig.join_path(tsconfig.dir_of(file), o[8..len(o) - 2]))
+                continue
+            if o == "important":
+                s.w.important = true
+            elif o.starts_with("prefix("):
+                s.err = "prefix(...) isn't supported yet"
+            elif o.starts_with("theme("):
+                kids = with_options(kids, o[6..len(o) - 1])
+            elif o == "layer" or o.starts_with("layer("):
+                kids = [Node(BLOCK, "@layer" + (" " + o[6..len(o) - 1] if o.starts_with("layer(") else ""), "", kids)]
+            elif o.starts_with("supports("):
+                c = o[9..len(o) - 1]
+                kids = [Node(BLOCK, f"@supports ({c})" if not c.starts_with("(") else "@supports " + c, "", kids)]
+            else:
+                media.push(o)
+        if len(media) > 0:
+            kids = [Node(BLOCK, "@media " + " ".join(media), "", kids)]
+        if ref:
+            kids = [Node(BLOCK, "@reference", "", kids)]
+        for k in kids:
+            out.push(k)
+    return out
+
+fn with_options(nodes: [Node], o: str) [Node]:
+    out: [Node] = []
+    for n in nodes:
+        x = n
+        if x.name == "@theme" or x.name.starts_with("@theme "):
+            x.name += " " + o
+        elif x.kind == BLOCK:
+            x.kids = with_options(x.kids, o)
+        out.push(x)
+    return out
+
+fn from_dir(a: str, b: str) str:                 # b relative to a, ending in "/"
+    d = a
+    up = "./"
+    while not (b + "/").starts_with(d + "/"):
+        d = tsconfig.dir_of(d)
+        up = "../" if up == "./" else up + "../"
+        if d == "/" or d == "":
+            return up + b[1..] + "/"
+    rest = b[min(len(d) + 1, len(b))..]
+    return up + rest + ("/" if rest != "" else "")
+
+fn rebased(nodes: [Node], pre: str) [Node]:      # url(x) of a file in another directory
+    out: [Node] = []
+    for n in nodes:
+        x = n
+        if n.kind == DECL:
+            k = x.value.find("url(")
+            while k >= 0:
+                e = close_of(x.value, k + 3)
+                u = x.value[k + 4..e].trim()
+                if len(u) > 1 and (u.byte(0) == 34 or u.byte(0) == 39):
+                    u = u[1..len(u) - 1]
+                if u != "" and u.find(":") < 0 and not u.starts_with("/") and not u.starts_with("#"):
+                    x.value = x.value[..k] + "url(\"" + pre + (u[2..] if u.starts_with("./") else u) + "\"" + x.value[e..]
+                k = x.value.find_from("url(", k + 4)
+        else:
+            x.kids = rebased(n.kids, pre)
+        out.push(x)
+    return out
+
+# ---------------------------------------------------------------- @theme, @utility, @custom-variant, @source
+
+fn collect(s: mut Sheet, nodes: [Node], ref: bool) [Node]:
+    out: [Node] = []
+    for n in nodes:
+        name = n.name
+        if n.kind == BLOCK and name == "@reference":
+            collect(&s, n.kids, true)
+            continue
+        if n.kind == BLOCK and (name == "@theme" or name.starts_with("@theme ")):
+            theme_block(&s, n, ref)
+            out.push(Node(LINE, "@tw-theme", "", []))
+            continue
+        if n.kind == BLOCK and name.starts_with("@utility "):
+            u = name[9..].trim()
+            s.w.users.push(User(u[..len(u) - 2], true, n.kids) if u.ends_with("-*") else User(u, false, n.kids))
+            continue
+        if name.starts_with("@custom-variant "):
+            custom(&s, n)
+            continue
+        if n.kind == LINE and name.starts_with("@source "):
+            source(&s, name[8..].trim())
+            continue
+        if n.kind == LINE and (name.starts_with("@plugin ") or name.starts_with("@config ")):
+            s.notes.push(f"{name}: Tailwind's JavaScript plugins and configs don't run here")
+            continue
+        if n.kind == BLOCK and name.starts_with("@plugin "):
+            s.notes.push(f"{name}: Tailwind's JavaScript plugins don't run here")
+            continue
+        if n.kind == BLOCK and (name.starts_with("@layer") or name.starts_with("@media") or name.starts_with("@supports")):
+            x = n
+            x.kids = collect(&s, n.kids, ref)
+            out.push(x)
+            continue
+        if not ref:
+            out.push(n)
+    return out
+
+fn theme_block(s: mut Sheet, n: Node, ref: bool):
+    o = 0
+    for x in n.name[6..].split(" "):
+        match x:
+            "inline":
+                o |= INLINE
+            "reference":
+                o |= REFERENCE
+            "default":
+                o |= DEFAULT
+            "static":
+                o |= STATIC
+            _:
+                pass
+    if ref:
+        o |= REFERENCE
+    for d in n.kids:
+        if d.kind == BLOCK and d.name.starts_with("@keyframes "):
+            s.w.theme.frames.push(d)
+        if d.kind == DECL and d.name.starts_with("--"):
+            set_theme(&s.w.theme, d.name, d.value, o)
+
+fn set_theme(t: mut Theme, name: str, value: str, o: int):
+    if name.ends_with("-*"):
+        if value == "initial":
+            pre = "--" if name == "--*" else name[..len(name) - 1]
+            keep: [str] = []
+            all = t.names
+            for x in all:
+                if x.starts_with(pre):
+                    drop(&t, x)
+                else:
+                    keep.push(x)
+            t.names = keep
+        return
+    if o & DEFAULT != 0 and name in t.vals and t.opts[name] & DEFAULT == 0:
+        return
+    if value == "initial":
+        drop(&t, name)
+        t.names = t.names.filter(fn(x) x != name)
+        return
+    if not (name in t.vals):
+        t.names.push(name)
+    t.vals[name] = value
+    t.opts[name] = o
+
+fn drop(t: mut Theme, name: str):
+    t.vals.remove(name)
+    t.opts.remove(name)
+
+fn source(s: mut Sheet, given: str):
+    if given.starts_with("not "):
+        return
+    if given.starts_with("inline("):
+        text = given[8..len(given) - 2]
+        for x in text.split(" "):
+            for y in braces(x):
+                s.more.push(y)
+        return
+    if len(given) > 2:
+        s.sources.push(given[1..len(given) - 1])
+
+fn braces(p: str) [str]:                         # {a,b}-{1..3}
+    a = p.find("{")
+    if a < 0:
+        return [p]
+    depth = 0
+    e = -1
+    for k in a..len(p):
+        if p.byte(k) == 123:
+            depth += 1
+        elif p.byte(k) == 125:
+            depth -= 1
+            if depth == 0:
+                e = k
+                break
+    if e < 0:
+        return [p]
+    mid: [str] = []
+    inside = p[a + 1..e]
+    k = inside.find("..")
+    if k > 0 and inside.find(",") < 0:
+        r = inside.split("..")
+        x = r[0].to_int(0)
+        y = r[1].to_int(0)
+        by = max(abs(r[2].to_int(1)) if len(r) > 2 else 1, 1)
+        while (x <= y) == (r[0].to_int(0) <= y) and len(mid) < 10000:
+            mid.push(str(x))
+            if x == y:
+                break
+            x += by if r[0].to_int(0) <= y else -by
+    else:
+        for part in split_top(inside, 44):
+            for q in braces(part):
+                mid.push(q)
+    out: [str] = []
+    for m in mid:
+        for rest in braces(p[e + 1..]):
+            out.push(p[..a] + m + rest)
+    return out
+
+fn custom(s: mut Sheet, n: Node):
+    rest = n.name[16..].trim()
+    k = rest.find(" ")
+    name = rest if k < 0 else rest[..k]
+    v = Variant(1000 + len(s.w.customs), "s", [], "", 0, 0)
+    if name in s.w.t.variants:                   # (a new `dark` keeps its place)
+        v.order = s.w.t.variants[name].order
+    if n.kind == LINE:
+        sel = rest[k + 1..].trim()
+        if sel.starts_with("("):
+            sel = sel[1..len(sel) - 1]
+        plain: [str] = []
+        for p in split_top(sel, 44):
+            if p.trim().starts_with("@"):
+                v.steps.push(Step([p.trim()], "&"))
+            else:
+                plain.push(p.trim())
+        if len(plain) > 0:
+            v.steps.push(Step([], ", ".join(plain)))
+    else:
+        slots(s, n.kids, [], "&", &v.steps)
+    all: [str] = []
+    for x in v.steps:
+        for a in x.ats:
+            all.push(a)
+        if x.sel != "&":
+            all.push(x.sel)
+    v.joins = joins(all)
+    s.w.customs[name] = v
+
+fn slots(s: Sheet, kids: [Node], ats: [str], sel: str, out: mut [Step]):
+    for n in kids:
+        if n.kind == LINE and n.name == "@slot":
+            out.push(Step(ats, sel))
+        elif n.kind == BLOCK and n.name.starts_with("@variant "):
+            v = parse_variant(s.w, n.name[9..].trim())
+            if v.ok:
+                inner: [Step] = []
+                slots(s, n.kids, [], "&", &inner)
+                for x in wrapped(inner, wrap_of(s.w, v, false)):
+                    out.push(Step(joined(ats, x.ats), x.sel.replace("&", sel)))
+        elif n.kind == BLOCK and n.name.starts_with("@"):
+            slots(s, n.kids, joined(ats, [n.name]), sel, &out)
+        elif n.kind == BLOCK:
+            slots(s, n.kids, ats, n.name.replace("&", sel), &out)
+
+fn joined(a: [str], b: [str]) [str]:
+    out = a
+    for x in b:
+        out.push(x)
+    return out
+
+# ---------------------------------------------------------------- the classes
+
+struct Rule:
+    key: str
+    name: str
+    steps: [Step]
+    nodes: [Node]
+
+fn has_utilities(nodes: [Node]) bool:
+    for n in nodes:
+        if n.name.starts_with("@tailwind utilities") or has_utilities(n.kids):
+            return true
+    return false
+
+fn pad4(n: int) str:
+    s = str(n)
+    return "0000"[min(len(s), 4)..] + s
+
+fn natural(s: str) str:                          # digits compare as numbers
+    out = ""
+    i = 0
+    while i < len(s):
+        e = i
+        while e < len(s) and s.byte(e) >= 48 and s.byte(e) <= 57:
+            e += 1
+        if e > i:
+            out += "000000000000"[min(e - i, 12)..] + s[i..e]
+            i = e
+        else:
+            out += s[i..i + 1]
+            i += 1
+    return out
+
+fn sort_key(t: Table, u: Utility) str:
+    at: {int: bool} = {}
+    count = 0
+    tally(t, u.nodes, &at, &count)
+    list = at.keys().sorted()
+    k = u.sort.find("|")
+    if k >= 0:
+        list = []
+        for p in u.sort[..k].split(" "):
+            if p in t.order:
+                list.push(t.order[p])
+        count = u.sort[k + 1..].to_int(0)
+    key = ""
+    for x in list:
+        key += pad4(x)
+    return key + "~" + pad4(9999 - count)
+
+fn tally(t: Table, nodes: [Node], at: mut {int: bool}, count: mut int):
+    for n in nodes:
+        if n.kind == DECL:
+            count += 1
+            if n.name in t.order:
+                at[t.order[n.name]] = true
+        else:
+            tally(t, n.kids, &at, &count)
+
+fn importantly(nodes: [Node]) [Node]:
+    out: [Node] = []
+    for n in nodes:
+        x = n
+        if n.kind == DECL:
+            if not n.value.ends_with("!important"):
+                x.value += " !important"
+        else:
+            x.kids = importantly(n.kids)
+        out.push(x)
+    return out
+
+# The rules for the given classes, in order. named: with selectors (else just what @apply needs).
+fn rules(s: mut Sheet, classes: [str], named: bool) ([Node], [str]):
+    vars: [Vr] = []
+    index: {str: int} = {}
+    all: [Rule] = []
+    uses: [[int]] = []
+    seen: {str: bool} = {}
+    for c in classes:
+        if c in seen:
+            continue
+        seen[c] = true
+        parts = split_top(c, 58)
+        base = parts.pop()
+        strong = s.w.important and named
+        if base.ends_with("!"):
+            strong = true
+            base = base[..len(base) - 1]
+        elif base.starts_with("!"):
+            strong = true
+            base = base[1..]
+        u = utility(s.w, base)
+        if not u.ok:
+            continue
+        ok = true
+        steps = [Step([], "&")]
+        mine: [int] = []
+        extra: [Node] = []
+        for k in 0..len(parts):
+            p = parts[len(parts) - 1 - k]
+            if not (p in index):
+                index[p] = len(vars)
+                vars.push(parse_variant(s.w, p))
+            v = vars[index[p]]
+            if not v.ok:
+                ok = false
+                break
+            wr = wrap_of(s.w, v, false)
+            if not wr.ok:
+                ok = false
+                break
+            steps = wrapped(steps, wr)
+            mine.push(index[p])
+            if wr.extra != "":
+                for d in parse(wr.extra):
+                    extra.push(d)
+            if wr.group > 0:
+                u.groups.push(wr.group)
+        if not ok:
+            continue
+        for g in u.groups:
+            s.groups[g] = true
+        key = sort_key(s.w.t, u) + natural(c)
+        for d in u.nodes:                        # (a declaration said twice counts the last time)
+            for i in 0..len(extra):
+                if d.kind == DECL and extra[i].kind == DECL and extra[i].name == d.name and extra[i].value == d.value:
+                    extra[i].kind = LINE
+            extra.push(d)
+        extra = extra.filter(fn(d) d.kind != LINE)
+        all.push(Rule(key, c, steps, inlined(s, importantly(extra) if strong else extra)))
+        uses.push(mine)
+    place = ranks(s.w, vars)
+    for i in 0..len(all):
+        at: [int] = []
+        for v in uses[i]:
+            if not (place[v] in at):
+                at.push(place[v])
+        pre = ""
+        for x in at.sorted().reversed():
+            pre += pad4(x)
+        all[i].key = pre + " " + all[i].key
+    out: [Node] = []
+    for r in all.sort_by(fn(r) r.key):
+        me = "." + class_escape(r.name) if named else "&"
+        for st in r.steps:
+            x = Node(BLOCK, st.sel.replace("&", me), "", r.nodes)
+            if not named and x.name == "&":
+                x.name = ""
+            for k in 0..len(st.ats):
+                x = Node(BLOCK, st.ats[len(st.ats) - 1 - k], "", [x])
+            out.push(x)
+    good: [str] = []
+    for r in all:
+        good.push(r.name)
+    return out, good
+
+fn ranks(w: World, vars: [Vr]) [int]:            # each variant's place among them (equal ones share it)
+    order: [int] = []
+    for i in 0..len(vars):
+        if not vars[i].ok:
+            continue
+        order.push(i)
+        k = len(order) - 1
+        while k > 0 and compare(w, vars[i], vars[order[k - 1]]) < 0:
+            order[k] = order[k - 1]
+            k -= 1
+        order[k] = i
+    out = [0] * len(vars)
+    at = 0
+    for k in 0..len(order):
+        if k > 0 and compare(w, vars[order[k - 1]], vars[order[k]]) != 0:
+            at += 1
+        out[order[k]] = at
+    return out
+
+# var(--x) of an `@theme inline` variable is its value.
+fn inlined(s: Sheet, nodes: [Node]) [Node]:
+    out: [Node] = []
+    for n in nodes:
+        x = n
+        if n.kind != DECL:
+            x.kids = inlined(s, n.kids)
+        else:
+            x.value = functions(s, x.value)
+            i = x.value.find("var(--")
+            guard = 0
+            while i >= 0 and guard < 100:
+                guard += 1
+                e = i + 4
+                while e < len(x.value) and is_name(x.value.byte(e)):
+                    e += 1
+                name = x.value[i + 4..e]
+                if name in s.w.theme.vals and s.w.theme.opts[name] & INLINE != 0:
+                    c = close_of(x.value, i + 3)
+                    x.value = x.value[..i] + s.w.theme.vals[name] + x.value[min(c + 1, len(x.value))..]
+                    i = x.value.find_from("var(--", i + len(s.w.theme.vals[name]))      # (its own aren't looked at)
+                else:
+                    i = x.value.find_from("var(--", e)
+        out.push(x)
+    return out
+
+# ---------------------------------------------------------------- the app's own rules
+
+# @tailwind utilities, @apply, @variant, and the functions in values.
+fn finish(s: mut Sheet, nodes: [Node], made: [Node]) [Node]:
+    out: [Node] = []
+    for n in nodes:
+        if n.kind == LINE:
+            if n.name.starts_with("@tailwind "):
+                if n.name.starts_with("@tailwind utilities"):
+                    for m in made:
+                        out.push(m)
+                continue
+            if n.name.starts_with("@apply "):
+                names: [str] = []
+                strong = false
+                for c in n.name[7..].split(" "):
+                    if c == "!important":
+                        strong = true
+                    elif c != "":
+                        names.push(c)
+                got, good = rules(&s, names, false)
+                if len(good) < len(names):
+                    for c in names:
+                        if not (c in good):
+                            s.err = f"@apply {c}: there's no such class"
+                for g in importantly(got) if strong else got:
+                    if g.name == "":
+                        for d in g.kids:
+                            out.push(d)
+                    else:
+                        out.push(g)
+                continue
+            out.push(n)
+            continue
+        x = n
+        if n.kind == DECL:
+            x.value = functions(s, n.value)
+            out.push(x)
+            continue
+        x.kids = finish(&s, n.kids, made)
+        if n.name.starts_with("@variant "):
+            items = [Step([], "&")]
+            for p in split_top(n.name[9..].trim(), 58).reversed():
+                v = parse_variant(s.w, p)
+                wr = wrap_of(s.w, v, false) if v.ok else Wrap(false, [], "", 0)
+                if not wr.ok:
+                    s.err = f"@variant {p}: there's no such variant"
+                    continue
+                items = wrapped(items, wr)
+            for st in items:
+                y = Node(BLOCK, st.sel if st.sel != "&" else "", "", x.kids)
+                for k in 0..len(st.ats):
+                    y = Node(BLOCK, st.ats[len(st.ats) - 1 - k], "", [y])
+                out.push(y)
+            continue
+        if n.name.starts_with("@media") or n.name.starts_with("@container") or n.name.starts_with("@supports"):
+            x.name = functions(s, n.name)
+        out.push(x)
+    return out
+
+fn functions(s: Sheet, value: str) str:
+    if value.find("--") < 0 and value.find("theme(") < 0:
+        return value
+    v = value
+    guard = 0
+    while guard < 200:
+        guard += 1
+        best = -1
+        kind = ""
+        for f in ["--theme(", "--spacing(", "--alpha(", "theme("]:
+            k = v.find(f)
+            if k >= 0 and (best < 0 or k < best) and not (f == "theme(" and k > 0 and is_name(v.byte(k - 1))):
+                best = k
+                kind = f
+        if best < 0:
+            return v
+        e = close_of(v, best + len(kind) - 1)
+        inside = v[best + len(kind)..e].trim()
+        r = ""
+        match kind:
+            "--spacing(":
+                r = f"calc(var(--spacing) * {inside})"
+            "--alpha(":
+                p = split_top(inside, 47)
+                r = f"color-mix(in oklab, {p[0].trim()} {p[1].trim() if len(p) > 1 else "100%"}, transparent)"
+            _:
+                r = theme_value(s, inside, kind == "theme(")
+        v = v[..best] + r + v[min(e + 1, len(v))..]
+    return v
+
+fn theme_value(s: Sheet, inside: str, old: bool) str:
+    p = split_top(inside, 44)
+    name = p[0].trim()
+    if len(name) > 1 and (name.byte(0) == 34 or name.byte(0) == 39):
+        name = name[1..len(name) - 1]
+    alpha = split_top(name, 47)
+    name = alpha[0].trim()
+    plain = old
+    if name.ends_with(" inline"):
+        name = name[..len(name) - 7].trim()
+        plain = true
+    if not name.starts_with("--"):               # colors.red.500
+        name = "--" + name.replace("colors.", "color-").replace("screens.", "breakpoint-").replace("fontFamily.", "font-").replace("fontSize.", "text-").replace("borderRadius.", "radius-").replace(".", "-")
+    rest = ",".join(p[1..]).trim()
+    r = rest
+    if name in s.w.theme.vals:
+        o = s.w.theme.opts[name]
+        r = s.w.theme.vals[name] if plain or o & INLINE != 0 else f"var({name})" if rest == "" or rest == "initial" else f"var({name}, {rest})"
+    if len(alpha) > 1 and r != "":
+        r = f"color-mix(in oklab, {r} {alpha[1].trim()}, transparent)"
+    return r
+
+# ---------------------------------------------------------------- the theme's variables
+
+fn note_used(s: mut Sheet, n: Node):
+    if n.kind == DECL:
+        use_vars(&s, n.value)
+        return
+    if n.name.find("var(--") >= 0:
+        use_vars(&s, n.name)
+    for k in n.kids:
+        note_used(&s, k)
+
+fn use_vars(s: mut Sheet, v: str):
+    i = v.find("--")
+    while i >= 0:
+        e = i
+        while e < len(v) and is_name(v.byte(e)):
+            e += 1
+        name = v[i..e]
+        if name in s.w.theme.vals and not (name in s.used):
+            s.used[name] = true
+            use_vars(&s, functions(s, s.w.theme.vals[name]))
+        i = v.find_from("--", max(e, i + 2))
+
+fn theme_nodes(s: Sheet) ([Node], [Node]):
+    kids: [Node] = []
+    moves: {str: bool} = {}
+    for name in s.w.theme.names:
+        o = s.w.theme.opts[name]
+        if o & REFERENCE != 0 or not (name in s.used or o & STATIC != 0):
+            continue
+        v = functions(s, s.w.theme.vals[name])
+        if name.starts_with("--animate-"):
+            for w in v.replace(",", " ").split(" "):
+                moves[w] = true
+        if v == "initial" or o & INLINE != 0 and not (name in s.used):
+            continue
+        kids.push(Node(DECL, name, v, []))
+    for name in s.w.theme.names:                 # an inline animation has no variable, but has its frames
+        if name.starts_with("--animate-") and s.w.theme.opts[name] & INLINE != 0:
+            for w in s.w.theme.vals[name].replace(",", " ").split(" "):
+                moves[w] = true
+    out: [Node] = []
+    if len(kids) > 0:
+        out.push(Node(BLOCK, ":root, :host", "", kids))
+    frames: [Node] = []
+    for f in s.w.theme.frames:
+        if f.name[11..].trim() in moves:
+            frames.push(f)
+    return out, frames
+
+# In place of the first @theme.
+fn place_theme(nodes: [Node], theme: [Node]) [Node]:
+    done = false
+    return place(nodes, theme, &done)
+
+fn place(nodes: [Node], theme: [Node], done: mut bool) [Node]:
+    out: [Node] = []
+    for n in nodes:
+        if n.kind == LINE and n.name == "@tw-theme":
+            if not done:
+                for t in theme:
+                    out.push(t)
+            done = true
+            continue
+        x = n
+        if n.kind == BLOCK:
+            x.kids = place(n.kids, theme, &done)
+            if len(x.kids) == 0 and len(n.kids) > 0:
+                continue
+        out.push(x)
+    return out

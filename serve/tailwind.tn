@@ -1,0 +1,135 @@
+# Tailwind CSS v4 stylesheets (the compiler is tw/). The classes come from the graph's own files,
+# index.html and the stylesheet's @source; the graph keeps the ones that are classes.
+import crypto
+import fs
+import json
+import re
+import tsconfig
+import tw
+
+# 0: not a Tailwind stylesheet, else the installed version's major (3 isn't supported).
+fn tailwind_of(c: Config, path: str, src: str) int:
+    if not is_user(path) or not tw.is_tailwind(src):
+        return 0
+    d = tsconfig.dir_of(path)
+    while true:
+        base = d + "/node_modules/tailwindcss"
+        if fs.exists(base + "/package.json"):
+            v = manifest(base).field("version").str_or("4")
+            return v.split(".")[0].to_int(4)
+        if d == "/" or d == "":
+            return 0
+        d = tsconfig.dir_of(d)
+    return 0
+
+fn tailwind(c: Config, path: str, src: str, classes: [str]) tw.Out:
+    t = tw.load(fs.read(c.runtime + "/tailwind.txt"))
+    return tw.compile(t, src, path, classes, fn(spec, dir) sheet_at(c, spec, dir))
+
+fn sheet_at(c: Config, given: str, dir: str) str:
+    spec, changed = aliased(c.res.aliases, given)
+    p = spec if spec.starts_with("/") else tsconfig.join_path(dir, spec)
+    for e in ["", ".css"]:
+        if is_file(p + e):
+            return real(p + e)
+    return "" if spec.starts_with(".") or spec.starts_with("/") else package_css(c.res, spec, dir)
+
+# What a stylesheet is made from besides itself: its imports, and where @source looks.
+fn sheet_files(out: tw.Out) [str]:
+    files = out.files
+    for s in out.sources:
+        for f in source_files(s, &files):
+            files.push(f)
+    return files
+
+fn source_files(s: str, dirs: mut [str]) [str]:
+    list: [str] = []
+    st = fs.stat(s)
+    if st.exists and not st.is_dir:
+        return [s]
+    if st.is_dir:
+        walk_files(s, true, &list, &dirs)
+        return list.filter(fn(f) may_have_classes(f))
+    cut = len(s)
+    for k in 0..len(s):
+        if s.byte(k) == 42 or s.byte(k) == 63 or s.byte(k) == 91 or s.byte(k) == 123:
+            cut = k
+            break
+    while cut > 0 and s.byte(cut - 1) != 47:
+        cut -= 1
+    walk_files(s[..max(cut - 1, 0)], true, &list, &dirs)
+    want = re.must(glob_regex(s))
+    return list.filter(fn(f) want.test(f))
+
+fn may_have_classes(f: str) bool:
+    return kind_of(f, "") != K_ASSET and not f.ends_with(".css") or f.ends_with(".html") or f.ends_with(".md") or f.ends_with(".mdx") or f.ends_with(".vue") or f.ends_with(".svelte") or f.ends_with(".txt")
+
+# Looks for classes in the modules `ids` (all: in everything) and says which stylesheets that
+# changes. A class that's gone from the source stays until the next start, as in Tailwind's own.
+fn find_classes(g: mut Graph, c: Config, ids: [int], all: bool, notes: mut [str]) [int]:
+    sheets: [int] = []
+    whole = all
+    for id in 0..len(g.mods):
+        if g.mods[id].tailwind >= 4:
+            sheets.push(id)
+            if id in ids:
+                whole = true
+    if len(sheets) == 0:
+        return []
+    files: [str] = [c.root + "/index.html"]
+    if whole:
+        for m in g.mods:
+            if m.user and (m.kind == K_JS or m.kind == K_JSON or m.kind == K_RAW or m.kind == K_SVG):
+                files.push(m.path)
+    else:
+        for id in ids:
+            m = g.mods[id]
+            if m.user and m.kind != K_CSS and m.kind != K_INLINE and m.kind != K_ASSET:
+                files.push(m.path)
+    for id in sheets:
+        for f in g.mods[id].files:
+            if not f.ends_with(".css") and is_file(f):
+                files.push(f)
+    lists: [[str]] = [[]] * len(files)
+    parallel for k in 0..len(files):
+        seen: {str: bool} = {}
+        mine: [str] = []
+        tw.candidates(fs.read(files[k]), &seen, &mine)
+        lists[k] = mine
+    had: {str: bool} = {}
+    for x in g.classes:
+        had[x] = true
+    fresh: [str] = []
+    if whole:
+        fresh = g.classes
+        had = {}
+        for x in fresh:
+            had[x] = true
+    for l in lists:
+        for x in l:
+            if not (x in had):
+                had[x] = true
+                fresh.push(x)
+    if len(fresh) == 0:
+        return []
+    good: {str: bool} = {}
+    for x in g.classes:
+        if not whole:
+            good[x] = true
+    n = len(good)
+    for id in sheets:
+        p = g.mods[id].path
+        out = tailwind(c, p, fs.read(p), fresh)
+        for x in out.classes:
+            good[x] = true
+        for x in out.notes:
+            if not (x in notes):
+                notes.push(x)
+    if not whole and len(good) == n:
+        return []
+    next = good.keys().sorted()
+    if next == g.classes:
+        return []
+    g.classes = next
+    g.classes_tag = crypto.hex(crypto.sha256("\n".join(next)))[..16]
+    return sheets

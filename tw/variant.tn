@@ -1,0 +1,326 @@
+# "hover:", "md:", "group-data-[open]/menu:", "[&>svg]:" -> what they wrap a class in.
+
+struct Vr:
+    ok: bool
+    text: str
+    root: str               # "" for an arbitrary one
+    kind: str               # as Variant.kind; "a": arbitrary, "u": the config's own
+    value: str
+    fixed: bool             # the value was in brackets
+    mod: str
+    inner: [Vr]             # a compound's
+    sel: str                # an arbitrary one's selector or at-rule
+
+fn bad_variant() Vr:
+    return Vr(false, "", "", "", "", false, "", [], "")
+
+fn parse_variant(w: World, s: str) Vr:
+    r = bad_variant()
+    r.text = s
+    if s.starts_with("["):
+        if not s.ends_with("]") or len(s) < 3:
+            return r
+        sel = decode(s[1..len(s) - 1]).trim()
+        if sel == "":
+            return r
+        c = sel.byte(0)
+        if c != 62 and c != 43 and c != 126 and c != 64 and sel.find("&") < 0:
+            sel = "&:is(" + sel + ")"
+        return Vr(true, s, "", "a", "", false, "", [], sel)
+    parts = split_top(s, 47)
+    if len(parts) > 2:
+        return r
+    name = parts[0]
+    if len(parts) == 2:
+        a = asked(parts[1])
+        r.mod = parts[1] if a.kind == "named" else a.text
+        if r.mod == "":
+            return r
+    if name in w.customs or name in w.t.variants and w.t.variants[name].kind == "s":
+        r.root = name
+        r.kind = "s"
+        r.ok = r.mod == ""
+        return r
+    if ("--breakpoint-" + name) in w.theme.vals:
+        r.root = name
+        r.kind = "b"
+        r.value = w.theme.vals["--breakpoint-" + name]
+        r.ok = r.mod == ""
+        return r
+    i = len(name)
+    while i > 0:
+        i -= 1
+        c = name.byte(i)
+        at_root = i == 0 and c == 64
+        if c != 45 and not at_root:
+            continue
+        root = "@" if at_root else name[..i]
+        if not (root in w.t.variants):
+            continue
+        rest = name[i + 1..]
+        v = w.t.variants[root]
+        if v.kind == "s" or rest == "":
+            continue
+        if name[..i].find("[") >= 0:
+            continue
+        r.root = root
+        r.kind = v.kind
+        if v.kind == "c":
+            x = parse_variant(w, rest)
+            r.inner = [x]
+            r.ok = x.ok
+            return r
+        a = asked(rest)
+        if a.kind == "bad":
+            return r
+        r.fixed = a.kind != "named"
+        r.value = (a.hint + ":" + a.text if a.hint != "" else a.text) if r.fixed else rest
+        if root == "min" or root == "max" or root == "@" or root == "@min" or root == "@max":
+            ns = "--breakpoint-" if root == "min" or root == "max" else "--container-"
+            if not r.fixed:
+                if not ((ns + rest) in w.theme.vals):
+                    return r
+                r.value = w.theme.vals[ns + rest]
+            r.ok = r.value.find("var(") < 0 and (ns == "--container-" or r.mod == "")
+            return r
+        if root.starts_with("nth") and not r.fixed and not is_whole(rest):
+            return r
+        r.ok = r.mod == ""
+        return r
+    return r
+
+fn order_of(w: World, v: Vr) int:
+    if v.kind == "b":
+        return w.t.variants["min"].order
+    if v.root in w.customs:
+        return w.customs[v.root].order
+    return w.t.variants[v.root].order
+
+# < 0 when a comes first.
+fn compare(w: World, a: Vr, b: Vr) int:
+    if a.text == b.text:
+        return 0
+    if a.kind == "a" or b.kind == "a":
+        if a.kind == b.kind:
+            return -1 if a.sel < b.sel else 1
+        return 1 if a.kind == "a" else -1
+    x = order_of(w, a)
+    y = order_of(w, b)
+    if x != y:
+        return x - y
+    if a.kind == "c" and b.kind == "c":
+        c = compare(w, a.inner[0], b.inner[0])
+        if c != 0:
+            return c
+        if a.mod != "" and b.mod != "":
+            return -1 if a.mod < b.mod else 1
+        return 1 if a.mod != "" else -1 if b.mod != "" else 0
+    if a.kind == "b" or a.root == "min" or a.root == "max" or a.root.starts_with("@"):
+        if a.value != b.value:
+            return by_size(a.value, b.value, a.root == "max" or a.root == "@max")
+        return 0
+    if a.root != b.root:
+        return -1 if a.root < b.root else 1
+    if a.fixed != b.fixed:
+        return 1 if a.fixed else -1
+    return -1 if a.value < b.value else 1
+
+fn by_size(a: str, b: str, down: bool) int:
+    ua = unit_kind(a)
+    ub = unit_kind(b)
+    if ua != ub:
+        return -1 if ua < ub else 1
+    if unit_of(a) == "?" or unit_of(b) == "?":
+        return -1 if a < b else 1
+    x = int(a[..len(a) - len(ua)].to_float(0.0))
+    y = int(b[..len(b) - len(ub)].to_float(0.0))
+    return y - x if down else x - y
+
+fn unit_kind(v: str) str:
+    k = v.find("(")
+    if k >= 0:
+        return v[..k]
+    out = ""
+    for i in 0..len(v):
+        c = v.byte(i)
+        if c != 46 and (c < 48 or c > 57):
+            out += v[i..i + 1]
+    return out
+
+# "&" as "*", which a compound selector that goes on doesn't need.
+fn star(sel: str) str:
+    parts = sel.split("&")
+    out = parts[0]
+    for i in 1..len(parts):
+        p = parts[i]
+        go = p != "" and not p.starts_with("::") and (p.byte(0) == 58 or p.byte(0) == 91 or p.byte(0) == 46 or p.byte(0) == 35)
+        out += p if go else "*" + p
+    return out
+
+# What may take a variant in (Variant.joins).
+fn joins_of(w: World, v: Vr) int:
+    if v.kind == "a":
+        return joins([v.sel])
+    if v.kind == "b":
+        return 1
+    return (w.customs[v.root] if v.root in w.customs else w.t.variants[v.root]).joins
+
+fn joins(sels: [str]) int:
+    out = 0
+    for s in sels:
+        if s.starts_with("@"):
+            if not s.starts_with("@media") and not s.starts_with("@supports") and not s.starts_with("@container"):
+                return 0
+            out |= 1
+        elif s.find("::") >= 0:
+            return 0
+        else:
+            out |= 2
+    return out
+
+struct Wrap:
+    ok: bool
+    steps: [Step]
+    extra: str
+    group: int
+
+fn one_step(ats: [str], sel: str) Wrap:
+    return Wrap(true, [Step(ats, sel)], "", 0)
+
+fn quoted(s: str) str:                           # data-[a=b] -> a="b"
+    k = s.find("=")
+    if k < 0:
+        return s
+    v = s[k + 1..].trim()
+    if v == "" or v.starts_with("\"") or v.starts_with("'"):
+        return s
+    flag = ""
+    if len(v) > 2 and v.byte(len(v) - 2) == 32:
+        flag = v[len(v) - 2..]
+        v = v[..len(v) - 2]
+    return s[..k + 1] + "\"" + v + "\"" + flag
+
+fn wrap_of(w: World, v: Vr, deep: bool) Wrap:
+    none = Wrap(false, [], "", 0)
+    if v.kind == "a":
+        if v.sel.starts_with("@"):
+            return one_step([v.sel], "&")
+        if v.sel.find("&") < 0 and not deep:
+            return none
+        return one_step([], v.sel)
+    if v.kind == "s":
+        t = w.customs[v.root] if v.root in w.customs else w.t.variants[v.root]
+        return Wrap(true, t.steps, t.extra, t.group)
+    if v.kind == "b" or v.root == "min":
+        return one_step([f"@media (width >= {v.value})"], "&")
+    name = v.mod + " " if v.mod != "" else ""
+    match v.root:
+        "max":
+            return one_step([f"@media (width < {v.value})"], "&")
+        "@" | "@min":
+            return one_step([f"@container {name}(width >= {v.value})"], "&")
+        "@max":
+            return one_step([f"@container {name}(width < {v.value})"], "&")
+        "aria":
+            return one_step([], f"&[aria-{quoted(v.value)}]" if v.fixed else f"&[aria-{v.value}=\"true\"]")
+        "data":
+            return one_step([], f"&[data-{quoted(v.value)}]")
+        "nth" | "nth-last":
+            return one_step([], f"&:{v.root}-child({v.value})")
+        "nth-of-type" | "nth-last-of-type":
+            return one_step([], f"&:{v.root}({v.value})")
+        "supports":
+            return one_step(["@supports " + supports(v.value)], "&")
+        _:
+            pass
+    inner = wrap_of(w, v.inner[0], true)
+    if not inner.ok or joins_of(w, v.inner[0]) & (3 if v.root == "not" else 2) == 0:
+        return none
+    relative = v.inner[0].kind == "a" and v.inner[0].sel.find("&") < 0 and not v.inner[0].sel.starts_with("@")
+    if v.root == "not":
+        return negated(v, inner, relative)
+    out = Wrap(true, [], "", 0)
+    for s in inner.steps:
+        if s.sel == "&" or s.sel.find("::") >= 0:
+            return none
+        sel = s.sel
+        match v.root:
+            "group" | "peer":
+                if relative:
+                    return none
+                mark = f":where(.{v.root}\\/{v.mod})" if v.mod != "" else f":where(.{v.root})"
+                sel = sel.replace("&", mark)
+                if len(split_top(sel, 44)) > 1:
+                    sel = f":is({sel})"
+                sel = f"&:is({sel} *)" if v.root == "group" else f"&:is({sel} ~ *)"
+            "in":
+                if v.mod != "":
+                    return none
+                sel = f":where({star(sel)}) &"
+            _:                                   # has
+                if v.mod != "":
+                    return none
+                sel = f"&:has({star(sel)})"
+        out.steps.push(Step(s.ats, sel))
+    return out
+
+fn negated(v: Vr, inner: Wrap, relative: bool) Wrap:
+    none = Wrap(false, [], "", 0)
+    if len(inner.steps) != 1 or relative or v.mod != "":
+        return none
+    s = inner.steps[0]
+    if len(s.ats) > 1 or s.sel.find("::") >= 0:
+        return none
+    out = Wrap(true, [], "", 0)
+    if s.sel != "&":
+        parts: [str] = []
+        for p in split_top(s.sel, 44):
+            parts.push(star(p).trim())
+        out.steps.push(Step([], "&:not(" + ", ".join(parts) + ")"))
+    for a in s.ats:
+        k = a.find(" ")
+        if k < 0 or not (a.starts_with("@media") or a.starts_with("@supports") or a.starts_with("@container")):
+            return none
+        parts: [str] = []
+        for p in split_top(a[k + 1..], 44):
+            q = p.trim()
+            if q.starts_with("not "):
+                parts.push(q[4..])
+            elif a.starts_with("@container") and not q.starts_with("("):
+                j = q.find(" ")
+                parts.push(q[..j] + " not " + q[j + 1..] if j > 0 else "not " + q)
+            else:
+                parts.push("not " + q)
+        out.steps.push(Step([a[..k] + " " + ", ".join(parts)], "&"))
+    return out
+
+fn supports(v: str) str:
+    k = v.find("(")
+    if k >= 0:
+        name = v[..k].trim()
+        plain = true
+        for i in 0..len(name):
+            c = name.byte(i)
+            if not is_name(c):
+                plain = false
+        if plain:
+            return v
+    s = v if v.find(":") >= 0 else v + ": var(--tw)"
+    return s if s.starts_with("(") and s.ends_with(")") else f"({s})"
+
+fn is_name(c: int) bool:
+    return c == 45 or c == 95 or (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+
+# `items` inside variant v's steps.
+fn wrapped(items: [Step], v: Wrap) [Step]:
+    out: [Step] = []
+    for s in v.steps:
+        outer = s.sel
+        if len(split_top(outer, 44)) > 1:
+            outer = f":is({outer})"
+        for x in items:
+            ats = s.ats
+            for a in x.ats:
+                ats.push(a)
+            out.push(Step(ats, s.sel if x.sel == "&" else x.sel.replace("&", outer) if x.sel.find("&") >= 0 else outer + " " + x.sel))
+    return out

@@ -31,6 +31,7 @@ struct Mod:
     err: str
     files: [str]            # Sass partials it's made from
     files_at: float         # their newest change
+    tailwind: int           # a Tailwind stylesheet: its major version
 
 struct Config:
     root: str               # the app's directory
@@ -39,6 +40,7 @@ struct Config:
     svg_all: bool           # an imported .svg is a component without ?react too
     scss_head: str          # put before every .scss file of the app
     build: str              # this program's own version: a new one makes new text
+    runtime: str            # the directory with client.js and tailwind.txt
 
 struct Text:
     code: str
@@ -79,7 +81,7 @@ fn is_js_source(path: str) bool:
     return path.ends_with(".js") or path.ends_with(".mjs") or path.ends_with(".cjs")
 
 # A file's text for the bundle, and what it loads.
-fn compile(c: Config, path: str, kind: int) Text:
+fn compile(c: Config, path: str, kind: int, classes: [str]) Text:
     if kind == K_ASSET:
         return Text("", [], 1, "", [])
     src = fs.read(path)
@@ -105,6 +107,12 @@ fn compile(c: Config, path: str, kind: int) Text:
                 return Text("", [], 0, f"{name_of(c, path)}: {sc.err}", sc.files)
             src = sc.css
             files = sc.files
+        if tailwind_of(c, path, src) >= 4:
+            out = tailwind(c, path, src, classes)
+            files = sheet_files(out)
+            if out.err != "":
+                return Text("", [], 0, f"{name_of(c, path)}: {out.err}", files)
+            src = out.css
         local = ""
         if path.find(".module.") > 0:
             local = "_" + crypto.hex(crypto.sha256(path))[..6]
@@ -274,6 +282,7 @@ struct Found:
     files: [str]            # each dep's file with its query ("" none, EMPTY nothing)
     size: int
     modified: float
+    tailwind: int
 
 fn split_query(spec: str) (str, str):
     k = spec.find("?")
@@ -281,12 +290,13 @@ fn split_query(spec: str) (str, str):
         return spec, ""
     return spec[..k], spec[k + 1..]
 
-fn find_all(c: Config, key: str) Found:
+fn find_all(c: Config, key: str, classes: [str]) Found:
     path, query = split_query(key)
     st = fs.stat(path)
-    t = compile(c, path, kind_of(path, query))
+    kind = kind_of(path, query)
+    t = compile(c, path, kind, classes)
     t.code = ""
-    f = Found(t, [], st.size, st.modified)
+    f = Found(t, [], st.size, st.modified, tailwind_of(c, path, fs.read(path)) if kind == K_CSS or kind == K_INLINE else 0)
     dir = tsconfig.dir_of(path)
     deps = expand(t.deps, dir)
     f.text.deps = deps
@@ -329,6 +339,8 @@ fn expand(deps: [ts.Dep], dir: str) [ts.Dep]:
 struct Graph:
     mods: [Mod]
     index: {str: int}       # path (with ?raw / ?url) -> module
+    classes: [str]          # Tailwind's, that the app uses
+    classes_tag: str
 
 fn module_id(g: mut Graph, key: str, fresh: mut [int]) int:
     if key == "":
@@ -339,7 +351,7 @@ fn module_id(g: mut Graph, key: str, fresh: mut [int]) int:
         return g.index[key]
     id = len(g.mods)
     path, query = split_query(key)
-    g.mods.push(Mod(path, kind_of(path, query), is_user(path), 1, [], [], 0, 0.0, "", [], 0.0))
+    g.mods.push(Mod(path, kind_of(path, query), is_user(path), 1, [], [], 0, 0.0, "", [], 0.0, 0))
     g.index[key] = id
     fresh.push(id)
     return id
@@ -362,12 +374,13 @@ fn key_of(m: Mod) str:
 fn read_from(g: mut Graph, c: Config, first: [int]):
     todo = first
     while len(todo) > 0:
-        found = [Found(Text("", [], 1, "", []), [], 0, 0.0)] * len(todo)
+        found = [Found(Text("", [], 1, "", []), [], 0, 0.0, 0)] * len(todo)
         keys: [str] = []
         for id in todo:
             keys.push(key_of(g.mods[id]))
+        classes = g.classes
         parallel for k in 0..len(keys):
-            found[k] = find_all(c, keys[k])
+            found[k] = find_all(c, keys[k], classes)
         fresh: [int] = []
         for k in 0..len(todo):
             to: [int] = []
@@ -382,6 +395,7 @@ fn read_from(g: mut Graph, c: Config, first: [int]):
             g.mods[id].modified = found[k].modified
             g.mods[id].files = found[k].text.files
             g.mods[id].files_at = newest(found[k].text.files)
+            g.mods[id].tailwind = found[k].tailwind
         todo = fresh
 
 fn newest(files: [str]) float:
@@ -427,7 +441,7 @@ fn define(g: Graph, c: Config, id: int) str:
     m = g.mods[id]
     if m.kind == K_ASSET:
         return ""
-    t = compile(c, m.path, m.kind)
+    t = compile(c, m.path, m.kind, g.classes)
     deps: [str] = []
     for k in 0..min(len(m.to), len(m.deps)):
         d = m.deps[k]
@@ -462,5 +476,5 @@ fn stamp(g: Graph, c: Config, ids: [int]) str:
     s = c.build + "\n"
     for id in ids:
         m = g.mods[id]
-        s += f"{id} {m.size} {m.modified} {m.files_at} {json.encode(m.to)}\n"
+        s += f"{id} {m.size} {m.modified} {m.files_at} {json.encode(m.to)}{g.classes_tag if m.tailwind > 0 else ""}\n"
     return crypto.hex(crypto.sha256(s))[..32]

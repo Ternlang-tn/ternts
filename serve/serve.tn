@@ -59,7 +59,7 @@ fn run(opt: Options):
     entries = page(index, "").entries
     if len(entries) == 0:
         fail("index.html has no <script type=\"module\" src=...>")
-    g = Graph([], {})
+    g = Graph([], {}, [], "")
     ids: [int] = []
     fresh: [int] = []
     for e in entries:
@@ -68,6 +68,8 @@ fn run(opt: Options):
             fail(f"can't find {e}, which index.html loads")
         ids.push(module_id(&g, real(p), &fresh))
     read_from(&g, site.cfg, fresh)
+    notes: [str] = []
+    read_from(&g, site.cfg, find_classes(&g, site.cfg, [], true, &notes))
     live = Live(g, ids, [], [], 1)
     split_buckets(&live)
     report(live.g, site.cfg, 0)
@@ -78,7 +80,12 @@ fn run(opt: Options):
     srv = routes(site, state, clients)
     srv.listen(site.host, site.port, fn(req) guard(site, req, fn(q) other(site, state.get(), q)))
     print(f"  ternts serve  {n} modules in {(time.mono_ns() - t0) / 1000000} ms\n  http://localhost:{srv.port}{set.base}")
+    for m in state.get().g.mods:
+        if m.tailwind == 3:
+            notes.push(f"{name_of(site.cfg, m.path)}: Tailwind CSS v3 isn't supported (v4 is), so its classes have no styles")
     for n in set.notes:
+        print("  note: " + n)
+    for n in notes:
         print("  note: " + n)
     os.flush()
     watch(site, state, clients)
@@ -119,7 +126,7 @@ fn load_site(root: str, opt: Options, set: Settings) Site:
         for pre in set.prefixes:
             if k.starts_with(pre):
                 shown[k] = v
-    return Site(Config(root, o, res, set.svg_all, set.scss_head, build), set, pub, shown, runtime_dir(), port, host)
+    return Site(Config(root, o, res, set.svg_all, set.scss_head, build, runtime_dir()), set, pub, shown, runtime_dir(), port, host)
 
 # client.js is beside the program (npm), or in the checkout's js/serve.
 fn runtime_dir() str:
@@ -365,6 +372,11 @@ fn watch(s: Site, state: shared[Live], clients: shared[Clients]):
         every = max(50, (time.mono_ns() - t0) / 1000000 * 50)
         if at != page_at:
             page_at = at
+            seen_notes: [str] = []
+            sheets = find_classes(&l.g, s.cfg, [], false, &seen_notes)
+            if len(sheets) > 0:
+                read_from(&l.g, s.cfg, sheets)
+                state.set(l)
             broadcast(clients, "{\"type\":\"reload\"}")
         if s.set.file != "" and fs.stat(s.set.file).modified != set_at:
             set_at = fs.stat(s.set.file).modified
@@ -378,10 +390,20 @@ fn watch(s: Site, state: shared[Live], clients: shared[Clients]):
         cfg.res = forget(cfg.res)        # (files may have come or gone)
         before = len(l.g.mods)
         read_from(&l.g, cfg, changed)
+        looked = changed
+        for id in before..len(l.g.mods):
+            looked.push(id)
+        seen_notes: [str] = []
+        sheets = find_classes(&l.g, cfg, looked, false, &seen_notes)
+        read_from(&l.g, cfg, sheets)
         l.version += 1
         split_buckets(&l)
         state.set(l)
-        ids = changed
+        moved = changed
+        for id in sheets:
+            if not (id in moved):
+                moved.push(id)
+        ids = moved
         for id in before..len(l.g.mods):
             if l.g.mods[id].kind != K_ASSET:
                 ids.push(id)
@@ -399,4 +421,4 @@ fn watch(s: Site, state: shared[Live], clients: shared[Clients]):
         if err != "":
             broadcast(clients, "{\"type\":\"error\",\"message\":" + json.encode(err) + "}")
         else:
-            broadcast(clients, f"{{\"type\":\"update\",\"version\":{l.version},\"changed\":{json.encode(changed)},\"ids\":{json.encode(ids)}}}")
+            broadcast(clients, f"{{\"type\":\"update\",\"version\":{l.version},\"changed\":{json.encode(moved)},\"ids\":{json.encode(ids)}}}")

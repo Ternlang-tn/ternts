@@ -1,0 +1,177 @@
+# A small CSS reader and writer for the Tailwind compiler: declarations, blocks and statements.
+
+struct Node:
+    kind: int               # DECL, BLOCK or LINE (an at-rule without a block)
+    name: str               # a property, a block's prelude ("@media print", ".a, .b"), or the line
+    value: str
+    kids: [Node]
+
+const DECL = 0
+const BLOCK = 1
+const LINE = 2
+
+fn is_space(c: int) bool:
+    return c == 32 or c == 10 or c == 9 or c == 13 or c == 12
+
+fn string_end(s: str, i: int) int:
+    q = s.byte(i)
+    k = i + 1
+    while k < len(s) and s.byte(k) != q:
+        k += 2 if s.byte(k) == 92 else 1
+    return min(k + 1, len(s))
+
+fn parse(src: str) [Node]:
+    at = 0
+    return parse_block(src, &at)
+
+fn parse_block(s: str, at: mut int) [Node]:
+    out: [Node] = []
+    n = len(s)
+    while at < n:
+        c = s.byte(at)
+        if is_space(c) or c == 59:
+            at += 1
+            continue
+        if c == 125:
+            at += 1
+            return out
+        if c == 47 and at + 1 < n and s.byte(at + 1) == 42:
+            e = s.find_from("*/", at + 2)
+            at = n if e < 0 else e + 2
+            continue
+        text = ""
+        start = at
+        depth = 0
+        end = 59
+        while true:
+            if at >= n:
+                break
+            c = s.byte(at)
+            if c == 92:
+                at += 2
+            elif c == 34 or c == 39:
+                at = string_end(s, at)
+            elif c == 47 and at + 1 < n and s.byte(at + 1) == 42:
+                text += s[start..at]
+                e = s.find_from("*/", at + 2)
+                at = n if e < 0 else e + 2
+                start = at
+            elif c == 40 or c == 91:
+                depth += 1
+                at += 1
+            elif c == 41 or c == 93:
+                depth -= 1
+                at += 1
+            elif depth <= 0 and (c == 59 or c == 123 or c == 125):
+                end = c
+                break
+            else:
+                at += 1
+        at = min(at, n)
+        text = squeeze(text + s[start..at])
+        if end == 123 and at < n:
+            at += 1
+            kids = parse_block(s, &at)
+            out.push(Node(BLOCK, text, "", kids))
+            continue
+        if end == 59 and at < n:
+            at += 1
+        if text.starts_with("@"):
+            out.push(Node(LINE, text, "", []))
+            continue
+        k = text.find(":")
+        if k > 0:
+            out.push(Node(DECL, text[..k].trim(), text[k + 1..].trim(), []))
+    return out
+
+# Runs of white space outside strings become one space.
+fn squeeze(s: str) str:
+    t = s.trim()
+    if t.find("\n") < 0 and t.find("  ") < 0 and t.find("\t") < 0:
+        return t
+    out = ""
+    last = 0
+    i = 0
+    while i < len(t):
+        c = t.byte(i)
+        if c == 34 or c == 39:
+            i = string_end(t, i)
+        elif is_space(c):
+            e = i
+            while e < len(t) and is_space(t.byte(e)):
+                e += 1
+            out += t[last..i] + " "
+            last = e
+            i = e
+        else:
+            i += 1
+    return out + t[last..]
+
+fn show(nodes: [Node], pad: str) str:
+    parts: [str] = []
+    for n in nodes:
+        if n.kind == DECL:
+            parts.push(f"{pad}{n.name}: {n.value};\n")
+        elif n.kind == LINE:
+            parts.push(f"{pad}{n.name};\n")
+        elif n.name == "":
+            parts.push(show(n.kids, pad))
+        else:
+            parts.push(f"{pad}{n.name} {{\n" + show(n.kids, pad + "  ") + pad + "}\n")
+    return "".join(parts)
+
+# Splits at `sep` outside brackets and strings.
+fn split_top(s: str, sep: int) [str]:
+    out: [str] = []
+    depth = 0
+    last = 0
+    i = 0
+    while i < len(s):
+        c = s.byte(i)
+        if c == 92:
+            i += 2
+            continue
+        if c == 34 or c == 39:
+            i = string_end(s, i)
+            continue
+        if c == 40 or c == 91 or c == 123:
+            depth += 1
+        elif c == 41 or c == 93 or c == 125:
+            depth -= 1
+        elif c == sep and depth == 0:
+            out.push(s[last..i])
+            last = i + 1
+        i += 1
+    out.push(s[last..])
+    return out
+
+# The ")" that closes the "(" at i.
+fn close_of(s: str, i: int) int:
+    depth = 0
+    k = i
+    while k < len(s):
+        c = s.byte(k)
+        if c == 34 or c == 39:
+            k = string_end(s, k)
+            continue
+        if c == 40:
+            depth += 1
+        elif c == 41:
+            depth -= 1
+            if depth == 0:
+                return k
+        k += 1
+    return len(s)
+
+fn class_escape(s: str) str:
+    out = ""
+    for i in 0..len(s):
+        c = s.byte(i)
+        digit = c >= 48 and c <= 57
+        if digit and (i == 0 or (i == 1 and s.byte(0) == 45)):
+            out += "\\3" + s[i..i + 1] + " "
+        elif digit or c >= 128 or c == 45 or c == 95 or (c >= 65 and c <= 90) or (c >= 97 and c <= 122):
+            out += s[i..i + 1]
+        else:
+            out += "\\" + s[i..i + 1]
+    return out
