@@ -1,0 +1,616 @@
+# Tailwind CSS v3 stylesheets: @tailwind, @layer, @apply, theme(), screen() and the classes an app
+# uses, in v3's order. The utilities are js/serve/tailwind3.txt (tools/tailwind3-table.mjs); the
+# theme and plugins come from the app's tailwind.config (tailwind3_config.tn).
+import fs
+import re
+import tw
+
+struct Line3:
+    section: str
+    plugin: str
+    root: str
+    neg: bool
+    types: [str]
+    mods: str
+    css: str
+    css2: str
+    order: int
+    vals: {str: V}          # by key; colours flattened
+    eval_: int              # a plugin's: its function (-1: the table's own)
+    fn_: int
+    comp: bool              # a component
+
+struct Fixed3:              # a class that takes no value, or a rule of the app's own @layer
+    nodes: [Node3]
+    order: int
+    comp: bool
+
+struct Node3:               # a rule: at-rules around it (the innermost first), "&" in sel for the class
+    ats: [str]
+    sel: str
+    body: [tw.Node]
+
+struct Var3:
+    bit: int
+    forms: [str]
+    kind: str               # "" fixed, "group", "peer", "has", "aria", "data", "supports", "min", "max"
+    pre: str                # "group" or "peer" for those of has, aria, data
+    value: str              # a fixed one's, for screens
+    sorts: str              # "min" or "max"
+    strip: [str]            # opacity variables it drops
+    content: bool           # before, after
+
+struct Rule3:
+    cand: str
+    vlayer: bool            # has variants
+    comp: bool
+    prop: str               # an arbitrary property: its class
+    order: int
+    bits: [int]             # its variants, the highest first
+    part: int
+    sizes: [Size3]
+    seq: int
+    node: Node3
+    fmt: str
+    important: bool
+    app: bool               # from the app's own CSS (for @apply)
+
+struct Size3:
+    kind: str
+    value: float
+    bit: int
+
+struct World3:
+    t: Tw3
+    lines: [Line3]
+    roots: {str: [int]}
+    fixed: {str: [Fixed3]}
+    loose: [Node3]          # rules without a class, always there
+    defaults: str
+    base: [tw.Node]
+    vars: {str: Var3}
+    free: int               # the first bit of the arbitrary variants
+    arbitrary: {str: int}
+    order: int
+    simple: bool            # screens are plain widths
+    prefix: str
+    sep: str
+    important: str          # "", "!" or a selector
+    err: str
+    frames: {str: bool}
+    names: {str: str}       # the named colours
+    app: {str: [Fixed3]}    # classes of the app's own CSS outside @layer, for @apply
+
+fn text3(v: V) str:
+    match v:
+        VArr(items):
+            out: [str] = []
+            for x in items:
+                out.push(text3(x))
+            return ", ".join(out)
+        _:
+            return text_or(v, "")
+
+fn known3(v: V) bool:
+    match v:
+        VStr(s):
+            return true
+        VNum(x):
+            return true
+        VArr(items):
+            return true
+        _:
+            return false
+
+fn flat3(v: V, pre: str, out: mut {str: V}):
+    if v is VObj(ks, vs):
+        for i, k in ks:
+            if vs[i] is VObj(k2, v2):
+                flat3(vs[i], (pre + "-" + k if pre != "" else k), &out)
+            elif known3(vs[i]):
+                out[(pre if k == "DEFAULT" and pre != "" else (pre + "-" + k if pre != "" else k))] = vs[i]
+
+fn world3(c: Config, t: Tw3, table: str) World3:
+    w = World3(t, [], {}, {}, [], "", [], {}, 0, {}, 0, false, "", ":", "", "", {}, {}, {})
+    ev = t.evals[0]
+    top = t.sources[0].v
+    w.prefix = text_or(member_or(ev, top, "prefix"), "")
+    w.prefix = "" if w.prefix == "undefined" else w.prefix
+    if member_or(ev, top, "separator") is VStr(s):
+        w.sep = s
+    imp = member_or(ev, top, "important")
+    if imp is VBool(b):
+        w.important = "!" if b else ""
+    if imp is VStr(s):
+        w.important = s
+    off: {str: bool} = {}
+    cp = member_or(ev, top, "corePlugins")
+    if cp is VObj(ks, vs):
+        for i, k in ks:
+            if vs[i] is VBool(b):
+                off[k] = not b
+    all_off = false
+    if cp is VArr(items):
+        all_off = true
+        for x in items:
+            off[text_or(x, "")] = false
+    if cp is VBool(b):
+        all_off = not b
+    container3(&w)
+    call = ""
+    for line in table.split("\n"):
+        if line == "" or line.starts_with("#"):
+            continue
+        l = line if line.find("{T:") < 0 else filled3(w, line)
+        x = l.split("\t")
+        if x[0] == "c":
+            for n in x[1].split("|"):
+                k = n.find(" ")
+                w.names[n[..k]] = n[k + 1..]
+            continue
+        if x[0] == "d":
+            w.defaults += x[2]
+            continue
+        if x[1] in off and off[x[1]] or all_off and not (x[1] in off):
+            continue
+        if x[0] == "s":
+            w.order += 1
+            add_fixed3(&w, w.prefix + x[2], Fixed3(rules_of3(tw.parse(x[3]), "&"), w.order, false))
+            continue
+        if x[1] + x[2] != call:
+            call = x[1] + x[2]
+            w.order += 1
+        types = x[6].split(" ")
+        vals: {str: V} = {}
+        if x[4] != "" and x[4] in t.theme:
+            if "color" in types:
+                flat3(t.theme[x[4]], "", &vals)
+            elif t.theme[x[4]] is VObj(ks, vs):
+                for i, k in ks:
+                    if known3(vs[i]):
+                        vals[k] = vs[i]
+        if x[5].find("d") >= 0 or x[1] == "ringOpacity":
+            vals.remove("DEFAULT")
+        add_line3(&w, Line3(x[4], x[1], w.prefix + x[3], x[5].find("n") >= 0, types, x[7], x[8], x[9], w.order, vals, -1, -1, false))
+    preflight = not ("preflight" in off and off["preflight"]) and not (all_off and not ("preflight" in off))
+    if preflight:
+        w.base = tw.parse(fs.read(t.evals[0].tw + "/lib/css/preflight.css"))
+    variants3(&w)
+    return w
+
+fn add_line3(w: mut World3, l: Line3):
+    w.lines.push(l)
+    had = w.roots[l.root] if l.root in w.roots else []
+    had.push(len(w.lines) - 1)
+    w.roots[l.root] = had
+
+fn add_fixed3(w: mut World3, name: str, f: Fixed3):
+    had = w.fixed[name] if name in w.fixed else []
+    had.push(f)
+    w.fixed[name] = had
+
+# Declarations and nested blocks -> flat rules under the selector `sel`.
+fn rules_of3(nodes: [tw.Node], sel: str) [Node3]:
+    out: [Node3] = []
+    body: [tw.Node] = []
+    for n in nodes:
+        if n.kind != tw.BLOCK:
+            body.push(n)
+            continue
+        if n.name.starts_with("@keyframes") or n.name.starts_with("@font-face"):
+            out.push(Node3([], "", [n]))
+            continue
+        if len(body) > 0:
+            out.push(Node3([], sel, body))
+            body = []
+        if n.name.starts_with("@"):
+            for r in rules_of3(n.kids, sel):
+                x = r
+                x.ats.push(n.name)
+                out.push(x)
+        else:
+            inner = n.name
+            if inner.find("&") >= 0:
+                inner = inner.replace("&", sel) if sel != "&" and sel != "" else inner
+            elif sel != "":
+                inner = sel + " " + inner
+            for r in rules_of3(n.kids, inner):
+                out.push(r)
+    if len(body) > 0:
+        out.push(Node3([], sel, body))
+    return out
+
+# ---------------------------------------------------------------- the container
+
+struct Screen3:
+    name: str
+    min: str
+    max: str
+    raw: str
+
+fn screens3(v: V) [[Screen3]]:
+    out: [[Screen3]] = []
+    if v is VObj(ks, vs):
+        for i, k in ks:
+            out.push(screen3(k, vs[i]))
+    if v is VArr(items):
+        for x in items:
+            if x is VStr(s):
+                out.push([Screen3(s, s, "", "")])
+    return out
+
+fn screen3(name: str, v: V) [Screen3]:
+    out: [Screen3] = []
+    match v:
+        VStr(s):
+            out.push(Screen3(name, s, "", ""))
+        VObj(ks, vs):
+            x = Screen3(name, "", "", "")
+            for i, k in ks:
+                if k == "min" or k == "min-width":
+                    x.min = text3(vs[i])
+                elif k == "max" or k == "max-width":
+                    x.max = text3(vs[i])
+                elif k == "raw":
+                    x.raw = text3(vs[i])
+            out.push(x)
+        VArr(items):
+            for x in items:
+                for y in screen3(name, x):
+                    out.push(y)
+        _:
+            pass
+    return out
+
+fn media3(s: [Screen3]) str:
+    out: [str] = []
+    for x in s:
+        parts: [str] = []
+        if x.raw != "":
+            parts.push(x.raw)
+        else:
+            if x.min != "":
+                parts.push(f"(min-width: {x.min})")
+            if x.max != "":
+                parts.push(f"(max-width: {x.max})")
+        out.push(" and ".join(parts))
+    return "@media " + ", ".join(out)
+
+fn container3(w: mut World3):
+    ev = w.t.evals[0]
+    conf = w.t.theme["container"] if "container" in w.t.theme else V.VUndef
+    sv = member_or(ev, conf, "screens")
+    list = screens3(sv if not is_missing(sv) else w.t.theme["screens"])
+    pad = member_or(ev, conf, "padding")
+    base = "width:100%;"
+    if truth(member_or(ev, conf, "center")) == 1:
+        base += "margin-right:auto;margin-left:auto;"
+    first = pad if known3(pad) else member_or(ev, pad, "DEFAULT")
+    if known3(first):
+        base += f"padding-right:{text3(first)};padding-left:{text3(first)};"
+    w.order += 1
+    add_fixed3(&w, w.prefix + "container", Fixed3([Node3([], "&", tw.parse(base))], w.order, true))
+    mins: [str] = []
+    for s in list:
+        for x in s:
+            if x.min != "" and not (x.min in mins):
+                mins.push(x.min)
+    for m in mins.sort_by(fn(x) number3(x)):
+        css = f"max-width:{m};"
+        for s in list:
+            if s[0].min == m and not known3(pad):
+                p = member_or(ev, pad, s[0].name)
+                if known3(p):
+                    css += f"padding-right:{text3(p)};padding-left:{text3(p)};"
+                break
+        w.order += 1
+        add_fixed3(&w, w.prefix + "container", Fixed3([Node3([f"@media (min-width: {m})"], "&", tw.parse(css))], w.order, true))
+
+fn number3(s: str) float:                        # parseFloat
+    k = 0
+    while k < len(s) and (s.byte(k) >= 48 and s.byte(k) <= 57 or s.byte(k) == 46 or k == 0 and s.byte(k) == 45):
+        k += 1
+    return s[..k].to_float(0.0)
+
+# ---------------------------------------------------------------- variants
+
+const PSEUDOS = ["first|&:first-child", "last|&:last-child", "only|&:only-child", "odd|&:nth-child(odd)", "even|&:nth-child(even)", "first-of-type", "last-of-type", "only-of-type", "visited", "target", "open|&[open]", "default", "checked", "indeterminate", "placeholder-shown", "autofill", "optional", "required", "valid", "invalid", "in-range", "out-of-range", "read-only", "empty", "focus-within", "hover", "focus", "focus-visible", "active", "enabled", "disabled"]
+
+fn var3(w: mut World3, name: str, forms: [str]):
+    w.vars[name] = Var3(w.free, forms, "", "", "", "", [], false)
+    w.free += len(forms)
+
+fn dyn3(w: mut World3, name: str, kind: str, pre: str):
+    w.vars[name] = Var3(w.free, [""], kind, pre, "", "", [], false)
+    w.free += 1
+
+fn variants3(w: mut World3):
+    var3(&w, "*", ["& > *"])
+    var3(&w, "first-letter", ["&::first-letter"])
+    var3(&w, "first-line", ["&::first-line"])
+    var3(&w, "marker", ["& *::marker", "&::marker"])
+    w.vars["marker"].strip = ["--tw-text-opacity"]
+    var3(&w, "selection", ["& *::selection", "&::selection"])
+    var3(&w, "file", ["&::file-selector-button"])
+    var3(&w, "placeholder", ["&::placeholder"])
+    var3(&w, "backdrop", ["&::backdrop"])
+    var3(&w, "before", ["&::before"])
+    var3(&w, "after", ["&::after"])
+    w.vars["before"].content = true
+    w.vars["after"].content = true
+    for p in PSEUDOS:
+        k = p.find("|")
+        n = p if k < 0 else p[..k]
+        var3(&w, n, ["&:" + p if k < 0 else p[k + 1..]])
+    w.vars["visited"].strip = ["--tw-text-opacity", "--tw-border-opacity", "--tw-bg-opacity"]
+    for pre in ["group", "peer"]:
+        for p in PSEUDOS:
+            k = p.find("|")
+            n = p if k < 0 else p[..k]
+            dyn3(&w, pre + "-" + n, pre, "")
+            w.vars[pre + "-" + n].value = "&:" + p if k < 0 else p[k + 1..]
+        dyn3(&w, pre, pre, "")
+    dyn3(&w, "has", "has", "")
+    dyn3(&w, "group-has", "has", "group")
+    dyn3(&w, "peer-has", "has", "peer")
+    for kind in ["aria", "data"]:
+        for pre in ["", "group", "peer"]:
+            name = pre + "-" + kind if pre != "" else kind
+            valued3(&w, name, kind, pre)
+    plugins3(&w)
+    valued3(&w, "supports", "supports", "")
+    var3(&w, "motion-safe", ["@media (prefers-reduced-motion: no-preference)"])
+    var3(&w, "motion-reduce", ["@media (prefers-reduced-motion: reduce)"])
+    var3(&w, "contrast-more", ["@media (prefers-contrast: more)"])
+    var3(&w, "contrast-less", ["@media (prefers-contrast: less)"])
+    mode = "media"
+    sel: [str] = []
+    dm = member_or(w.t.evals[0], w.t.sources[0].v, "darkMode")
+    if dm is VStr(s):
+        mode = s
+    if dm is VArr(items):
+        if len(items) > 0:
+            mode = text_or(items[0], "media")
+        if len(items) > 1:
+            sel = texts(items[1])
+    dark = "@media (prefers-color-scheme: dark)"
+    one = sel[0] if len(sel) > 0 else ".dark"
+    if mode == "class":
+        dark = f"&:is({one} *)"
+    elif mode == "selector":
+        dark = f"&:where({one}, {one} *)"
+    if mode == "variant" and len(sel) > 0:
+        dark = one
+    else:
+        sel = [dark]
+    if mode == "class":
+        var3(&w, "dark", sel)
+    list = screens3(w.t.theme["screens"])
+    w.simple = true
+    units: {str: bool} = {}
+    if w.t.theme["screens"] is VObj(ks, vs):
+        for v in vs:
+            if v is VStr(s):
+                n = number_end3(s)
+                units[s[n..]] = true
+            else:
+                w.simple = false
+    w.simple = w.simple and len(units) <= 1
+    if w.simple:
+        for s in list:
+            dyn3(&w, "max-" + s[0].name, "max", "")
+            w.vars["max-" + s[0].name].value = "not all and " + media3(s)[7..]
+            w.vars["max-" + s[0].name].sorts = s[0].min
+    dyn3(&w, "max", "max", "")
+    for s in list:
+        var3(&w, s[0].name, [media3(s)])
+        if w.simple:
+            w.vars[s[0].name].sorts = s[0].min
+    dyn3(&w, "min", "min", "")
+    var3(&w, "portrait", ["@media (orientation: portrait)"])
+    var3(&w, "landscape", ["@media (orientation: landscape)"])
+    var3(&w, "ltr", ["&:where([dir=\"ltr\"], [dir=\"ltr\"] *)"])
+    var3(&w, "rtl", ["&:where([dir=\"rtl\"], [dir=\"rtl\"] *)"])
+    if mode != "class":
+        var3(&w, "dark", sel)
+    var3(&w, "forced-colors", ["@media (forced-colors: active)"])
+    var3(&w, "print", ["@media print"])
+
+fn number_end3(s: str) int:
+    k = len(s)
+    while k > 0 and not (s.byte(k - 1) >= 48 and s.byte(k - 1) <= 57):
+        k -= 1
+    return k
+
+fn valued3(w: mut World3, name: str, kind: str, pre: str):
+    if kind in w.t.theme:
+        if w.t.theme[kind] is VObj(ks, vs):
+            for i, k in ks:
+                dyn3(&w, name + "-" + k, kind, pre)
+                w.vars[name + "-" + k].value = text3(vs[i])
+    dyn3(&w, name, kind, pre)
+
+# "@media (x) { &:hover }" -> its parts, the outer first
+fn form_parts3(s: str) [str]:
+    out: [str] = []
+    cur = ""
+    for i in 0..len(s):
+        c = s.byte(i)
+        if c == 123 or c == 125:
+            if cur.trim() != "":
+                out.push(cur.trim())
+            cur = ""
+        else:
+            cur += s[i..i + 1]
+    if cur.trim() != "":
+        out.push(cur.trim())
+    return out
+
+fn attribute3(v: str) str:                       # state=open -> state="open"
+    k = v.find("=")
+    if k < 0 or k + 1 >= len(v) or v.byte(k + 1) == 34 or v.byte(k + 1) == 39:
+        return v
+    x = v[k + 1..]
+    n = len(x)
+    if n > 2 and x.byte(n - 2) == 32 and (x.ends_with("i") or x.ends_with("I") or x.ends_with("s") or x.ends_with("S")):
+        return f"{v[..k]}=\"{x[..n - 2]}\" {x[n - 1..]}"
+    return f"{v[..k]}=\"{x}\""
+
+# The forms a variant that takes a value has with this one.
+fn formed3(w: World3, v: Var3, value: str, mod: str) [str]:
+    who = ""
+    if v.pre != "" or v.kind == "group" or v.kind == "peer":
+        p = v.pre if v.pre != "" else v.kind
+        own = w.prefix if v.kind != "aria" and v.kind != "data" else ""
+        who = f":merge(.{own}{p}" + ("\\/" + (tw.class_escape(mod) if v.pre == "" else mod) if mod != "" else "") + ")"
+    tail = " ~ &" if v.pre == "peer" or v.kind == "peer" else " &"
+    x = normal3(value, "")
+    match v.kind:
+        "has":
+            return [f"&:has({x})"] if v.pre == "" else [f"{who}:has({x}){tail}"]
+        "aria":
+            return [f"&[aria-{attribute3(x)}]"] if v.pre == "" else [f"{who}[aria-{attribute3(x)}]{tail}"]
+        "data":
+            return [f"&[data-{attribute3(x)}]"] if v.pre == "" else [f"{who}[data-{attribute3(x)}]{tail}"]
+        "supports":
+            k = 0
+            while k < len(x) and (word3(x.byte(k)) and x.byte(k) != 45):
+                k += 1
+            while k < len(x) and x.byte(k) == 32:
+                k += 1
+            if k < len(x) and x.byte(k) == 40:
+                return ["@supports " + re.must("\\b(and|or|not)\\b").replace_all(x, " $1 ")]
+            if x.find(":") < 0:
+                x += ": var(--tw)"
+            return ["@supports " + (x if x.starts_with("(") and x.ends_with(")") else f"({x})")]
+        "min":
+            return [f"@media (min-width: {value})"] if w.simple else []
+        "max":
+            if value.starts_with("not all"):
+                return ["@media " + value]
+            return [f"@media (max-width: {value})"] if w.simple else []
+        _:
+            pass
+    if x.find("&") < 0:                          # group-*, peer-*
+        x = "&" + x
+    start = -1
+    end = -1
+    quotes = 0
+    for i in 0..len(x):
+        ch = x.byte(i)
+        if ch == 38:
+            start = i
+        elif ch == 39 or ch == 34:
+            quotes += 1
+        elif start >= 0 and ch == 32 and quotes == 0:
+            end = i
+    if end < 0:
+        end = len(x)
+    return [x[..start] + who + x[start + 1..max(end, start + 1)] + tail + x[end..]]
+
+fn word3(c: int) bool:
+    return c >= 97 and c <= 122 or c >= 65 and c <= 90 or c >= 48 and c <= 57 or c == 95 or c == 45
+
+# A format goes around what's there: "&:hover" then ".group:focus &". Both about the same :merge(.group)
+# become one.
+fn wrap3(cur: str, form: str) str:
+    if cur == "":
+        return form
+    f = form
+    out = cur
+    k = f.find(":merge(")
+    if k >= 0:
+        e = tw.close_of(f, k + 6)
+        who = f[k..e + 1]
+        at = out.find(who)
+        if at >= 0:
+            i = e + 1
+            depth = 0
+            while i < len(f):
+                c = f.byte(i)
+                if c == 40 or c == 91:
+                    depth += 1
+                elif c == 41 or c == 93:
+                    depth -= 1
+                elif depth == 0 and (c == 32 or c == 62 or c == 126 or c == 43):
+                    break
+                i += 1
+            extra = f[e + 1..i]
+            while i < len(f) and (f.byte(i) == 32 or f.byte(i) == 62 or f.byte(i) == 126 or f.byte(i) == 43):
+                i += 1
+            f = f[..k] + f[i..]
+            out = out[..at + len(who)] + extra + out[at + len(who)..]
+    return f.replace("&", out)
+
+const LAST = ["::after", "::backdrop", "::before", "::first-letter", "::first-line", "::marker", "::placeholder", "::selection"]
+
+# Pseudo-elements go last in a selector, whichever variant came first.
+fn pseudos_last3(s: str) str:
+    if s.find("::") < 0:
+        return s
+    out = ""
+    moved: [str] = []
+    stay: [bool] = []                            # stays movable past a combinator
+    at: [int] = []                               # where each was, in `out`
+    owner = ""
+    i = 0
+    n = len(s)
+    while i < n:
+        c = s.byte(i)
+        if c == 92:
+            out += s[i..min(i + 2, n)]
+            i += 2
+            continue
+        if c == 32 or c == 62 or c == 43 or c == 126:
+            for k in 0..len(moved):              # (what can't cross one goes back where it was)
+                if not stay[k] and moved[k] != "":
+                    out = out[..at[k]] + moved[k] + out[at[k]..]
+                    for j in k + 1..len(moved):
+                        at[j] += len(moved[k])
+                    moved[k] = ""
+            owner = ""
+            out += s[i..i + 1]
+            i += 1
+            continue
+        if c != 58:
+            if c == 91 or c == 40:
+                depth = 0
+                b = i
+                while i < n:
+                    if s.byte(i) == 91 or s.byte(i) == 40:
+                        depth += 1
+                    elif s.byte(i) == 93 or s.byte(i) == 41:
+                        depth -= 1
+                    i += 1
+                    if depth == 0:
+                        break
+                out += s[b..i]
+                continue
+            out += s[i..i + 1]
+            i += 1
+            continue
+        b = i
+        while i < n and s.byte(i) == 58:
+            i += 1
+        while i < n and word3(s.byte(i)):
+            i += 1
+        name = s[b..i]
+        if i < n and s.byte(i) == 40:
+            i = min(tw.close_of(s, i) + 1, n)
+        t = s[b..i]
+        if name == ":where" or name == ":is" or name == ":has":
+            owner = ""
+            out += t
+        elif name.starts_with("::"):
+            moved.push(t)
+            at.push(len(out))
+            stay.push(name in LAST)
+            owner = name
+        elif owner != "" and not (owner in LAST):
+            moved.push(t)
+            at.push(len(out))
+            stay.push(false)
+        else:
+            owner = ""
+            out += t
+    return out + "".join(moved)

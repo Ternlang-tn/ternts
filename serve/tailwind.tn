@@ -7,7 +7,7 @@ import re
 import tsconfig
 import tw
 
-# 0: not a Tailwind stylesheet, else the installed version's major (3 isn't supported).
+# 0: not a Tailwind stylesheet, else the installed version's major.
 fn tailwind_of(c: Config, path: str, src: str) int:
     if not is_user(path) or not tw.is_tailwind(src):
         return 0
@@ -23,6 +23,8 @@ fn tailwind_of(c: Config, path: str, src: str) int:
     return 0
 
 fn tailwind(c: Config, path: str, src: str, classes: [str]) tw.Out:
+    if tailwind_of(c, path, src) == 3:
+        return tailwind3(c, path, src, classes)
     t = tw.load(fs.read(c.runtime + "/tailwind.txt"))
     return tw.compile(t, src, path, classes, fn(spec, dir) sheet_at(c, spec, dir))
 
@@ -70,7 +72,7 @@ fn find_classes(g: mut Graph, c: Config, ids: [int], all: bool, notes: mut [str]
     sheets: [int] = []
     whole = all
     for id in 0..len(g.mods):
-        if g.mods[id].tailwind >= 4:
+        if g.mods[id].tailwind >= 3:
             sheets.push(id)
             if id in ids:
                 whole = true

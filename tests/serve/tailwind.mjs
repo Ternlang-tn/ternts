@@ -16,7 +16,7 @@ put('src/App.tsx', app('w-40 bg-brand hover:opacity-50 md:h-12'));
 put('src/styles/index.css', "@import 'tailwindcss'; @import './theme.css'; @source '../../content'; .card { @apply p-3 font-bold; }");
 put('src/styles/theme.css', '@theme { --color-brand: rgb(1 2 3); }');
 put('content/post.md', 'has `mt-[13px]` in it');
-let out = ''; const srv = spawn(bin, ['serve', d, '--port', '5341']); srv.stdout.on('data', (x) => out += x); srv.stderr.on('data', (x) => out += x);
+let out = ''; const srv = spawn(bin, ['serve', d, '--port', '5341'], { env: { ...process.env, TERNTS_SERVE_JS: path.join(import.meta.dirname, '../../js/serve') } }); srv.stdout.on('data', (x) => out += x); srv.stderr.on('data', (x) => out += x);
 const b = await chromium.launch({ channel: 'chrome', headless: true }); const p = await b.newPage({ viewport: { width: 1000, height: 700 } });
 let bad = 0; const is = (n, a, w) => { const ok = JSON.stringify(a) === JSON.stringify(w); if (!ok) bad++; console.log(`${ok ? 'PASS' : 'FAIL'} ${n}${ok ? '' : `: ${JSON.stringify(a)}, wanted ${JSON.stringify(w)}`}`); };
 const css = (k, sel = '#b') => p.evaluate(([s, k]) => getComputedStyle(document.querySelector(s))[k], [sel, k]);

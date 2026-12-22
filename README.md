@@ -45,8 +45,13 @@ Vite plugins don't run; it names each one it skips when it starts.
 
 Tailwind CSS v4 is built in too: `@theme`, `@utility`, `@custom-variant`, `@apply`, `@source` and the
 rest, with the same rules in the same order as Tailwind's own compiler over its whole class list
-(`tests/tailwind.mjs`). Its JavaScript plugins and configs (`@plugin`, `@config`), `prefix()` and
-Tailwind v3 aren't supported.
+(`tests/tailwind.mjs`). Its JavaScript plugins and configs (`@plugin`, `@config`) and `prefix()`
+aren't supported.
+
+So is Tailwind CSS v3, with `tailwind.config.js` (or `.ts`), presets, `@layer`, `@apply`, `theme()`
+and plugins such as `tailwindcss-animate`, checked against 3.4.17 the same way
+(`tests/tailwind3.mjs`). `@tailwindcss/typography`, `@tailwindcss/forms`,
+`@tailwindcss/container-queries` and `matchVariant` don't work yet.
 
 Still missing: source maps, top-level await, SCSS `@extend`, WebSockets through the proxy
 and production builds.
@@ -56,9 +61,9 @@ memory 2 s later (macOS footprint, all processes; median of 3, M-series Mac in n
 
 | | first start | next start | memory |
 |---|---|---|---|
-| **ternts serve** | **0.51 s** | **0.44 s** | **50 MB** |
-| oj 0.5.20 | 1.99 s | 0.79 s | 299-355 MB |
-| Vite 5.0.12, type checker plugin off | 3.05 s | 2.30 s | 669-1,071 MB |
+| **ternts serve** | **0.40 s** | **0.41 s** | **50-52 MB** |
+| oj 0.5.20 | 1.98 s | 0.76 s | 303-370 MB |
+| Vite 5.0.12, type checker plugin off | 2.59 s | 2.17 s | 555-1,098 MB |
 
 Excalidraw pins that Vite version. oj and Vite support Excalidraw's Vite plugins (PWA, SVG
 components, HTML templates), which ternts leaves out, and its index.html had its template blocks

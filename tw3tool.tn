@@ -1,0 +1,7 @@
+# tests/tailwind3.mjs runs this: SHEET CLASSES js/serve -> the CSS, with the tailwind.config beside SHEET.
+import os
+import serve
+
+fn main():
+    a = os.args()
+    serve.print_tailwind3(a[1], a[2], a[3])

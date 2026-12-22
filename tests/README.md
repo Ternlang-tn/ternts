@@ -11,7 +11,8 @@
 | `cli` | where builds write, incremental rebuilds, flags, exit codes, source maps, the npm command's wasm fallback | assertions in `cli.mjs` |
 
 On their own (they need Chrome or npm packages; each file's first lines say how to run it):
-`scss.mjs`, `tailwind.mjs` (against the real engine), `serve/run.mjs` and `serve/tailwind.mjs`.
+`scss.mjs`, `tailwind.mjs` and `tailwind3.mjs` (against the real engines), `serve/run.mjs`,
+`serve/tailwind.mjs` and `serve/tailwind3.mjs`.
 
 Options: `--update` regenerates expected outputs (read the git diff: a changed tsc output is a
 change in what ternts must match), `--build-wasm` rebuilds `js/ternts.wasm` and

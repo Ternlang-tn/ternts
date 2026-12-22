@@ -1,0 +1,583 @@
+# A Tailwind v3 stylesheet and the classes its app uses -> CSS (tailwind3.tn has the rest).
+import fs
+import os
+import re
+import ts
+import tsconfig
+import tw
+
+fn tailwind_dir(path: str) str:                  # the tailwindcss package a file gets
+    d = tsconfig.dir_of(path)
+    while d != "/" and d != "":
+        if fs.exists(d + "/node_modules/tailwindcss/package.json"):
+            return real(d + "/node_modules/tailwindcss")
+        d = tsconfig.dir_of(d)
+    return ""
+
+fn config3(c: Config, path: str, src: str) str:
+    k = src.find("@config ")
+    if k >= 0:
+        q = src[k + 8..k + 9]
+        e = src.find_from(q, k + 9)
+        if e > 0:
+            return tsconfig.join_path(tsconfig.dir_of(path), src[k + 9..e])
+    for start in [c.root, tsconfig.dir_of(path)]:
+        d = start
+        while d != "/" and d != "":
+            for x in ["js", "cjs", "mjs", "ts", "cts", "mts"]:
+                if is_file(f"{d}/tailwind.config.{x}"):
+                    return f"{d}/tailwind.config.{x}"
+            if fs.exists(d + "/package.json"):
+                break
+            d = tsconfig.dir_of(d)
+    return ""
+
+fn tailwind3(c: Config, path: str, src: str, classes: [str]) tw.Out:
+    dir = tailwind_dir(path)
+    file = config3(c, path, src)
+    t = load_tw3(c, dir, file)
+    w = world3(c, t, fs.read(c.runtime + "/tailwind3.txt"))
+    base_dir = tsconfig.dir_of(file) if file != "" else c.root
+    sources: [str] = []
+    given = classes
+    ev = w.t.evals[0]
+    top = w.t.sources[0].v
+    content = member_or(ev, top, "content")
+    if content is VObj(ks, vs):
+        content2 = member_or(ev, content, "files")
+        sources = outside3(base_dir, texts(content2))
+    else:
+        sources = outside3(base_dir, texts(content))
+    s = tw.Sheet(tw.World(tw.load(""), tw.Theme([], {}, {}, []), [], {}, false), [], [], [], [], [], {}, {}, "")
+    nodes = tw.imports(&s, tw.parse(src), path, tsconfig.dir_of(path), fn(spec, d) sheet_at(c, spec, d), 0)
+    nodes = layers3(&w, nodes, false)
+    app3(&w, nodes)
+    if member_or(ev, top, "safelist") is VArr(items):
+        for x in items:
+            safe3(w, x, &given)
+    arbitrary3(&w, given, nodes)
+    good: [str] = []
+    rules: [Rule3] = []
+    wanted = has_line3(nodes, "@tailwind utilities") or has_line3(nodes, "@tailwind components") or has_line3(nodes, "@tailwind variants")
+    if wanted:
+        seq = 0
+        list = given.sorted()
+        for i, cand in list:
+            if i > 0 and list[i - 1] == cand:
+                continue
+            n = len(good)
+            for r in class3(&w, cand, &seq):
+                if r.app:
+                    continue
+                m = finished3(w, r)
+                x = [m]
+                if not themed3(w, &x):
+                    continue
+                r2 = r
+                r2.node.body = x[0].kids
+                rules.push(r2)
+                if len(good) == n:
+                    good.push(cand)
+        rules = sorted3(rules)
+    nodes = placed3(&w, nodes, rules)
+    for round in 0..10:
+        if not has_apply3(nodes):
+            break
+        next = applied3(&w, nodes)
+        nodes = next
+    ok = themed3(w, &nodes)
+    if not ok and w.err == "":
+        w.err = "a theme() value that isn't in the theme"
+    for name in w.frames.keys():
+        pass
+    head = ""
+    for h in s.heads:
+        head += h + ";\n"
+    files = s.files
+    for f in w.t.files:
+        files.push(f)
+    return tw.Out(head + tw.show(joined3(nodes), ""), files, s.err if s.err != "" else w.err, w.t.notes, sources, good)
+
+# What `content` looks at that isn't the app's own modules: packages.
+fn outside3(dir: str, globs: [str]) [str]:
+    out: [str] = []
+    for g in globs:
+        if g.starts_with("!") or g.find("node_modules") < 0 and not g.starts_with("../"):
+            continue
+        out.push(g if g.starts_with("/") else tsconfig.join_path(dir, g))
+    return out
+
+fn safe3(w: World3, x: V, given: mut [str]):
+    if x is VStr(s):
+        for one in s.split(" "):
+            if one != "":
+                given.push(one)
+        return
+    ev = w.t.evals[0]
+    if member_or(ev, x, "pattern") is VRe(src):
+        vars = texts(member_or(ev, x, "variants"))
+        match re.compile(src):
+            Ok(r):
+                all = w.fixed.keys()
+                for l in w.lines:
+                    for k in l.vals.keys():
+                        n = l.root if k == "DEFAULT" else l.root + "-" + k
+                        all.push(n)
+                        if l.neg:
+                            all.push("-" + n)
+                for n in all:
+                    if r.test(n):
+                        given.push(n)
+                        for v in vars:
+                            given.push(v + w.sep + n)
+            Err(m):
+                pass
+
+fn has_line3(nodes: [tw.Node], name: str) bool:
+    for n in nodes:
+        if n.name == name or n.kind == tw.BLOCK and has_line3(n.kids, name):
+            return true
+    return false
+
+# Takes the @layer rules out, turns @screen into @media.
+fn layers3(w: mut World3, nodes: [tw.Node], deep: bool) [tw.Node]:
+    out: [tw.Node] = []
+    for n in nodes:
+        x = n
+        if n.kind == tw.BLOCK and n.name == "@layer base":
+            for k in screened3(w, n.kids):
+                w.base.push(k)
+            continue
+        if n.kind == tw.BLOCK and (n.name == "@layer components" or n.name == "@layer utilities"):
+            for k in screened3(w, n.kids):
+                w.order += 1
+                register3(&w, k, n.name == "@layer components", false)
+            continue
+        if n.kind == tw.LINE and n.name.starts_with("@config "):
+            continue
+        out.push(x)
+    return screened3(w, out)
+
+fn screened3(w: World3, nodes: [tw.Node]) [tw.Node]:
+    out: [tw.Node] = []
+    for n in nodes:
+        x = n
+        if n.kind == tw.BLOCK:
+            x.kids = screened3(w, n.kids)
+            if n.name.starts_with("@screen "):
+                x.name = screen_of3(w, n.name[8..].trim())
+            elif n.name.starts_with("@media ") and n.name.find("screen(") >= 0:
+                k = n.name.find("screen(")
+                e = tw.close_of(n.name, k + 6)
+                x.name = n.name[..k] + screen_of3(w, n.name[k + 7..e].trim())[7..] + n.name[min(e + 1, len(n.name))..]
+        out.push(x)
+    return out
+
+fn screen_of3(w: World3, name: str) str:
+    for s in screens3(w.t.theme["screens"]):
+        if len(s) > 0 and s[0].name == name:
+            return media3(s)
+    return "@media not all"
+
+# The app's own classes outside @layer, which @apply can name.
+fn app3(w: mut World3, nodes: [tw.Node]):
+    for n in nodes:
+        if n.kind != tw.BLOCK or n.name.starts_with("@keyframes") or n.name.starts_with("@font-face"):
+            continue
+        for r in rules_of3([n], ""):
+            w.order += 1
+            for c in classes3(r.sel):
+                x = r
+                x.sel = with_class3(r.sel, c)
+                had = w.app[c] if c in w.app else []
+                had.push(Fixed3([x], w.order, false))
+                w.app[c] = had
+
+fn arbitrary3(w: mut World3, given: [str], nodes: [tw.Node]):
+    names: {str: bool} = {}
+    all = given
+    applies: [str] = []
+    asked3(nodes, &applies)
+    asked3(w.base, &applies)
+    for k in w.fixed.keys():
+        for f in w.fixed[k]:
+            for n in f.nodes:
+                asked3(n.body, &applies)
+    for a in applies:
+        all.push(a)
+    for c in all:
+        if c.find("[") < 0:
+            continue
+        p = variants_of3(w, c)
+        for i in 0..len(p) - 1:
+            if boxed3(p[i]):
+                names[p[i]] = true
+    for i, n in names.keys().sorted():
+        w.arbitrary[n] = w.free + i
+
+fn asked3(nodes: [tw.Node], out: mut [str]):
+    for n in nodes:
+        if n.kind == tw.LINE and n.name.starts_with("@apply "):
+            for c in n.name[7..].split(" "):
+                if c != "" and c != "!important":
+                    out.push(c)
+        elif n.kind == tw.BLOCK:
+            asked3(n.kids, &out)
+
+# ---------------------------------------------------------------- order
+
+fn rank3(r: Rule3) int:
+    return 4 if r.app else (2 if r.comp else 3)
+
+fn before3(a: Rule3, b: Rule3) bool:             # does b go strictly before a?
+    return compare3(b, a) < 0
+
+fn compare3(a: Rule3, b: Rule3) int:
+    if a.vlayer != b.vlayer:
+        return 1 if a.vlayer else -1
+    if rank3(a) != rank3(b):
+        return rank3(a) - rank3(b)
+    for x in a.sizes:
+        for y in b.sizes:
+            if x.kind != y.kind:
+                continue
+            top = max(x.bit, y.bit)
+            if not same_above3(a.bits, b.bits, top):
+                continue
+            d = x.value - y.value if x.kind == "min" else y.value - x.value
+            if d != 0.0:
+                return 1 if d > 0.0 else -1
+    for i in 0..min(len(a.bits), len(b.bits)):
+        if a.bits[i] != b.bits[i]:
+            return a.bits[i] - b.bits[i]
+    if len(a.bits) != len(b.bits):
+        return len(a.bits) - len(b.bits)
+    if (a.prop == "") != (b.prop == ""):
+        return 1 if a.prop != "" else -1
+    if a.prop != b.prop:
+        return -1 if a.prop < b.prop else 1
+    if a.order != b.order:
+        return a.order - b.order
+    return a.seq - b.seq
+
+fn same_above3(a: [int], b: [int], top: int) bool:
+    i = 0
+    while i < len(a) and a[i] > top:
+        if i >= len(b) or a[i] != b[i]:
+            return false
+        i += 1
+    return not (i < len(b) and b[i] > top)
+
+fn sorted3(rules: [Rule3]) [Rule3]:              # (a merge sort of positions)
+    at: [int] = []
+    for i in 0..len(rules):
+        at.push(i)
+    width = 1
+    while width < len(at):
+        out: [int] = []
+        lo = 0
+        while lo < len(at):
+            mid = min(lo + width, len(at))
+            hi = min(lo + 2 * width, len(at))
+            i = lo
+            j = mid
+            while i < mid or j < hi:
+                if j >= hi or i < mid and not before3(rules[at[i]], rules[at[j]]):
+                    out.push(at[i])
+                    i += 1
+                else:
+                    out.push(at[j])
+                    j += 1
+            lo = hi
+        at = out
+        width *= 2
+    sorted: [Rule3] = []
+    for i in at:
+        sorted.push(rules[i])
+    return sorted
+
+# ---------------------------------------------------------------- rules -> CSS
+
+# The rule's selector with `what` (".class", or what an @apply is in) for the class.
+fn selector3(w: World3, r: Rule3, what: str) str:
+    out: [str] = []
+    for one in tw.split_top(r.node.sel, 44):
+        s = one.trim()
+        if s.find("&") < 0:
+            if r.fmt == "" and what.starts_with("."):
+                out.push(s)
+            continue
+        f = s.replace("&", r.fmt) if r.fmt != "" else s
+        k = f.find(":merge(")
+        while k >= 0:
+            e = tw.close_of(f, k + 6)
+            f = f[..k] + f[k + 7..e] + f[e + 1..]
+            k = f.find(":merge(")
+        for p in tw.split_top(what, 44):
+            out.push(pseudos_last3(put3(f, p.trim())))
+    return ", ".join(out)
+
+# "&" -> what, except in brackets that quote one.
+fn put3(f: str, what: str) str:
+    return f.replace("&", what)
+
+fn finished3(w: World3, r: Rule3) tw.Node:
+    n = r.node
+    if w.important == "!" and not r.comp:
+        n = strong3(n)
+    return tw.Node(tw.BLOCK, "", "", n.body)
+
+fn node_of3(w: World3, r: Rule3) tw.Node:
+    if r.node.sel == "":
+        return r.node.body[0]
+    sel = selector3(w, r, "." + tw.class_escape(r.cand))
+    if w.important != "" and w.important != "!" and not r.comp:
+        each: [str] = []
+        for s in tw.split_top(sel, 44):
+            t = s.trim()
+            each.push(f"{w.important} " + (f":is({t})" if has_space3(t) else t))
+        sel = ", ".join(each)
+    n = tw.Node(tw.BLOCK, sel, "", without_defaults3(r.node.body))
+    for a in r.node.ats:
+        n = tw.Node(tw.BLOCK, a, "", [n])
+    return n
+
+fn has_space3(s: str) bool:                      # a combinator outside parentheses
+    return len(tw.split_top(s, 32)) > 1
+
+fn without_defaults3(nodes: [tw.Node]) [tw.Node]:
+    out: [tw.Node] = []
+    for n in nodes:
+        if not n.name.starts_with("@defaults "):
+            out.push(n)
+    return out
+
+fn placed3(w: mut World3, nodes: [tw.Node], rules: [Rule3]) [tw.Node]:
+    parts: [[tw.Node]] = [[], [], []]            # components, utilities, variants
+    seen: {str: bool} = {}
+    comps = has_line3(nodes, "@tailwind components")
+    utils = has_line3(nodes, "@tailwind utilities")
+    for r in rules:
+        if r.vlayer and (r.comp and not comps or not r.comp and not utils):
+            continue
+        n = node_of3(w, r)
+        key = f"{r.order} {n.name}" + ("" if n.kind != tw.BLOCK or len(n.kids) == 0 else n.kids[0].name + n.kids[0].value)
+        if n.name.starts_with("@keyframes"):
+            key = n.name
+        if (len(classes3(r.node.sel)) > 0 or n.name.starts_with("@keyframes")) and key in seen:
+            continue
+        seen[key] = true
+        parts[2 if r.vlayer else (0 if r.comp else 1)].push(n)
+    out: [tw.Node] = []
+    placed = false
+    for n in nodes:
+        match n.name:
+            "@tailwind base":
+                decls = tw.parse(w.defaults.replace("{ring}", ring3(w)))
+                out.push(tw.Node(tw.BLOCK, "*, ::before, ::after", "", decls))
+                out.push(tw.Node(tw.BLOCK, "::backdrop", "", decls))
+                for b in w.base:
+                    out.push(b)
+            "@tailwind components":
+                for x in parts[0]:
+                    out.push(x)
+            "@tailwind utilities":
+                for l in w.loose:
+                    x = tw.Node(tw.BLOCK, l.sel, "", l.body)
+                    if l.sel == "":
+                        x = l.body[0]
+                    for a in l.ats:
+                        x = tw.Node(tw.BLOCK, a, "", [x])
+                    out.push(x)
+                for x in parts[1]:
+                    out.push(x)
+            "@tailwind variants":
+                placed = true
+                for x in parts[2]:
+                    out.push(x)
+            "@tailwind screens":
+                pass
+            _:
+                out.push(n)
+    if not placed:
+        for x in parts[2]:
+            out.push(x)
+    return out
+
+fn ring3(w: World3) str:
+    ev = w.t.evals[0]
+    a = theme_at(ev, w.t.theme, "ringOpacity.DEFAULT")
+    alpha = text3(a) if known3(a) else "0.5"
+    c = theme_at(ev, w.t.theme, "ringColor.DEFAULT")
+    out = with_alpha3(w, text3(c), alpha) if known3(c) else ""
+    return out if out != "" else f"rgb(147 197 253 / {alpha})"
+
+# {T:path|or}: the table's own theme values.
+fn filled3(w: World3, given: str) str:
+    s = given
+    k = s.find("{T:")
+    while k >= 0:
+        e = s.find_from("}", k)
+        p = s[k + 3..e].split("|")
+        x = theme_at(w.t.evals[0], w.t.theme, p[0])
+        s = s[..k] + (text3(x) if known3(x) else p[1]) + s[e + 1..]
+        k = s.find("{T:")
+    return s
+
+# ---------------------------------------------------------------- @apply
+
+fn has_apply3(nodes: [tw.Node]) bool:
+    for n in nodes:
+        if n.kind == tw.LINE and n.name.starts_with("@apply ") or n.kind == tw.BLOCK and has_apply3(n.kids):
+            return true
+    return false
+
+# The rules an @apply names go after the rule it's in, under its selector.
+fn applied3(w: mut World3, nodes: [tw.Node]) [tw.Node]:
+    out: [tw.Node] = []
+    for n in nodes:
+        if n.kind != tw.BLOCK:
+            if not n.name.starts_with("@apply "):
+                out.push(n)
+            continue
+        if n.name.starts_with("@"):
+            x = n
+            x.kids = applied3(&w, n.kids)
+            out.push(x)
+            continue
+        kept: [tw.Node] = []
+        for k in n.kids:                         # what follows an @apply comes after its rules
+            if k.kind != tw.LINE or not k.name.starts_with("@apply "):
+                kept.push(k)
+                continue
+            if len(kept) > 0:
+                out.push(tw.Node(tw.BLOCK, n.name, "", applied3(&w, kept)))
+                kept = []
+            for x in apply3(&w, n.name, k.name[7..]):
+                out.push(x)
+        if len(kept) > 0:
+            out.push(tw.Node(tw.BLOCK, n.name, "", applied3(&w, kept)))
+    return out
+
+fn apply3(w: mut World3, parent: str, what: str) [tw.Node]:
+    names: [str] = []
+    for c in what.split(" "):
+        if c != "":
+            names.push(c)
+    strong = len(names) > 0 and names[len(names) - 1] == "!important"
+    if strong:
+        names.pop()
+    rules: [Rule3] = []
+    seq = 0
+    for c in names:
+        got = class3(&w, c, &seq)
+        if len(got) == 0:
+            w.err = f"@apply {c}: there's no such class (in \"{parent}\")"
+        for r in got:
+            rules.push(r)
+    out: [tw.Node] = []
+    for r in sorted3(rules):
+        if r.node.sel == "":
+            out.push(r.node.body[0])
+            continue
+        sel = selector3(w, r, parent)
+        if sel == "":
+            continue
+        n = strong3(r.node) if strong else r.node
+        x = tw.Node(tw.BLOCK, sel, "", without_defaults3(n.body))
+        for a in r.node.ats:
+            x = tw.Node(tw.BLOCK, a, "", [x])
+        out.push(x)
+    return out
+
+# ---------------------------------------------------------------- theme()
+
+# false when a path isn't in the theme.
+fn themed3(w: World3, nodes: mut [tw.Node]) bool:
+    ok = true
+    for i in 0..len(nodes):
+        if nodes[i].kind == tw.DECL:
+            if nodes[i].value.find("theme(") >= 0:
+                s, good = theme_text3(w, nodes[i].value)
+                nodes[i].value = s
+                ok = ok and good
+        else:
+            if nodes[i].name.find("theme(") >= 0:
+                s, good = theme_text3(w, nodes[i].name)
+                nodes[i].name = s
+                ok = ok and good
+            if len(nodes[i].kids) > 0:
+                ok = themed3(w, &nodes[i].kids) and ok
+    return ok
+
+fn unquoted3(s: str) str:
+    t = s.trim()
+    while t != "" and (t.byte(0) == 34 or t.byte(0) == 39):
+        t = t[1..]
+    while t != "" and (t.byte(len(t) - 1) == 34 or t.byte(len(t) - 1) == 39):
+        t = t[..len(t) - 1]
+    return t
+
+fn theme_text3(w: World3, given: str) (str, bool):
+    s = given
+    ok = true
+    from_ = 0
+    while true:
+        k = s.find_from("theme(", from_)
+        if k < 0:
+            break
+        e = tw.close_of(s, k + 5)
+        args = tw.split_top(s[k + 6..e], 44)
+        path = unquoted3(args[0])
+        v = theme_at(w.t.evals[0], w.t.theme, path)
+        alpha = ""
+        if not known3(v):
+            c = -1
+            for i in 0..len(path):
+                if path.byte(i) == 47:
+                    c = i
+            if c > 0:
+                v = theme_at(w.t.evals[0], w.t.theme, path[..c].trim())
+                alpha = path[c + 1..].trim()
+        out = ""
+        if known3(v):
+            top = path_parts(path)[0]
+            out = text3(v)
+            if v is VArr(items):
+                if top == "fontSize" or top == "outline" or top == "fontFamily" and len(items) > 1 and not known3(items[1]):
+                    out = text3(items[0])
+            if alpha != "" or out.find(ALPHA3) >= 0:
+                x = with_alpha3(w, out, alpha if alpha != "" else "1")
+                out = x if x != "" else out
+        elif len(args) > 1:
+            x, good = theme_text3(w, ",".join(args[1..]).trim())
+            out = x
+            ok = ok and good
+        else:
+            ok = false
+        s = s[..k] + out + s[min(e + 1, len(s))..]
+        from_ = k + len(out)
+    return s, ok
+
+# Neighbours under the same at-rule become one.
+fn joined3(nodes: [tw.Node]) [tw.Node]:
+    out: [tw.Node] = []
+    for n in nodes:
+        k = len(out) - 1
+        if n.kind == tw.BLOCK and n.name.starts_with("@media") and k >= 0 and out[k].name == n.name and out[k].kind == tw.BLOCK:
+            for x in n.kids:
+                out[k].kids.push(x)
+            continue
+        out.push(n)
+    return out
+
+# (tests/tailwind3.mjs compares this with the real one)
+fn print_tailwind3(sheet: str, classes: str, runtime: str):
+    root = tsconfig.dir_of(sheet)
+    c = Config(root, ts.opts(), plain_resolver(), false, "", "", runtime)
+    out = tailwind3(c, sheet, fs.read(sheet), fs.read(classes).split("\n"))
+    if out.err != "":
+        os.eprint("error: " + out.err)
+    for n in out.notes:
+        os.eprint("note: " + n)
+    print(out.css)

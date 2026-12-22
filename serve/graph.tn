@@ -107,7 +107,7 @@ fn compile(c: Config, path: str, kind: int, classes: [str]) Text:
                 return Text("", [], 0, f"{name_of(c, path)}: {sc.err}", sc.files)
             src = sc.css
             files = sc.files
-        if tailwind_of(c, path, src) >= 4:
+        if tailwind_of(c, path, src) >= 3:
             out = tailwind(c, path, src, classes)
             files = sheet_files(out)
             if out.err != "":

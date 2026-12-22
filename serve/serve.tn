@@ -80,9 +80,6 @@ fn run(opt: Options):
     srv = routes(site, state, clients)
     srv.listen(site.host, site.port, fn(req) guard(site, req, fn(q) other(site, state.get(), q)))
     print(f"  ternts serve  {n} modules in {(time.mono_ns() - t0) / 1000000} ms\n  http://localhost:{srv.port}{set.base}")
-    for m in state.get().g.mods:
-        if m.tailwind == 3:
-            notes.push(f"{name_of(site.cfg, m.path)}: Tailwind CSS v3 isn't supported (v4 is), so its classes have no styles")
     for n in set.notes:
         print("  note: " + n)
     for n in notes:

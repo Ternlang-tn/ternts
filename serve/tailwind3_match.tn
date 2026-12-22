@@ -1,0 +1,1073 @@
+# One class of a Tailwind v3 app -> its rules: which utility it names, what its value is, its variants.
+import re
+import tw
+
+struct Got3:
+    ok: bool
+    v: V
+    type_: str
+    mod: str
+
+fn no_value3() Got3:
+    return Got3(false, V.VUndef, "", "")
+
+fn boxed3(s: str) bool:
+    return len(s) >= 2 and s.starts_with("[") and s.ends_with("]")
+
+# A value written in a class: "_" is a space, --x is var(--x), calc(1px+2px) gets its spaces.
+fn normal3(value: str, prop: str) str:
+    if value.starts_with("--") and not (prop in ["scroll-timeline-name", "timeline-scope", "view-timeline-name", "font-palette", "anchor-name", "anchor-scope", "position-anchor", "position-try-options", "scroll-timeline", "animation-timeline", "view-timeline", "position-try"]):
+        return f"var({value})"
+    out = ""
+    rest = value
+    while true:
+        k = rest.find("url(")
+        if k < 0:
+            out += spaced3(rest)
+            break
+        e = rest.find_from(")", k)
+        e = len(rest) - 1 if e < 0 else e
+        out += spaced3(rest[..k]) + rest[k..e + 1]
+        rest = rest[e + 1..]
+    return out.trim()
+
+fn spaced3(s: str) str:
+    out = ""
+    for i in 0..len(s):
+        c = s.byte(i)
+        if c == 95:
+            if i > 0 and s.byte(i - 1) == 92:
+                out = out[..len(out) - 1] + "_"
+            else:
+                out += " "
+        else:
+            out += s[i..i + 1]
+    first = -1
+    for f in ["calc(", "min(", "max(", "clamp("]:
+        k = out.find(f)
+        if k >= 0 and (first < 0 or k < first):
+            first = k
+    if first < 0:
+        return out
+    last = len(out)
+    while last > first and out.byte(last - 1) != 41:
+        last -= 1
+    return out[..first] + math3(out[first..last]) + out[last..]
+
+const KEEP3 = ["min-content", "max-content", "fit-content", "safe-area-inset-top", "safe-area-inset-right", "safe-area-inset-bottom", "safe-area-inset-left", "titlebar-area-x", "titlebar-area-y", "titlebar-area-width", "titlebar-area-height", "keyboard-inset-top", "keyboard-inset-right", "keyboard-inset-bottom", "keyboard-inset-left", "keyboard-inset-width", "keyboard-inset-height", "repeating-radial-gradient", "repeating-linear-gradient", "repeating-conic-gradient", "radial-gradient", "linear-gradient", "conic-gradient", "anchor-size"]
+
+fn math3(s: str) str:
+    out = ""
+    i = 0
+    n = len(s)
+    while i < n:
+        rest = s[i..]
+        if rest.starts_with("var") or rest.starts_with("theme") or rest.starts_with("["):
+            e = i
+            while e < n and s.byte(e) != 41 and not (rest.starts_with("var") and s.byte(e) == 44) and not (rest.starts_with("[") and s.byte(e) == 93):
+                e += 1
+            if rest.starts_with("[") or rest.starts_with("theme"):
+                e = min(e, n)
+            out += s[i..e]
+            i = e if e > i else i + 1
+            continue
+        word = ""
+        for k in KEEP3:
+            if rest.starts_with(k):
+                word = k
+                break
+        if word != "":
+            out += word
+            i += len(word)
+            continue
+        c = s.byte(i)
+        t = ("|" + out).trim()
+        p = t.byte(len(t) - 1)
+        if (c == 43 or c == 45 or c == 42 or c == 47) and not (p == 40 or p == 43 or p == 45 or p == 42 or p == 47 or p == 44):
+            out += " " + s[i..i + 1] + " "
+        else:
+            out += s[i..i + 1]
+        i += 1
+    while out.find("  ") >= 0:
+        out = out.replace("  ", " ")
+    return out
+
+fn balanced3(v: str) bool:
+    stack: [int] = []
+    quoted = false
+    for i in 0..len(v):
+        c = v.byte(i)
+        if c == 58 and not quoted and len(stack) == 0:
+            return false
+        esc = i > 0 and v.byte(i - 1) == 92
+        if (c == 34 or c == 39 or c == 96) and not esc:
+            quoted = not quoted
+        if quoted or esc:
+            continue
+        if c == 40 or c == 91 or c == 123:
+            stack.push(c)
+        elif c == 41 or c == 93 or c == 125:
+            if len(stack) == 0:
+                return false
+            o = stack[len(stack) - 1]
+            stack.pop()
+            if not (o == 40 and c == 41 or o == 91 and c == 93 or o == 123 and c == 125):
+                return false
+    return len(stack) == 0
+
+fn sane3(v: str) bool:                           # could it be a declaration's value?
+    return v.find(";") < 0 and v.find("{") < 0 and v.find("}") < 0 and v.find("\n") < 0
+
+# ---------------------------------------------------------------- colours
+
+struct Color3:
+    ok: bool
+    mode: str
+    parts: [str]
+    alpha: str              # "" for none
+
+fn value_part3(s: str, angle: bool) bool:
+    if s.starts_with("var(--") and s.ends_with(")"):
+        return s.find(" ") < 0
+    t = s
+    if t.ends_with("%"):
+        t = t[..len(t) - 1]
+    elif angle:
+        for u in ["deg", "grad", "rad", "turn"]:
+            if t.ends_with(u):
+                t = t[..len(t) - len(u)]
+                break
+    return is_number3(t) and not t.starts_with("-") and not t.starts_with("+")
+
+fn is_number3(s: str) bool:
+    dots = 0
+    digits = 0
+    for i in 0..len(s):
+        c = s.byte(i)
+        if c == 46:
+            dots += 1
+        elif c >= 48 and c <= 57:
+            digits += 1
+        elif not (i == 0 and (c == 45 or c == 43)):
+            return false
+    return digits > 0 and dots <= 1
+
+fn hex2(s: str) int:
+    n = 0
+    for i in 0..len(s):
+        c = s.byte(i)
+        d = -1
+        if c >= 48 and c <= 57:
+            d = c - 48
+        elif c >= 97 and c <= 102:
+            d = c - 87
+        elif c >= 65 and c <= 70:
+            d = c - 55
+        if d < 0:
+            return -1
+        n = n * 16 + d
+    return n
+
+fn color3(w: World3, given: str, loose: bool) Color3:
+    bad = Color3(false, "", [], "")
+    v = given.trim()
+    if v == "transparent":
+        return Color3(true, "rgb", ["0", "0", "0"], "0")
+    if v in w.names:
+        return Color3(true, "rgb", w.names[v].split(" "), "")
+    if v.starts_with("#"):
+        h = v[1..]
+        if len(h) == 3 or len(h) == 4:
+            x = ""
+            for i in 0..len(h):
+                x += h[i..i + 1] + h[i..i + 1]
+            h = x
+        if (len(h) != 6 and len(h) != 8) or hex2(h) < 0:
+            return bad
+        a = ""
+        if len(h) == 8:
+            a = str(float(hex2(h[6..])) / 255.0)
+            a = a[..len(a) - 2] if a.ends_with(".0") else a
+        return Color3(true, "rgb", [str(hex2(h[..2])), str(hex2(h[2..4])), str(hex2(h[4..6]))], a)
+    k = v.find("(")
+    if k < 0 or not v.ends_with(")"):
+        return bad
+    mode = v[..k]
+    if mode != "rgb" and mode != "rgba" and mode != "hsl" and mode != "hsla":
+        return bad
+    parts: [str] = []
+    alpha = ""
+    slash = tw.split_top(v[k + 1..len(v) - 1], 47)
+    if len(slash) > 2:
+        return bad
+    for a in tw.split_top(slash[0], 44):
+        for b in tw.split_top(a.trim(), 32):
+            if b != "":
+                parts.push(b)
+    if len(slash) == 2:
+        alpha = slash[1].trim()
+        if not value_part3(alpha, false):
+            return bad
+    elif len(parts) == 4:
+        alpha = parts[3]
+        parts = parts[..3]
+    if len(parts) == 0 or len(parts) > 3:
+        return bad
+    for i, p in parts:
+        if not value_part3(p, i == 0 and mode.starts_with("hsl")):
+            return bad
+    if alpha != "" and not value_part3(alpha, false):
+        return bad
+    if len(parts) == 2 and parts[0].starts_with("var("):
+        return Color3(true, mode, [parts[0]], parts[1])
+    if not loose and len(parts) != 3:
+        return bad
+    if len(parts) < 3:
+        some = false
+        for p in parts:
+            some = some or p.starts_with("var(")
+        if not some:
+            return bad
+    return Color3(true, mode, parts, alpha)
+
+fn show_color3(c: Color3, alpha: str) str:
+    if c.mode == "rgba" or c.mode == "hsla":
+        return f"{c.mode}({", ".join(c.parts)}" + (", " + alpha if alpha != "" else "") + ")"
+    return f"{c.mode}({" ".join(c.parts)}" + (" / " + alpha if alpha != "" else "") + ")"
+
+const ALPHA3 = "<alpha-value>"
+
+# (value, alpha) -> the colour with that alpha; "" when it isn't a colour that can take one.
+fn with_alpha3(w: World3, v: str, alpha: str) str:
+    if v.find(ALPHA3) >= 0:
+        return v.replace(ALPHA3, alpha)
+    c = color3(w, v, true)
+    return show_color3(c, alpha) if c.ok else ""
+
+# ---------------------------------------------------------------- types
+
+const LENGTHS3 = " cm mm Q in pc pt px em ex ch rem lh rlh vw vh vmin vmax vb vi svw svh lvw lvh dvw dvh cqw cqh cqi cqb cqmin cqmax "
+
+fn css_fn3(v: str) bool:
+    for f in ["min(", "max(", "clamp(", "calc("]:
+        if v.starts_with(f) and v.find(")") > 0:
+            return true
+    return false
+
+fn is_length3(v: str) bool:
+    if v == "0" or css_fn3(v):
+        return true
+    n = number_end3(v)
+    return n > 0 and n < len(v) and is_number3(v[..n]) and LENGTHS3.find(" " + v[n..] + " ") >= 0
+
+fn is_percent3(v: str) bool:
+    return v.ends_with("%") and is_number3(v[..len(v) - 1]) or css_fn3(v)
+
+fn is_url3(v: str) bool:
+    return v.starts_with("url(")
+
+fn is_image3(v: str) bool:
+    n = 0
+    for p in tw.split_top(v, 44):
+        x = normal3(p, "")
+        if x.starts_with("var("):
+            continue
+        ok = false
+        for f in ["url(", "conic-gradient(", "linear-gradient(", "radial-gradient(", "repeating-conic-gradient(", "repeating-linear-gradient(", "repeating-radial-gradient(", "element(", "image(", "cross-fade(", "image-set("]:
+            ok = ok or x.starts_with(f)
+        if not ok:
+            return false
+        n += 1
+    return n > 0
+
+fn is_type3(w: World3, t: str, v: str) bool:
+    match t:
+        "color":
+            n = 0
+            for p in tw.split_top(v, 95):
+                x = normal3(p, "")
+                if x.starts_with("var("):
+                    continue
+                if not color3(w, x, true).ok:
+                    return false
+                n += 1
+            return n > 0
+        "url":
+            return is_url3(v)
+        "image":
+            return is_image3(v)
+        "length":
+            return is_length3(v)
+        "percentage":
+            return is_percent3(v)
+        "number":
+            return is_number3(v) or css_fn3(v)
+        "line-width":
+            return v == "thin" or v == "medium" or v == "thick"
+        "absolute-size":
+            return v in ["xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large"]
+        "relative-size":
+            return v == "larger" or v == "smaller"
+        "generic-name":
+            return v in ["serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "ui-serif", "ui-sans-serif", "ui-monospace", "ui-rounded", "math", "emoji", "fangsong"]
+        "position":
+            n = 0
+            for p in tw.split_top(v, 95):
+                x = normal3(p, "")
+                if x.starts_with("var("):
+                    continue
+                if not (x in ["center", "top", "right", "bottom", "left"] or is_length3(x) or is_percent3(x)):
+                    return false
+                n += 1
+            return n > 0
+        "family-name":
+            n = 0
+            for p in tw.split_top(v, 44):
+                x = normal3(p, "")
+                if x.starts_with("var("):
+                    continue
+                if x == "" or x.byte(0) >= 48 and x.byte(0) <= 57 or x.find(" ") >= 0 and x.find("\"") < 0 and x.find("'") < 0:
+                    return false
+                n += 1
+            return n > 0
+        "shadow":
+            for p in tw.split_top(normal3(v, ""), 44):
+                if not shadow_parts3(p).ok:
+                    return false
+            return true
+        "size":
+            n = 0
+            for p in tw.split_top(v, 44):
+                x = normal3(p, "")
+                if x.starts_with("var("):
+                    continue
+                if x == "cover" or x == "contain":
+                    n += 1
+                    continue
+                words = tw.split_top(x, 32)
+                if len(words) > 2:
+                    return false
+                for y in words:
+                    if not (y == "auto" or is_length3(y) or is_percent3(y) or y.starts_with("var(")):
+                        return false
+                n += 1
+            return n > 0
+        _:
+            return true
+
+struct Shadow3:
+    ok: bool
+    words: str              # all but its colour
+    raw: str
+
+fn shadow_parts3(s: str) Shadow3:
+    key = ""
+    sizes: [str] = []
+    for p in tw.split_top(s.trim(), 32):
+        if p == "":
+            continue
+        if key == "" and p in ["inset", "inherit", "initial", "revert", "unset"]:
+            key = p
+            continue
+        c = p.byte(0)
+        k = 1 if c == 45 and len(p) > 1 else 0
+        d = p.byte(k)
+        if d >= 48 and d <= 57 or d == 46 and k + 1 < len(p) and p.byte(k + 1) >= 48 and p.byte(k + 1) <= 57:
+            if len(sizes) < 4:
+                sizes.push(p)
+    words = sizes
+    return Shadow3(len(sizes) >= 2, (key + " " if key != "" else "") + " ".join(words), s.trim())
+
+fn negated3(s: str) (str, bool):
+    if s == "0":
+        return "0", true
+    k = 1 if s != "" and (s.byte(0) == 45 or s.byte(0) == 43) else 0
+    if number_text3(s[k..]):
+        return s[1..] if s.starts_with("-") else "-" + s[k..], true
+    for f in ["var(", "calc(", "min(", "max(", "clamp("]:
+        if s.find(f) >= 0:
+            return f"calc({s} * -1)", true
+    return "", false
+
+fn number_text3(s: str) bool:                    # 1, .5, 2px, 10%
+    k = 0
+    while k < len(s) and (s.byte(k) >= 48 and s.byte(k) <= 57 or s.byte(k) == 46):
+        k += 1
+    if k == 0 or not is_number3(s[..k]) or s.byte(k - 1) == 46:
+        return false
+    if k == len(s) or s[k..] == "%":
+        return true
+    for i in k..len(s):
+        if not word3(s.byte(i)) or s.byte(i) == 45:
+            return false
+    return true
+
+# ---------------------------------------------------------------- a root's value
+
+fn as_value3(w: World3, l: Line3, m: str, type_: str) Got3:
+    if m in l.vals:
+        return Got3(true, l.vals[m], type_, "")
+    if l.neg and m.starts_with("-"):
+        r = m[1..]
+        s = ""
+        if r in l.vals:
+            s = text3(l.vals[r])
+        elif boxed3(r) and is_type3(w, type_, r[1..len(r) - 1]):
+            s = normal3(r[1..len(r) - 1], "")
+        else:
+            return no_value3()
+        n, ok = negated3(s)
+        return Got3(ok, V.VStr(n), type_, "")
+    if boxed3(m) and is_type3(w, type_, m[1..len(m) - 1]):
+        return Got3(true, V.VStr(normal3(m[1..len(m) - 1], "")), type_, "")
+    return no_value3()
+
+fn slash3(m: str) int:                           # where its /modifier starts, or -1
+    k = len(m) - 1
+    while k >= 0 and m.byte(k) != 47:
+        k -= 1
+    if k < 0:
+        return -1
+    beside = k > 0 and m.byte(k - 1) == 93 or k + 1 < len(m) and m.byte(k + 1) == 91
+    if not beside:
+        a = -1
+        for i in 0..k:
+            if m.byte(i) == 91:
+                a = i
+        if a >= 0 and m.find_from("]", k) >= 0:
+            k = a
+            while k >= 0 and m.byte(k) != 47:
+                k -= 1
+    if k < 0 or k == len(m) - 1:
+        return -1
+    if boxed3(m) and m.find("]/[") < 0:
+        return -1
+    return k
+
+fn as_color3(w: World3, l: Line3, m: str) Got3:
+    if m in l.vals:
+        return Got3(true, l.vals[m], "color", "")
+    k = slash3(m)
+    if k >= 0:
+        c = m[..k]
+        a = m[k + 1..]
+        v = ""
+        if c in l.vals:
+            v = text3(l.vals[c])
+        elif boxed3(c):
+            v = c[1..len(c) - 1]
+        else:
+            return no_value3()
+        if boxed3(a):
+            a = normal3(a[1..len(a) - 1], "")
+        else:
+            o = theme_at(w.t.evals[0], w.t.theme, "opacity")
+            x = member_or(w.t.evals[0], o, a)
+            if not known3(x):
+                return no_value3()
+            a = text3(x)
+        r = with_alpha3(w, v, a)
+        return Got3(r != "", V.VStr(r), "color", "")
+    return as_value3(w, l, m, "color")
+
+fn by_type3(w: World3, l: Line3, t: str, m: str) Got3:
+    match t:
+        "color":
+            return as_color3(w, l, m)
+        "lookup":
+            return Got3(true, l.vals[m], t, "") if m in l.vals else no_value3()
+        _:
+            return as_value3(w, l, m, t)
+
+fn bare3(t: str) str:
+    return t[..len(t) - 1] if t.ends_with("!") else t
+
+const TYPES3 = ["any", "color", "url", "image", "length", "percentage", "position", "lookup", "generic-name", "family-name", "number", "line-width", "absolute-size", "relative-size", "shadow", "size"]
+
+fn value3(w: World3, l: Line3, m: str, alone: bool) Got3:
+    if m in l.vals:
+        return Got3(true, l.vals[m], bare3(l.types[0]), "")
+    if boxed3(m):
+        x = m[1..len(m) - 1]
+        k = x.find(":")
+        if k > 0:
+            hint = x[..k]
+            word = true
+            for i in 0..k:
+                word = word and word3(hint.byte(i))
+            if word:
+                if not (hint in TYPES3):
+                    return no_value3()
+                ok = alone
+                for t in l.types:
+                    ok = ok or bare3(t) == hint
+                rest = normal3(x[k + 1..], "")
+                return Got3(ok and rest != "", V.VStr(rest), hint, "")
+    name = m
+    mod = ""
+    if l.mods != "":
+        k = slash3(m)
+        if k >= 0:
+            a = m[k + 1..]
+            t = theme_at(w.t.evals[0], w.t.theme, l.mods)
+            x = member_or(w.t.evals[0], t, a)
+            if known3(x):
+                mod = text3(x)
+            elif boxed3(a):
+                mod = normal3(a[1..len(a) - 1], "")
+            if mod != "":
+                name = m[..k] if k > 0 else "DEFAULT"
+    for t in l.types:
+        r = by_type3(w, l, bare3(t), name)
+        if r.ok:
+            r.mod = mod
+            return r
+    return no_value3()
+
+# ---------------------------------------------------------------- a root and its value -> CSS
+
+fn made3(w: mut World3, l: Line3, g: Got3) [Node3]:
+    if l.eval_ >= 0:
+        w.t.evals[l.eval_].steps = 0
+        w.t.evals[l.eval_].theme = w.t.theme
+        r = invoke(&w.t.evals[l.eval_], l.fn_, [g.v, V.VObj(["modifier"], [V.VStr(g.mod) if g.mod != "" else V.VNull])])
+        return rules_of3(nodes_of3(r), "&")
+    v = text3(g.v)
+    if "color" in l.types:
+        c = color3(w, v, true)
+        strict = color3(w, v, false)
+        live = l.css.find("{a:") >= 0
+        f = v.find(ALPHA3) >= 0
+        if not f and (live and (not strict.ok or strict.alpha != "") or not c.ok):
+            return rules_of3(tw.parse(l.css2.replace("{v}", v)), "&")
+        out = l.css
+        if live:
+            k = out.find("{a:")
+            while k >= 0:
+                e = out.find_from("}", k)
+                a = f"var({out[k + 3..e]}, 1)"
+                out = out[..k] + (v.replace(ALPHA3, a) if f else show_color3(strict, a)) + out[e + 1..]
+                k = out.find("{a:")
+        out = out.replace("{0}", with_alpha3(w, v, "0")).replace("{c}", v.replace(ALPHA3, "1"))
+        return rules_of3(tw.parse(out), "&")
+    for alt in l.css2.split("\x01"):
+        if alt.starts_with(v + "=") and v != "":
+            return rules_of3(tw.parse(alt[len(v) + 1..]), "&")
+    match l.plugin:
+        "fontSize":
+            size = v
+            more = ""
+            if g.v is VArr(items):
+                size = text3(cfg_arg(items, 0))
+                o = cfg_arg(items, 1)
+                if g.mod != "":
+                    pass
+                elif o is VObj(ks, vs):
+                    for p in ["lineHeight|line-height", "letterSpacing|letter-spacing", "fontWeight|font-weight"]:
+                        x = member(w.t.evals[0], o, p[..p.find("|")])
+                        if known3(x):
+                            more += f"{p[p.find("|") + 1..]}:{text3(x)};"
+                elif known3(o):
+                    more = f"line-height:{text3(o)};"
+            if g.mod != "":
+                more = f"line-height:{g.mod};"
+            return [Node3([], "&", tw.parse(f"font-size:{size};{more}"))]
+        "fontFamily":
+            more = ""
+            fam = v
+            if g.v is VArr(items):
+                o = cfg_arg(items, 1)
+                if o is VObj(ks, vs):
+                    fam = text3(cfg_arg(items, 0))
+                    for p in ["fontFeatureSettings|font-feature-settings", "fontVariationSettings|font-variation-settings"]:
+                        x = member(w.t.evals[0], o, p[..p.find("|")])
+                        if known3(x):
+                            more += f"{p[p.find("|") + 1..]}:{text3(x)};"
+            return [Node3([], "&", tw.parse(f"font-family:{fam};{more}"))]
+        "boxShadow":
+            tinted: [str] = []
+            for p in tw.split_top(v, 44):
+                s = shadow_parts3(p)
+                tinted.push(s.words + " var(--tw-shadow-color)" if s.ok else s.raw)
+            t = ", ".join(tinted)
+            if v == "none":
+                v = "0 0 #0000"
+                t = v
+            return rules_of3(tw.parse(l.css.replace("--tw-shadow:{v}", "--tw-shadow:" + v).replace("--tw-shadow-colored:{v}", "--tw-shadow-colored:" + t)), "&")
+        "dropShadow":
+            if g.v is VArr(items):
+                each: [str] = []
+                for x in items:
+                    each.push(f"drop-shadow({text3(x)})")
+                return rules_of3(tw.parse(l.css.replace("drop-shadow({v})", " ".join(each))), "&")
+        "blur":
+            if v.trim() == "":
+                return rules_of3(tw.parse(l.css.replace("blur({v})", "")), "&")
+        "backdropBlur":
+            if v.trim() == "":
+                return rules_of3(tw.parse(l.css.replace("blur({v})", "")), "&")
+        "animation":
+            out = [Node3([], "&", tw.parse(f"animation:{v};"))]
+            frames = theme_at(w.t.evals[0], w.t.theme, "keyframes")
+            if frames is VObj(ks, vs):
+                for one in tw.split_top(v, 44):
+                    words = tw.split_top(one.trim(), 32)
+                    for i, k in ks:
+                        if k in words:
+                            out.push(Node3([], "", [tw.Node(tw.BLOCK, "@keyframes " + w.prefix + k, "", nodes_of3(vs[i]))]))
+                            if w.prefix != "":
+                                out[0].body[0].value = out[0].body[0].value.replace(k, w.prefix + k)
+            return out
+        "gridTemplateColumns":
+            v = commas3(v)
+        "gridTemplateRows":
+            v = commas3(v)
+        "objectPosition":
+            v = commas3(v)
+        _:
+            pass
+    return rules_of3(tw.parse(l.css.replace("{v}", v)), "&")
+
+fn commas3(v: str) str:
+    out: [str] = []
+    for p in tw.split_top(v, 44):
+        out.push(p.trim())
+    return " ".join(out)
+
+fn kebab3(k: str) str:
+    if k.starts_with("--"):
+        return k
+    out = ""
+    for i in 0..len(k):
+        c = k.byte(i)
+        out += "-" + k[i..i + 1].lower() if c >= 65 and c <= 90 else k[i..i + 1]
+    return "-" + out if out.starts_with("ms-") else out
+
+const PLAIN3 = " opacity z-index flex flex-grow flex-shrink order line-height font-weight zoom widows orphans tab-size fill-opacity stroke-opacity column-count animation-iteration-count line-clamp -webkit-line-clamp flood-opacity stop-opacity aspect-ratio "
+
+# A plugin's CSS as an object -> nodes.
+fn nodes_of3(v: V) [tw.Node]:
+    out: [tw.Node] = []
+    if v is VArr(items):
+        for x in items:
+            for n in nodes_of3(x):
+                out.push(n)
+    if v is VObj(ks, vs):
+        for i, k in ks:
+            if vs[i] is VObj(k2, v2):
+                if len(k2) == 0 and k.starts_with("@"):
+                    out.push(tw.Node(tw.LINE, k, "", []))
+                else:
+                    out.push(tw.Node(tw.BLOCK, k, "", nodes_of3(vs[i])))
+                continue
+            name = kebab3(k)
+            if vs[i] is VArr(items):
+                for x in items:
+                    if x is VObj(k3, v3):
+                        out.push(tw.Node(tw.BLOCK, k, "", nodes_of3(x)))
+                    elif known3(x):
+                        out.push(tw.Node(tw.DECL, name, text3(x), []))
+                continue
+            if vs[i] is VNum(x):
+                px = x != 0.0 and not name.starts_with("--") and PLAIN3.find(" " + name + " ") < 0
+                out.push(tw.Node(tw.DECL, name, number_text(x) + ("px" if px else ""), []))
+            elif known3(vs[i]):
+                out.push(tw.Node(tw.DECL, name, text3(vs[i]), []))
+    return out
+
+# ---------------------------------------------------------------- the plugins of the config
+
+fn plugins3(w: mut World3):
+    for k in 0..len(w.t.plugins):
+        p = w.t.plugins[k]
+        if p.handler is VFn(id):
+            w.t.evals[p.e].calls = []
+            w.t.evals[p.e].theme = w.t.theme
+            w.t.evals[p.e].steps = 0
+            invoke(&w.t.evals[p.e], id, [V.VRef(TW_API, "*")])
+            calls = w.t.evals[p.e].calls
+            for c in calls:
+                if c is VCall(mod, name, a):
+                    plugin_call3(&w, p.e, name, a)
+
+fn plugin_call3(w: mut World3, e: int, name: str, a: [V]):
+    match name:
+        "addUtilities":
+            added3(&w, cfg_arg(a, 0), false)
+        "addComponents":
+            added3(&w, cfg_arg(a, 0), true)
+        "addBase":
+            for n in nodes_of3(cfg_arg(a, 0)):
+                w.base.push(n)
+        "addVariant":
+            forms = texts(cfg_arg(a, 1))
+            if len(forms) > 0:
+                var3(&w, arg_str(a, 0, ""), forms)
+            else:
+                w.t.notes.push(f"tailwind: a plugin's variant {arg_str(a, 0, "")}: is a function; it has no effect")
+        "matchUtilities":
+            matched3(&w, e, a, false)
+        "matchComponents":
+            matched3(&w, e, a, true)
+        _:
+            w.t.notes.push(f"tailwind: a plugin uses {name}(), which isn't supported")
+
+fn added3(w: mut World3, v: V, comp: bool):
+    for n in nodes_of3(v):
+        w.order += 1
+        register3(&w, n, comp, true)
+
+fn matched3(w: mut World3, e: int, a: [V], comp: bool):
+    o = cfg_arg(a, 1)
+    ev = w.t.evals[e]
+    types = texts(member_or(ev, o, "type"))
+    if len(types) == 0:
+        types = ["any"]
+    vals: {str: V} = {}
+    given = member_or(ev, o, "values")
+    if "color" in types:
+        flat3(given, "", &vals)
+    elif given is VObj(ks, vs):
+        for i, k in ks:
+            if known3(vs[i]):
+                vals[k] = vs[i]
+    w.order += 1
+    neg = truth(member_or(ev, o, "supportsNegativeValues")) == 1
+    if cfg_arg(a, 0) is VObj(ks, vs):
+        for i, k in ks:
+            if vs[i] is VFn(id):
+                add_line3(&w, Line3("", "", w.prefix + k, neg, types, "", "", "", w.order, vals, e, id, comp))
+
+# A rule with classes: under each of them. Without one it's always there.
+fn register3(w: mut World3, n: tw.Node, comp: bool, pre: bool):
+    if n.kind != tw.BLOCK:
+        return
+    for r in rules_of3([n], ""):
+        names = classes3(r.sel)
+        if len(names) == 0:
+            w.loose.push(r)
+            continue
+        for c in names:
+            x = r
+            name = w.prefix + c if pre and w.prefix != "" else c
+            x.sel = with_class3(r.sel, c)
+            add_fixed3(&w, name, Fixed3([x], w.order, comp))
+
+struct Class3:
+    name: str
+    from_: int
+    to: int
+
+fn class_spots3(s: str) [Class3]:
+    out: [Class3] = []
+    i = 0
+    while i < len(s):
+        c = s.byte(i)
+        if c == 34 or c == 39:
+            i = tw.string_end(s, i)
+            continue
+        if c == 91:
+            while i < len(s) and s.byte(i) != 93:
+                i = tw.string_end(s, i) if s.byte(i) == 34 or s.byte(i) == 39 else i + 1
+            continue
+        if c != 46:
+            i += 2 if c == 92 else 1
+            continue
+        b = i
+        i += 1
+        name = ""
+        while i < len(s):
+            c = s.byte(i)
+            if c == 92 and i + 1 < len(s):
+                h = i + 1
+                while h < len(s) and h < i + 7 and hex2(s[h..h + 1]) >= 0:
+                    h += 1
+                if h > i + 1:
+                    name += char3(hex2(s[i + 1..h]))
+                    i = h + 1 if h < len(s) and s.byte(h) == 32 else h
+                else:
+                    name += s[i + 1..i + 2]
+                    i += 2
+            elif word3(c) or c >= 128:
+                name += s[i..i + 1]
+                i += 1
+            else:
+                break
+        if name != "":
+            out.push(Class3(name, b, i))
+    return out
+
+fn char3(c: int) str:
+    return "\x00" if c < 32 or c > 126 else " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"[c - 32..c - 31]
+
+fn classes3(s: str) [str]:
+    out: [str] = []
+    for c in class_spots3(s):
+        if not (c.name in out):
+            out.push(c.name)
+    return out
+
+fn with_class3(s: str, name: str) str:
+    out = ""
+    last = 0
+    for c in class_spots3(s):
+        if c.name == name:
+            out += s[last..c.from_] + "&"
+            last = c.to
+    return out + s[last..]
+
+# ---------------------------------------------------------------- a class
+
+struct Pick3:
+    line: int
+    node: [Node3]
+    order: int
+    comp: bool
+    prop: str
+    app: bool
+
+fn splits3(c: str) [(str, str)]:                 # "a-b-c" -> (a-b, c), (a, b-c)
+    out: [(str, str)] = []
+    last = len(c)
+    first = true
+    while last >= 0:
+        k = -1
+        slash = false
+        if first and c.ends_with("]"):
+            b = c.find("[")
+            if b > 0 and (c.byte(b - 1) == 45 or c.byte(b - 1) == 47):
+                k = b - 1
+                slash = c.byte(b - 1) == 47
+        elif first and c.find("/") >= 0:
+            k = len(c) - 1
+            while c.byte(k) != 47:
+                k -= 1
+            slash = true
+        else:
+            k = min(last, len(c) - 1)
+            while k >= 0 and c.byte(k) != 45:
+                k -= 1
+        first = false
+        if k < 0:
+            break
+        m = c[k..] if slash else c[k + 1..]
+        last = k - 1
+        if k > 0 and m != "/":
+            out.push((c[..k], m))
+    return out
+
+fn picks3(w: mut World3, base: str) [Pick3]:
+    out: [Pick3] = []
+    if base in w.fixed:
+        for f in w.fixed[base]:
+            out.push(Pick3(-1, f.nodes, f.order, f.comp, "", false))
+    if base in w.app:
+        for f in w.app[base]:
+            out.push(Pick3(-1, f.nodes, f.order, f.comp, "", true))
+    if base in w.roots:
+        named3(&w, base, "DEFAULT", &out)
+    if boxed3(base):
+        k = base.find(":")
+        if k > 1:
+            p = base[1..k]
+            c = p.byte(0)
+            ok = c >= 97 and c <= 122 or c == 45 or c == 95
+            for i in 0..len(p):
+                ok = ok and word3(p.byte(i))
+            v = base[k + 1..len(base) - 1]
+            if ok and v != "" and balanced3(v) and sane3(v) and v.find("://") < 0:
+                out.push(Pick3(-1, [Node3([], "&", [tw.Node(tw.DECL, p, normal3(v, p), [])])], 0, false, base, false))
+        return out
+    c = base
+    neg = false
+    n = len(w.prefix)
+    if (c.starts_with(w.prefix) or c.starts_with("-" + w.prefix)) and len(c) > n and c.byte(n) == 45:
+        neg = true
+        c = w.prefix + c[n + 1..]
+        if c in w.roots:
+            named3(&w, c, "-DEFAULT", &out)
+    for s in splits3(c):
+        p, m = s
+        if p in w.roots and m != "DEFAULT":
+            named3(&w, p, "-" + m if neg else m, &out)
+    return out
+
+fn named3(w: mut World3, root: str, m: str, out: mut [Pick3]):
+    ids = w.roots[root]
+    alone = len(ids) == 1 and not (root in w.fixed)
+    found: [Pick3] = []
+    gots: [Got3] = []
+    for id in ids:
+        l = w.lines[id]
+        g = value3(w, l, m, alone)
+        if not g.ok or not balanced3_v(g.v):
+            continue
+        nodes = made3(&w, l, g)
+        if boxed3(m) and not sane3(text3(g.v)) or len(nodes) == 0:
+            continue
+        found.push(Pick3(id, nodes, l.order, l.comp, "", false))
+        gots.push(g)
+    if boxed3(m) and len(found) > 1:
+        pick = -1
+        for any in [false, true]:
+            some: [int] = []
+            for i in 0..len(found):
+                if ("any" in w.lines[found[i].line].types) == any:
+                    some.push(i)
+            if pick < 0 and len(some) == 1:
+                pick = some[0]
+            for i in some:
+                for t in w.lines[found[i].line].types:
+                    if pick < 0 and t.ends_with("!") and by_type3(w, w.lines[found[i].line], bare3(t), m).ok:
+                        pick = i
+        if pick >= 0:
+            out.push(found[pick])
+        return
+    for p in found:
+        out.push(p)
+
+fn balanced3_v(v: V) bool:
+    if v is VStr(s):
+        return balanced3(s)
+    return true
+
+fn strong3(given: Node3) Node3:                  # with !important
+    n = given
+    for i in 0..len(n.body):
+        if n.body[i].kind == tw.DECL and not n.body[i].value.ends_with("!important"):
+            n.body[i].value += " !important"
+    return n
+
+fn variants_of3(w: World3, c: str) [str]:        # "md:hover:p-4" -> md, hover, p-4
+    out: [str] = []
+    depth = 0
+    last = 0
+    i = 0
+    while i < len(c):
+        b = c.byte(i)
+        if b == 91 or b == 40 or b == 123:
+            depth += 1
+        elif b == 93 or b == 41 or b == 125:
+            depth -= 1
+        elif depth == 0 and c[i..].starts_with(w.sep):
+            out.push(c[last..i])
+            i += len(w.sep)
+            last = i
+            continue
+        i += 1
+    out.push(c[last..])
+    return out
+
+fn class3(w: mut World3, cand: str, seq: mut int) [Rule3]:
+    parts = variants_of3(w, cand)
+    base = parts[len(parts) - 1]
+    strong = base.starts_with("!")
+    if strong:
+        base = base[1..]
+    out: [Rule3] = []
+    if base == "" or len(base) > 400:
+        return out
+    for p in picks3(&w, base):
+        for n in p.node:
+            seq += 1
+            out.push(Rule3(cand, false, p.comp, p.prop, p.order, [], 0, [], seq, strong3(n) if strong else n, "", strong, p.app))
+    for k in 1..len(parts):
+        if len(out) == 0:
+            return out
+        next = varied3(w, parts[len(parts) - 1 - k], out)
+        out = next
+    return out
+
+fn varied3(w: World3, given: str, rules: [Rule3]) [Rule3]:
+    out: [Rule3] = []
+    name = given
+    mod = ""
+    value = ""
+    has = false
+    if not (name in w.vars):
+        s = tw.split_top(name, 47)
+        if len(s) > 1:
+            mod = s[len(s) - 1]
+            name = "/".join(s[..len(s) - 1])
+            if mod == "":
+                return out
+    if name.ends_with("]") and not name.starts_with("["):
+        b = name.find("[")
+        if b < 2 or name.byte(b - 1) != 45:
+            return out
+        value = name[b + 1..len(name) - 1]
+        name = name[..b - 1]
+        has = true
+    v = Var3(0, [], "", "", "", "", [], false)
+    if boxed3(name):
+        sel = normal3(name[1..len(name) - 1], "")
+        if len(tw.split_top(sel, 44)) > 1 or not (sel.starts_with("@") or sel.find("&") >= 0) or not (name in w.arbitrary):
+            return out
+        v.bit = w.arbitrary[name]
+        v.forms = [sel]
+    elif name in w.vars:
+        v = w.vars[name]
+    else:
+        return out
+    if v.kind != "":
+        if not has:
+            value = v.value
+            if value == "":
+                return out
+        v.forms = formed3(w, v, value, mod)
+    elif has:
+        return out
+    size: [Size3] = []
+    if v.kind == "min" or v.kind == "" and v.sorts != "":
+        size.push(Size3("min", number3(value if v.kind == "min" else v.sorts), v.bit))
+    elif v.kind == "max":
+        size.push(Size3("max", number3(value if has else v.sorts), v.bit))
+    for i, f in v.forms:
+        for r in rules:
+            if r.app:
+                continue
+            x = r
+            x.vlayer = true
+            seen = v.bit + i
+            at = 0
+            while at < len(x.bits) and x.bits[at] > seen:
+                at += 1
+            if at >= len(x.bits) or x.bits[at] != seen:
+                bits = x.bits[..at]
+                bits.push(seen)
+                for b in x.bits[at..]:
+                    bits.push(b)
+                x.bits = bits
+            for s in size:                       # (the outermost first)
+                sizes = [s]
+                for y in x.sizes:
+                    sizes.push(y)
+                x.sizes = sizes
+            parts = form_parts3(f)
+            for k in 0..len(parts):
+                p = parts[len(parts) - 1 - k]
+                if p.starts_with("@"):
+                    x.node.ats.push(p)
+                elif x.node.sel != "":
+                    x.fmt = wrap3(x.fmt, p)
+            if v.content:
+                some = false
+                for n in x.node.body:
+                    some = some or n.name == "content"
+                if not some and x.node.sel != "":
+                    body = [tw.Node(tw.DECL, "content", "var(--tw-content)", [])]
+                    for n in x.node.body:
+                        body.push(n)
+                    x.node.body = body
+            if len(v.strip) > 0:
+                body: [tw.Node] = []
+                for n in x.node.body:
+                    if n.name in v.strip:
+                        continue
+                    y = n
+                    for s in v.strip:
+                        y.value = y.value.replace(f" / var({s}, 1)", "").replace(f" / var({s})", "")
+                    body.push(y)
+                x.node.body = body
+            out.push(x)
+    return out

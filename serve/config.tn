@@ -46,18 +46,31 @@ struct Eval:
     returned: bool
     steps: int
     depth: int
+    tw: str                 # node_modules/tailwindcss, for a Tailwind config
+    theme: {str: V}         # its sections so far, for theme()
+    missing: str            # a section theme() wanted first
+    calls: [V]              # what a plugin added
+    parents: [str]          # the files whose imports led here
+    read: [str]             # a Tailwind config's imports, and theirs
 
 const MAX_STEPS = 200000
 
 fn evaluator(src: str, file: str) Eval:
-    return Eval(src, ts.toks(src), 0, file, tsconfig.dir_of(file), [], [Scope({}, -1)], 0, V.VUndef, false, 0, 0)
+    return Eval(src, ts.toks(src), 0, file, tsconfig.dir_of(file), [], [Scope({}, -1)], 0, V.VUndef, false, 0, 0, "", {}, "", [], [], [])
 
 # The config's default export, called when it's a function.
 fn eval_config(file: str) (V, Eval):
+    return eval_file(file, "", [])
+
+fn eval_file(file: str, tw_dir: str, parents: [str]) (V, Eval):
     o = ts.opts()
     o.esm = true
     out = ts.transpile_with(fs.read(file), o, ts.empty_project(), "")
     e = evaluator(out.head + out.code, file)
+    e.tw = tw_dir
+    e.parents = parents
+    e.parents.push(file)
+    e.read = [file]
     if out.err != "":
         return V.VUnk(out.err), e
     n = len(e.t.kind)
@@ -209,6 +222,19 @@ fn statement(e: mut Eval):
         v = value(&e)
         if ts.t_op(e.t, at + 1, 61):
             set_var(&e, tok(e, at), v)
+        elif tok(e, at) == "module" and tok(e, at + 2) == "exports" and ts.t_op(e.t, at + 3, 61):
+            e.ret = v
+        else:                                    # exports.x = v, module.exports.x = v
+            k = at + 2 if tok(e, at) == "module" else at
+            if tok(e, k) == "exports" and ts.t_op(e.t, k + 1, 46) and ts.t_op(e.t, k + 3, 61):
+                ks: [str] = []
+                vs: [V] = []
+                if e.ret is VObj(k0, v0):
+                    ks = k0
+                    vs = v0
+                ks.push(tok(e, k + 2))
+                vs.push(v)
+                e.ret = V.VObj(ks, vs)
 
 fn import_line(e: mut Eval):
     e.i += 1
@@ -251,6 +277,8 @@ fn import_line(e: mut Eval):
         v = V.VRef(mod, names[2 * k])
         if mod.starts_with(".") and mod.ends_with(".json") and names[2 * k] == "default":
             v = parsed(fs.read(tsconfig.join_path(e.dir, mod)))
+        elif e.tw != "":
+            v = tw_module(&e, mod, names[2 * k])
         define_var(&e, names[2 * k + 1], v)
 
 fn parsed(text: str) V:
@@ -689,6 +717,8 @@ fn member(e: Eval, v: V, name: str) V:
                     return v
             return V.VUndef
         VRef(mod, n):
+            if mod == TW_API and name == "colors":
+                return e.theme["\x00colors"] if "\x00colors" in e.theme else V.VUndef
             if mod != "":
                 return V.VRef(mod, name if n == "*" or n == "default" else n + "." + name)
             if n == "process.env":
@@ -793,6 +823,8 @@ fn primary(e: mut Eval) V:
             a = arguments(&e)
             if len(a) > 0:
                 if a[0] is VStr(m):
+                    if e.tw != "":
+                        return tw_module(&e, m, "*")
                     return V.VRef(m[5..] if m.starts_with("node:") else m, "*")
         return V.VUnk("an import()")
     if kw == ts.K_NEW:
@@ -1008,6 +1040,8 @@ fn call(e: mut Eval, f: V, a: [V]) V:
             return V.VUnk("a call of " + describe(f))
 
 fn known_call(e: mut Eval, mod: str, name: str, a: [V]) V:
+    if mod == TW_API:
+        return tw_call(&e, name, a)
     if (mod == "vite" or mod == "vitest/config") and (name == "defineConfig" or name == "defineProject"):
         return cfg_arg(a, 0)
     if mod == "vite" and name == "mergeConfig":

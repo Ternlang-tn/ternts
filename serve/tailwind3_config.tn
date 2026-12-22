@@ -1,0 +1,401 @@
+# Tailwind CSS v3's settings: tailwind.config.* and its plugins, read by config.tn's evaluator, over
+# the default theme in the app's own copy of tailwindcss (stubs/config.full.js).
+import fs
+import ts
+import tsconfig
+
+const TW_API = "\x00tw"                          # what theme functions and plugins are given
+
+struct Source3:                                  # one config: the app's, a preset's, a plugin's, the default
+    e: int                                       # its evaluator
+    v: V
+
+struct Plugin3:
+    e: int
+    handler: V
+    source: int             # whose list it's in: the last source's run first
+
+struct Tw3:
+    evals: [Eval]
+    sources: [Source3]                           # what comes first wins; `extend`s add from the last
+    plugins: [Plugin3]
+    theme: {str: V}
+    busy: {str: bool}
+    notes: [str]
+    files: [str]
+    defaults: bool          # Tailwind's own theme is below them
+
+const FROM_FILE = "\x00file"
+
+# require("...") and imports in a Tailwind config.
+fn tw_module(e: mut Eval, mod: str, name: str) V:
+    if mod.starts_with("tailwindcss/defaultTheme") or mod == "tailwindcss/stubs/config.full" or mod == "tailwindcss/defaultConfig":
+        v, d = eval_file(e.tw + "/stubs/config.full.js", e.tw, [])
+        v = without_functions(v)
+        return member(d, v, "theme") if mod.starts_with("tailwindcss/defaultTheme") else v
+    if mod.starts_with("tailwindcss/colors"):
+        return colors3(e.tw)
+    if mod.starts_with("."):
+        p = file_at(tsconfig.join_path(e.dir, mod), false)
+        if p == "" or p in e.parents:
+            return V.VUnk("the file " + mod)
+        if p.ends_with(".json"):
+            e.read.push(p)
+            return parsed(fs.read(p))
+        v, d = eval_file(p, e.tw, e.parents)
+        for f in d.read:
+            e.read.push(f)
+        if name != "default" and name != "*" and name in d.scopes[0].vars:
+            v = d.scopes[0].vars[name]
+        elif name != "default" and name != "*":
+            v = member(d, v, name)
+        elif v is VFn(id):
+            return V.VRef(p, "default")          # a plugin: read again where it's used
+        elif v is VCall(m2, n2, a2):
+            return V.VRef(p, "default")
+        out = without_functions(v)
+        if out is VObj(ks, vs):
+            k2 = ks                              # (as a preset it's read again, with its functions)
+            v3 = vs
+            k2.push(FROM_FILE)
+            v3.push(V.VStr(p))
+            return V.VObj(k2, v3)
+        return out
+    return V.VRef(mod[5..] if mod.starts_with("node:") else mod, name)
+
+fn colors3(dir: str) V:
+    v, d = eval_file(dir + "/lib/public/colors.js", dir, [])
+    return without_functions(d.scopes[0].vars["_default"]) if "_default" in d.scopes[0].vars else V.VObj([], [])
+
+# (a function only means something to the evaluator that read it)
+fn without_functions(v: V) V:
+    match v:
+        VFn(id):
+            return V.VUnk("a function of another file")
+        VArr(items):
+            out: [V] = []
+            for x in items:
+                out.push(without_functions(x))
+            return V.VArr(out)
+        VObj(keys, vals):
+            out: [V] = []
+            for x in vals:
+                out.push(without_functions(x))
+            return V.VObj(keys, out)
+        _:
+            return v
+
+fn unmarked(v: V) V:
+    if v is VObj(ks, vs):
+        k2: [str] = []
+        v2: [V] = []
+        for i, k in ks:
+            if k != FROM_FILE:
+                k2.push(k)
+                v2.push(unmarked(vs[i]))
+        return V.VObj(k2, v2)
+    return v
+
+fn tw_call(e: mut Eval, name: str, a: [V]) V:
+    if name == "*" or name == "theme":
+        path = arg_str(a, 0, "")
+        top = path_parts(path)
+        if len(top) == 0:
+            return V.VUnk("theme()")
+        if not (top[0] in e.theme):
+            e.missing = top[0]
+            return V.VUnk("theme(" + path + ")")
+        v = theme_at(e, e.theme, path)
+        return cfg_arg(a, 1) if v is VUndef else v
+    match name:
+        "breakpoints":
+            keys: [str] = []
+            vals: [V] = []
+            if cfg_arg(a, 0) is VObj(ks, vs):
+                for k in 0..len(ks):
+                    if vs[k] is VStr(s):
+                        keys.push("screen-" + ks[k])
+                        vals.push(vs[k])
+            return V.VObj(keys, vals)
+        "e":
+            return cfg_arg(a, 0)
+        "prefix":
+            return cfg_arg(a, 0)
+        "config":
+            return cfg_arg(a, 1)
+        "corePlugins":
+            return V.VBool(true)
+        _:
+            e.calls.push(V.VCall(TW_API, name, a))
+            return V.VUndef
+
+# "colors.gray.200", "spacing[2.5]", "fontFamily.sans[1].x" -> its keys
+fn path_parts(path: str) [str]:
+    out: [str] = []
+    cur = ""
+    i = 0
+    while i < len(path):
+        c = path.byte(i)
+        if c == 46 or c == 91:
+            if cur != "":
+                out.push(cur)
+            cur = ""
+            if c == 91:
+                e = path.find_from("]", i)
+                e = len(path) if e < 0 else e
+                k = path[i + 1..e]
+                if len(k) > 1 and (k.byte(0) == 34 or k.byte(0) == 39):
+                    k = k[1..len(k) - 1]
+                out.push(k)
+                i = e
+        else:
+            cur += path[i..i + 1]
+        i += 1
+    if cur != "":
+        out.push(cur)
+    return out
+
+fn theme_at(e: Eval, theme: {str: V}, path: str) V:
+    parts = path_parts(path)
+    if len(parts) == 0 or not (parts[0] in theme):
+        return V.VUndef
+    v = theme[parts[0]]
+    for k in 1..len(parts):
+        ok = false
+        match v:
+            VObj(ks, vs):
+                ok = true
+            VArr(items):
+                ok = true
+            _:
+                pass
+        if not ok:
+            return V.VUndef
+        next = member(e, v, parts[k])
+        v = next
+    return v
+
+# ---------------------------------------------------------------- putting them together
+
+fn load_tw3(c: Config, tw_dir: str, file: str) Tw3:
+    t = Tw3([], [], [], {}, {}, [], [], file == "")
+    t.theme["\x00colors"] = colors3(tw_dir)
+    if file != "":
+        v, e = eval_file(file, tw_dir, [])
+        t.files.push(file)
+        if v is VObj(ks, vs):
+            t.evals.push(e)
+            add_source(&t, c, 0, v, false)
+        else:
+            t.notes.push(f"{name_of(c, file)}: can't read it ({why_not(v)}); using Tailwind's defaults")
+    if len(t.sources) == 0:
+        t.defaults = true
+    v, e = eval_file(tw_dir + "/stubs/config.full.js", tw_dir, [])
+    t.evals.push(e)
+    if t.defaults:
+        t.sources.push(Source3(len(t.evals) - 1, v))
+    t.plugins = t.plugins.sort_by(fn(p) -p.source)
+    names: {str: bool} = {}
+    for s in t.sources:
+        th = part3(t, s, "theme")
+        for k in keys_of(th):
+            names[k] = true
+        for k in keys_of(member_or(t.evals[s.e], th, "extend")):
+            names[k] = true
+    for k in names.keys():
+        if k != "extend" and k != FROM_FILE:
+            section3(&t, k)
+    evals = t.evals
+    for ev in evals:
+        for f in ev.read:
+            if f.find("/node_modules/") < 0 and not (f in t.files):
+                t.files.push(f)
+    return t
+
+fn part3(t: Tw3, s: Source3, name: str) V:
+    return member_or(t.evals[s.e], s.v, name)
+
+fn keys_of(v: V) [str]:
+    if v is VObj(ks, vs):
+        return ks
+    return []
+
+fn add_source(t: mut Tw3, c: Config, e: int, v: V, of_plugin: bool):
+    at = len(t.sources)
+    t.sources.push(Source3(e, v))
+    if member_or(t.evals[e], v, "plugins") is VArr(items):
+        for p in items:
+            add_plugin(&t, c, e, p, 0, at)
+    if member_or(t.evals[e], v, "presets") is VArr(items):
+        dir = t.evals[e].tw
+        parents = t.evals[e].parents
+        for p in items.reversed():
+            file = ""
+            if p is VRef(mod, name):
+                file = package_file(t, c, e, mod)
+            if member_or(t.evals[e], p, FROM_FILE) is VStr(s):
+                file = s
+            if file != "":
+                v2, ev = eval_file(file, dir, parents)
+                if v2 is VObj(ks, vs):
+                    t.evals.push(ev)
+                    add_source(&t, c, len(t.evals) - 1, v2, false)
+                    continue
+            if p is VObj(ks, vs):
+                add_source(&t, c, e, p, false)
+            else:
+                t.notes.push(f"tailwind: a preset it can't read ({why_not(p)})")
+    elif not of_plugin:
+        t.defaults = true
+
+fn add_plugin(t: mut Tw3, c: Config, e: int, p: V, depth: int, at: int):
+    match p:
+        VFn(id):
+            t.plugins.push(Plugin3(e, p, at))
+        VObj(ks, vs):
+            h = member(t.evals[e], p, "handler")
+            if h is VFn(id):
+                t.plugins.push(Plugin3(e, h, at))
+            conf = member(t.evals[e], p, "config")
+            if conf is VObj(k2, v2):
+                add_source(&t, c, e, conf, true)
+        VCall(mod, name, a):
+            if mod.starts_with("tailwindcss/plugin"):
+                h = cfg_arg(a, 0)
+                conf = cfg_arg(a, 1)
+                if name == "withOptions":
+                    none = V.VObj([], [])
+                    if h is VFn(id):
+                        h = invoke(&t.evals[e], id, [none])
+                    if conf is VFn(id):
+                        conf = invoke(&t.evals[e], id, [none])
+                if h is VFn(id):
+                    t.plugins.push(Plugin3(e, h, at))
+                if conf is VObj(k2, v2):
+                    add_source(&t, c, e, conf, true)
+            else:
+                package_plugin(&t, c, e, mod, a, depth, at)
+        VRef(mod, name):
+            package_plugin(&t, c, e, mod, [], depth, at)
+        VBool(b):
+            pass
+        VNull:
+            pass
+        VUndef:
+            pass
+        _:
+            t.notes.push(f"tailwind: a plugin it can't read ({why_not(p)}); its classes have no styles")
+
+fn package_file(t: Tw3, c: Config, e: int, mod: str) str:
+    if mod.starts_with("/"):
+        return mod
+    file = resolve(c.res, mod, t.evals[e].dir, false) if mod != "" else ""
+    return "" if file == EMPTY or file in t.evals[e].parents else file
+
+fn package_plugin(t: mut Tw3, c: Config, e: int, mod: str, a: [V], depth: int, at: int):
+    file = package_file(t, c, e, mod) if depth < 5 else ""
+    if file == "":
+        t.notes.push(f"tailwind: can't find the plugin {mod}")
+        return
+    v, ev = eval_file(file, t.evals[e].tw, t.evals[e].parents)
+    n = len(t.evals)
+    t.evals.push(ev)
+    had = len(t.plugins) + len(t.notes)
+    if v is VCall(m, name, args):
+        if name == "withOptions" and len(a) > 0:
+            h = cfg_arg(args, 0)
+            conf = cfg_arg(args, 1)
+            if h is VFn(id):
+                t.plugins.push(Plugin3(n, invoke(&t.evals[n], id, [without_functions(a[0])]), at))
+            if conf is VFn(id):
+                got = invoke(&t.evals[n], id, [without_functions(a[0])])
+                if got is VObj(ks, vs):
+                    add_source(&t, c, n, got, true)
+            return
+    if not is_missing(v):
+        add_plugin(&t, c, n, v, depth + 1, at)
+    if len(t.plugins) + len(t.notes) == had:
+        t.notes.push(f"tailwind: the plugin {mod} isn't supported; its classes have no styles")
+
+# A theme section, with what it asks theme() for worked out first.
+fn section3(t: mut Tw3, name: str):
+    if name in t.theme or name in t.busy:
+        return
+    t.busy[name] = true
+    out = V.VUndef
+    for k in 0..len(t.sources):
+        s = t.sources[k]
+        x = member_or(t.evals[s.e], part3(t, s, "theme"), name)
+        if not is_missing(x):
+            out = called3(&t, s.e, x)
+            break
+    for k in 0..len(t.sources):
+        s = t.sources[len(t.sources) - 1 - k]
+        x = member_or(t.evals[s.e], member_or(t.evals[s.e], part3(t, s, "theme"), "extend"), name)
+        if not is_missing(x):
+            add = called3(&t, s.e, x)
+            out = add if is_missing(out) else extended(out, add)
+    t.theme[name] = once(unmarked(out))
+
+fn called3(t: mut Tw3, e: int, v: V) V:
+    if v is VFn(id):
+        for round in 0..30:
+            t.evals[e].theme = t.theme
+            t.evals[e].missing = ""
+            t.evals[e].steps = 0
+            r = invoke(&t.evals[e], id, [V.VRef(TW_API, "*"), V.VRef(TW_API, "*")])
+            want = t.evals[e].missing
+            if want == "" or want in t.theme or want in t.busy:
+                return r
+            section3(&t, want)
+            if not (want in t.theme):
+                return r
+        return V.VUndef
+    return v
+
+fn is_list_of_objects(v: V) bool:
+    if v is VArr(items):
+        if len(items) > 0:
+            if items[0] is VObj(ks, vs):
+                return true
+    return false
+
+fn extended(a: V, b: V) V:
+    if b is VUnk(why):                           # (what it can't read takes nothing away)
+        return a
+    if b is VArr(items):
+        return merged(a, b) if is_list_of_objects(a) else b
+    if a is VObj(ka, va):
+        if b is VObj(kb, vb):
+            keys = ka
+            vals = va
+            at: {str: int} = {}
+            for i, k in keys:
+                at[k] = i
+            for i, k in kb:
+                if k in at:
+                    old = vals[at[k]]
+                    vals[at[k]] = extended(old, vb[i])
+                else:
+                    at[k] = len(keys)
+                    keys.push(k)
+                    vals.push(vb[i])
+            return V.VObj(keys, vals)
+    return b
+
+# {...a, x} may name a key twice: the first place, the last value.
+fn once(v: V) V:
+    if v is VObj(ks, vs):
+        keys: [str] = []
+        vals: [V] = []
+        at: {str: int} = {}
+        for i, k in ks:
+            x = once(vs[i])
+            if k in at:
+                vals[at[k]] = x
+            else:
+                at[k] = len(keys)
+                keys.push(k)
+                vals.push(x)
+        return V.VObj(keys, vals)
+    return v
