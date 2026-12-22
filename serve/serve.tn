@@ -128,6 +128,12 @@ fn load_site(root: str, opt: Options, set: Settings) Site:
                 shown[k] = v
     return Site(Config(root, o, res, set.svg_all, set.scss_head, build, runtime_dir()), set, pub, shown, runtime_dir(), port, host)
 
+# What npm/build.mjs wrote beside client.js; "dev" in a checkout.
+fn version() str:
+    d = tsconfig.dir_of(real(os.executable()))
+    p = d + "/serve-js/version"
+    return fs.read(p).trim() if fs.exists(p) else "dev"
+
 # client.js is beside the program (npm), or in the checkout's js/serve.
 fn runtime_dir() str:
     d = tsconfig.dir_of(real(os.executable()))

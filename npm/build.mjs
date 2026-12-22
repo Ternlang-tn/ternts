@@ -96,10 +96,13 @@ for (const p of PLATFORMS) {
     run('tern', ['build', ...targ, 'main.tn', '-o', exe]);
   }
   if ((fs.statSync(exe).mode & 0o111) === 0) fs.chmodSync(exe, 0o755);   // (Docker-built ones are root's, already executable)
+  // `ternts serve`'s files, which it looks for beside itself
+  fs.cpSync(path.join(ROOT, 'js/serve'), path.join(dir, 'serve-js'), { recursive: true });
+  write(path.join(dir, 'serve-js/version'), version + '\n');
   write(path.join(dir, 'package.json'), json({
     name: `@ternlang/ternts-${p.name}`, version, description: `The ternts binary for ${p.os} ${p.cpu}.`,
     license: base.license, repository: base.repository, os: [p.os], cpu: [p.cpu],
-    files: ['ternts'], preferUnplugged: true,
+    files: ['ternts', 'serve-js'], preferUnplugged: true,
   }));
   write(path.join(dir, 'README.md'), `The \`ternts\` binary for ${p.os}-${p.cpu}. Install [@ternlang/ternts](https://www.npmjs.com/package/@ternlang/ternts) instead; npm picks this package for you.\n`);
   built.push(p.name);

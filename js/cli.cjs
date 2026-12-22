@@ -24,6 +24,7 @@ if (args.length === 0 || (args.length === 1 && (args[0] === '--help' || args[0] 
   ternts build [-p tsconfig.json] [--watch]   the project in tsconfig.json
   ternts build SRC OUT [--esm]                a directory, without a tsconfig
   ternts dev [--warm] [-- CMD...]             build, run, and rebuild + restart on save
+  ternts serve [DIR] [--port N] [--host H]    a dev server for React and TypeScript apps
   ternts IN.ts [OUT.js]                       one file
 
 https://ternlang.dev/ts/

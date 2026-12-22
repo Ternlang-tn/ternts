@@ -24,7 +24,7 @@ on:
         default: true
 
 permissions:
-  contents: read
+  contents: write          # the GitHub release
   id-token: write          # npm provenance
 
 env:
@@ -49,7 +49,7 @@ jobs:
 
   build-mac:
     needs: version
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -68,6 +68,8 @@ jobs:
           git fetch -q --depth 1 https://github.com/nestjs/nest.git "$NEST_SHA" && git checkout -q FETCH_HEAD
       - name: Build
         run: node npm/build.mjs --version "${{ needs.version.outputs.version }}" --skip-linux
+      - name: Smoke test
+        run: tests/smoke.sh "npm/out/darwin-$(uname -m | sed 's/x86_64/x64/')/ternts"
       - uses: actions/upload-artifact@v5
         with:
           name: npm-mac
@@ -101,6 +103,9 @@ jobs:
       - name: Build
         working-directory: /tmp/ternts
         run: node npm/build.mjs --version "${{ needs.version.outputs.version }}" --platforms ${{ matrix.platform }} --no-main
+      - name: Smoke test
+        working-directory: /tmp/ternts
+        run: tests/smoke.sh "npm/out/${{ matrix.platform }}/ternts"
       - uses: actions/upload-artifact@v5
         with:
           name: npm-${{ matrix.platform }}
@@ -138,3 +143,19 @@ jobs:
               npm publish "./$f" --access public --provenance --tag "$TAG"   # (./: a bare a/b.tgz is a GitHub repo to npm)
             done
           done
+      # what install.sh downloads: the same binaries, for people without Node
+      - name: GitHub release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          mkdir dl
+          for p in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
+            mkdir "t-$p" && tar xzf "out/ternlang-ternts-$p-$VERSION.tgz" -C "t-$p"
+            mv "t-$p/package" "t-$p/ternts" && rm "t-$p/ternts/package.json"
+            tar czf "dl/ternts-$p.tar.gz" -C "t-$p" ternts
+          done
+          (cd dl && sha256sum *.tar.gz > SHA256SUMS)
+          gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --latest --title "ternTS $VERSION" --generate-notes
+          gh release upload "v$VERSION" dl/* --repo "$GITHUB_REPOSITORY" --clobber
