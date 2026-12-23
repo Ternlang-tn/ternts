@@ -6,6 +6,7 @@ import engine
 import fs
 import http
 import json
+import os
 import re
 import task
 import ts
@@ -13,7 +14,9 @@ import ts
 const MARK = "\x01"          # before the path of a module only plugins can read: "\x01/app/a.vue", "\x01virtual:x"
 
 struct Plugins:
-    on: bool
+    on: bool                                     # they make or find modules
+    find: bool
+    make: bool
     routes: bool                                 # they answer some requests themselves
     late_routes: bool                            # ... those that no file of the app does
     html: bool                                   # they change index.html
@@ -22,27 +25,34 @@ struct Plugins:
     host: shared[engine.Host]
 
 fn no_plugins() Plugins:
-    return Plugins(false, false, false, false, "", false, task.shared(engine.new_host("/", "development", "serve", "", "", "")))
+    return Plugins(false, false, false, false, false, false, "", false, task.shared(engine.new_host("/", "development", "serve", "", "", "")))
 
 # What's built in, by the names the plugins go by.
-const SKIP = "^(vite:react-refresh|vite:react-virtual-preamble|vite:react-swc.*|@tailwindcss/.*|vite-tsconfig-paths|vite-plugin-svgr|vite-plugin-pwa.*|vite-plugin-checker|vite-plugin-ejs|vite-plugin-html.*|vite-plugin-inspect|vite:legacy.*|sitemap|visualizer|sentry.*|vite-plugin-dts.*|vite:dts|vite:compression)$"
+const SKIP = "^(vite:react-refresh|vite:react-jsx|tanstack-router.*|tanstack:.*|unplugin-router.*|unplugin-tanstack.*|vite:react-virtual-preamble|vite:react-swc.*|@tailwindcss/.*|vite-tsconfig-paths|vite-plugin-svgr|vite-plugin-pwa.*|vite-plugin-checker|vite-plugin-ejs|vite-plugin-html.*|vite:html|vite:minify-html|vite:simple-html.*|vite-plugin-sitemap|vite-plugin-full-reload|vite-bundle-analyzer|vite:imagemin|vite:singlefile|vite:react:.*|@vitejs/plugin-react.*|vite-plugin-inspect|vite:legacy.*|sitemap|visualizer|sentry.*|vite-plugin-dts.*|vite:dts|vite:compression)$"
 
-fn start_plugins(root: str, o: ts.Opts, unknown: [str], notes: mut [str]) Plugins:
-    host = engine.new_host(root, "development", "serve", SKIP, "hot", engine.cache_dir())
+fn start_plugins(root: str, o: ts.Opts, unknown: [str], plain_react: bool, notes: mut [str]) Plugins:
+    if os.name() == "windows":                    # (the engine isn't ready for Windows' paths)
+        notes.extend(unknown)
+        return no_plugins()
+    host = engine.new_host(root, "development", "serve", SKIP, "hot plain" if plain_react else "hot", engine.cache_dir())
     host.jsx = ("preserve" if o.jsx == ts.JSX_PRESERVE else "classic" if o.jsx == ts.JSX_REACT else "automatic") + f" {o.jsx_source} {o.jsx_factory} {o.jsx_frag}"
-    p = Plugins(true, false, false, false, "", false, task.shared(host))
+    p = Plugins(false, false, false, false, false, false, "", false, task.shared(host))
     err = p.host.update(fn(h) engine.prepare(&h))
     if err != "":
-        p.on = false
         notes.extend(unknown)
         notes.push(f"the config's own plugins don't run here: {err.split("\n")[0]}")
-    if p.on:
+    else:
         h = p.host.get()
+        p.find = h.find
+        p.make = h.make
+        p.on = h.find or h.make
         p.hot = h.hot
         p.routes = h.routes
         p.late_routes = h.late_routes
         p.html = h.html
         p.settings = h.settings
+        if not (p.on or p.routes or p.late_routes or p.html):
+            p.host = task.shared(engine.new_host("/", "development", "serve", "", "", ""))    # nothing left for them to do
     return p
 
 # The plugins' answer to a request, if one of them has it.
@@ -76,7 +86,7 @@ fn plugin_answer(p: Plugins, req: http.Request, last: bool) Option[http.Response
 
 # index.html as the plugins leave it, why they couldn't, and which were left out (native code).
 fn plugin_html(p: Plugins, root: str, html: str) (str, str, str):
-    if not p.on or not p.html:
+    if not p.html:
         return html, "", ""
     r = asked(p, "html", root + "/index.html", html)
     if r[0] != "ok":

@@ -69,7 +69,7 @@ our tests. Resolving, loading and transforming modules, `transformIndexHtml`, ro
 `configureServer`, and aliases and defines from `config` work. What plugins made is kept on disk, and
 used again, by other checkouts of the project too, while everything they read to make it is unchanged.
 
-This part is new. A plugin that is itself compiled for Node (SWC plugins, say) can't run, `fetch`
+This part is new, and not on Windows yet. A plugin that is itself compiled for Node (SWC plugins, say) can't run, `fetch`
 isn't there for plugins, and there are no source maps. The first start with a heavy plugin can take
 longer than in Node. If the plugins can't be started, ternts says why and serves the app without them.
 

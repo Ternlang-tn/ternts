@@ -191,8 +191,8 @@ fn load_site(root: str, opt: Options, settings: Settings) Site:
     if edir != "":
         env = load_env(edir)
     unknown = set.unknown
-    plugins = start_plugins(root, o, unknown, &set.notes) if set.plugins else no_plugins()
-    if plugins.on:
+    plugins = start_plugins(root, o, unknown, set.plain_react, &set.notes) if set.plugins else no_plugins()
+    if plugins.settings != "":
         take_settings(&set, plugins)
     exe = fs.stat(os.executable())
     build = f"{exe.size} {exe.modified} {json.encode(o)} {set.svg_all} {set.scss_head}"
@@ -408,7 +408,7 @@ fn send_file(path: str) http.Response:
     return r
 
 fn other(s: Site, l: Live, asked: http.Request, streams: shared[Streams]) http.Response:
-    if s.cfg.plugins.on and s.cfg.plugins.routes:
+    if s.cfg.plugins.routes:
         if plugin_answer(s.cfg.plugins, asked, false) is Some(r):
             return r
     via = proxy_for(s.set, asked.path)
@@ -421,7 +421,7 @@ fn other(s: Site, l: Live, asked: http.Request, streams: shared[Streams]) http.R
         elif req.path == "/" or req.path + "/" == s.set.base:
             return http.redirect(s.set.base)
     if req.method != "GET" and req.method != "HEAD":
-        if s.cfg.plugins.on and s.cfg.plugins.late_routes:
+        if s.cfg.plugins.late_routes:
             if plugin_answer(s.cfg.plugins, asked, true) is Some(r):
                 return r
         return http.not_found()
@@ -434,7 +434,7 @@ fn other(s: Site, l: Live, asked: http.Request, streams: shared[Streams]) http.R
     p = root_file(s.cfg.root, req.path)
     if p != "":
         return send_file(p)
-    if s.cfg.plugins.on and s.cfg.plugins.late_routes:
+    if s.cfg.plugins.late_routes:
         if plugin_answer(s.cfg.plugins, asked, true) is Some(r):
             return r
     last = req.path

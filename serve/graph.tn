@@ -99,7 +99,7 @@ fn compile(c: Config, path: str, kind: int, classes: [str]) Text:
         return Text("", [], 1, "", [])
     src = ""
     more: [str] = []
-    if c.plugins.on and is_user(path) and (kind == K_JS or kind == K_CSS or kind == K_JSON or kind == K_PLUGIN or kind == K_PLUGIN_CSS):
+    if c.plugins.make and is_user(path) and (kind == K_JS or kind == K_CSS or kind == K_JSON or kind == K_PLUGIN or kind == K_PLUGIN_CSS):
         p = plugged(c.plugins, path)
         if p.err != "":
             return Text("", [], 1, f"{name_of(c, path)}: {p.err}", [])
@@ -347,7 +347,7 @@ fn find_all(c: Config, key: str, classes: [str]) Found:
     deps = expand(t.deps, dir)
     f.text.deps = []
     for d in deps:
-        if c.plugins.on and is_user(path) and (kind == K_JS or kind == K_PLUGIN):
+        if c.plugins.find and is_user(path) and (kind == K_JS or kind == K_PLUGIN):
             full, _ = aliased(c.res.aliases, d.spec)
             own_ = plugin_module(c.plugins, full, path)
             if own_ != "":

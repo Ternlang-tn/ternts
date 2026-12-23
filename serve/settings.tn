@@ -42,11 +42,12 @@ struct Settings:
     eval: Eval              # for the functions in it (a proxy's rewrite)
     plugins: bool           # it has some that aren't built in
     unknown: [str]          # what to say of them if they can't run
+    plain_react: bool       # React's plugin, without Babel plugins
 
 const CONFIGS = ["vite.config.ts", "vite.config.mts", "vite.config.js", "vite.config.mjs", "vite.config.cts", "vite.config.cjs"]
 
 fn no_settings(root: str) Settings:
-    return Settings("", [], root, "/", "", "", ["VITE_"], [], [], 0, "", [], false, false, V.VUndef, "", "", evaluator("", root + "/x"), false, [])
+    return Settings("", [], root, "/", "", "", ["VITE_"], [], [], 0, "", [], false, false, V.VUndef, "", "", evaluator("", root + "/x"), false, [], false)
 
 fn read_settings(dir: str) Settings:
     s = no_settings(dir)
@@ -225,6 +226,8 @@ fn read_plugin(s: mut Settings, v: V):
         VRef(mod, name):
             known_plugin(&s, mod, name, [])
         VObj(keys, vals):
+            if text_or(member(s.eval, v, "apply"), "") == "build":
+                return                           # (nothing to do here)
             s.unknown.push(f"plugin \"{text_or(member(s.eval, v, "name"), "(written in the config)")}\": the config's own plugins don't run here")
             s.plugins = true
         VUnk(w):
@@ -242,6 +245,8 @@ fn known_plugin(s: mut Settings, mod: str, name: str, args: [V]):
     if mod in FRAMEWORKS:
         if not (mod in ["@vitejs/plugin-vue", "@sveltejs/vite-plugin-svelte", "vite-plugin-solid"]):
             fail(f"{FRAMEWORKS[mod]} isn't supported: this server is for apps with an index.html")
+        if os.name() == "windows":
+            fail(f"{FRAMEWORKS[mod]} isn't supported on Windows yet")
         s.plugins = true
         return
     if mod == "vite-tsconfig-paths":
@@ -249,8 +254,10 @@ fn known_plugin(s: mut Settings, mod: str, name: str, args: [V]):
             if s.tsconfig == "":
                 s.tsconfig = tsconfig.join_path(tsconfig.dir_of(s.file), p)
         return
-    if mod == "@vitejs/plugin-react" and not is_missing(member_or(e, opt, "babel")):
-        s.plugins = true
+    if mod == "@vitejs/plugin-react":
+        s.plain_react = is_missing(member_or(e, opt, "babel")) and is_missing(member_or(e, opt, "compiler"))
+        if not s.plain_react:
+            s.plugins = true
     if FINE.find(" " + mod + " ") >= 0:
         return
     match mod:

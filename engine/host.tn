@@ -33,6 +33,8 @@ struct Host:
     routes: bool                     # they answer requests themselves
     late_routes: bool                # ... after the app's files, before its page
     html: bool                       # they change index.html
+    find: bool                       # they have a say in what an import leads to
+    make: bool                       # ... and in modules' text
     first: str                       # what names this project's sessions
     session: str                     # names one state of its config, plugins and environment
     kept: {str: [str]}               # the session's answers
@@ -102,7 +104,7 @@ fn checkout_of(root: str) str:
 
 fn new_host(root: str, mode: str, command: str, skip: str, hot: str, dir: str) Host:
     r = fs.realpath(root)
-    h = Host(r, checkout_of(r), [mode, command, skip, hot], "automatic react React.createElement React.Fragment", dir, [], "", false, "", false, false, false, "", "", {}, [], [], {}, {}, [], {}, 0, false, {}, false, {}, -1, 0, 0, 0, "")
+    h = Host(r, checkout_of(r), [mode, command, skip, hot], "automatic react React.createElement React.Fragment", dir, [], "", false, "", false, false, false, false, false, "", "", {}, [], [], {}, {}, [], {}, 0, false, {}, false, {}, -1, 0, 0, 0, "")
     if dir != "":
         t = unpack(fs.read(files_at(h)))
         for i in 0..len(t) / 4:
@@ -243,6 +245,8 @@ fn told(h: mut Host, t: [str]):                 # what `open` said of them
     h.routes = t[3] != ""
     h.late_routes = t[4] != ""
     h.html = t[5] != ""
+    h.find = t[6] != ""
+    h.make = t[7] != ""
 
 # A request that may be one of the plugins' own routes: status, headers (JSON) and body (base64), or [] when
 # none of them wants it. Only that is remembered, and only until the engine runs: an answer may change by itself.
@@ -455,7 +459,7 @@ fn question(h: mut Host, op: str, a: str, b: str) [str]:
             if len(t) > 2 and holds(&h, t[0]) and holds(&h, late):
                 out: [str] = []
                 for x in t[2..]:
-                    out.push(show_root(h, x))
+                    out.push(b if x == AS_GIVEN else show_root(h, x))
                 c = Call(op, a, b, out)
                 hear(&h, c)
                 if of_module(op):
@@ -484,7 +488,7 @@ fn question(h: mut Host, op: str, a: str, b: str) [str]:
     if op == "request" and r[0] == "ok" and r[1] != "next":
         return r
     if h.dir != "" and r[0] == "ok" and not dated(h, r) and (not h.vm[0].diced or steady(&h, key, r)):
-        remember(&h, key, any, r, real)
+        remember(&h, key, any, b, r, real)
     return r
 
 fn dated(h: Host, r: [str]) bool:                # does the time show in it?
@@ -506,7 +510,9 @@ fn steady(h: mut Host, key: str, r: [str]) bool:
     h.new_vals.push(x)
     return false
 
-fn remember(h: mut Host, key: str, any: str, r: [str], real: bool):
+const AS_GIVEN = "\x00="                          # an answer that is the text it was asked about
+
+fn remember(h: mut Host, key: str, any: str, b: str, r: [str], real: bool):
     late = list_seen(h, h.late)
     late_id = "late " + short_hash(late)
     if keep_answer(&h, late_id, late):
@@ -514,7 +520,7 @@ fn remember(h: mut Host, key: str, any: str, r: [str], real: bool):
         h.new_vals.push(late)
     out = [list_seen(h, h.vm[0].seen), late_id]
     for x in r:
-        out.push(hide_root(h, x))
+        out.push(AS_GIVEN if x == b and len(b) > 0 else hide_root(h, x))
     v = pack(out)
     if keep_answer(&h, key, v):
         h.new_keys.push(key)
