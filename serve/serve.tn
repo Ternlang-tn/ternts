@@ -111,13 +111,19 @@ fn read_rest(c: Config, state: shared[Live], clients: shared[Clients], asked: sh
     at = 0
     n = 0
     l = state.get()
+    save_plugins(c)                              # (it may be stopped any time: what was found out isn't lost)
+    saved_at = time.mono_ns()
+    page_at = t0                                 # when a page last asked for something (one may be opened right away)
     while true:
         batch: [int] = []
         for id in asked.update(fn(a) all_of(&a)):
             if id < len(l.g.mods) and not l.g.mods[id].read and not (id in batch):
                 batch.push(id)
         wanted = len(batch) > 0
-        while not wanted and at < len(later) and len(batch) < AT_ONCE:
+        if wanted:
+            page_at = time.mono_ns()
+        most = CREW if c.plugins.alone and time.mono_ns() - page_at < PAGE_LOADS else AT_ONCE
+        while not wanted and at < len(later) and len(batch) < most:
             if not l.g.mods[later[at]].read and not (later[at] in batch):
                 batch.push(later[at])
             at += 1
@@ -136,6 +142,9 @@ fn read_rest(c: Config, state: shared[Live], clients: shared[Clients], asked: sh
             report_one(l.g, c, id)
         if len(sheets) > 0:
             broadcast(clients, update_of(l, sheets, sheets))
+        if time.mono_ns() - saved_at > SAVE_EVERY:
+            save_plugins(c)
+            saved_at = time.mono_ns()
     if n > 0:                                    # (what a plugin makes of all the files, now that they're all read)
         before = len(l.g.mods)
         again = remade(&l.g, c)
@@ -150,11 +159,14 @@ fn read_rest(c: Config, state: shared[Live], clients: shared[Clients], asked: sh
             broadcast(clients, update_of(l, again, ids))
     write_keep(c, l.g)
     save_plugins(c)
+    part_ways(c.plugins)
     if n > 0:
         print(f"  and {n} more, behind import(), in {(time.mono_ns() - t0) / 1000000} ms")
         os.flush()
 
-const AT_ONCE = 64
+const AT_ONCE = 64                               # what a page that asks for another file may have to wait for; with slow plugins,
+const SAVE_EVERY = 1000000000                    # ns
+const PAGE_LOADS = 1500000000                    #   only a few while one seems to be loading (ns since it asked)
 
 fn all_of(a: mut [int]) [int]:
     x = a
@@ -585,6 +597,7 @@ fn heard(e: mut events.Events) bool:
         time.sleep(10)
     return false
 
+const QUIET = 60000000000        # ns without a save after which the plugins' engine gives its memory back
 const SLOW_LOOK = 1000           # ms: for files the system says nothing about (linked from elsewhere)
 
 # Looks at the app's own files when the system says something below their directory changed, or by
@@ -600,6 +613,7 @@ fn watch(s: Site, state: shared[Live], clients: shared[Clients]):
     dirs: {str: bool} = {}
     dirs[s.cfg.root] = true
     events.add(&ev, s.cfg.root)
+    saved_at = time.mono_ns()    # when the plugins last had something to do
     idle = false                 # an event came and nothing of the app's had changed
     while true:
         if ev.on:
@@ -632,6 +646,9 @@ fn watch(s: Site, state: shared[Live], clients: shared[Clients]):
             print(f"  {name_of(s.cfg, s.set.file)} changed: restart to use it")
             os.flush()
         if len(changed) == 0:
+            if s.cfg.plugins.alone and saved_at > 0 and time.mono_ns() - saved_at > QUIET:
+                s.cfg.plugins.host.update(fn(h) engine.rest(&h))
+                saved_at = 0
             continue
         idle = false
         time.sleep(5)                            # (an editor may still be writing)
@@ -686,3 +703,5 @@ fn watch(s: Site, state: shared[Live], clients: shared[Clients]):
             broadcast(clients, "{\"type\":\"error\",\"message\":" + json.encode(err) + "}")
         else:
             broadcast(clients, update_of(l, moved, ids))
+        part_ways(s.cfg.plugins)
+        saved_at = time.mono_ns()

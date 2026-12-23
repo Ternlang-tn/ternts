@@ -1,0 +1,95 @@
+# Copies of the engine that share a project's files between the cores, when it has many and its plugins are slow
+# (Babel, React Compiler). Only for plugins that do nothing but change files' text: what they make of one is
+# taken not to depend on the others already (host.tn), or its answer couldn't be kept either.
+#
+# A copy's answers are given to the engine they were copied from as if they had been in the cache. That one
+# hears of them when it matters, as it does of the cache's.
+import crypto
+import fs
+import os
+import time
+
+const ASK = "ask"                                # `question`: not known, and this engine isn't to find out
+
+const WORTH = 150000                             # us of plugins' work after which copies are made: that takes some 50 ms
+
+# Should others do it from here on? Makes what they are copied from, the first time. Meanwhile this engine is
+# that copy too: it is there again when it's needed (host.tn, start).
+fn crew(h: mut Host) bool:
+    if h.ice == "" and h.alone and h.spent > WORTH and len(h.vm) > 0 and h.session != "":
+        keep_warm(&h)
+        collect(&h.vm[0])
+        h.ice = frozen(h.vm[0], crypto.sha256("crew"))
+        if h.ice != "":
+            h.vm = []
+    return h.ice != ""
+
+fn copied(h: Host) Host:                         # all but the engine, which it makes itself (hire)
+    c = h
+    c.vm = []
+    c.kept = {}
+    c.new_keys = []
+    c.new_vals = []
+    c.skipped = []
+    c.away = false
+    c.probed = true
+    return c
+
+fn hire(c: mut Host):
+    if len(c.vm) == 0:
+        c.vm = thawed(c.ice, crypto.sha256("crew"))
+        if len(c.vm) > 0:
+            c.vm[0].random = hash_int(str(time.now()) + str(os.getpid()) + str(c.runs)) | 1
+        c.ice = ""
+
+struct News:
+    keys, vals: [str]
+    late: {str: str}
+    files: {str: Known}
+    failed: bool
+
+fn news(c: mut Host) News:                       # what a copy found out since it was last asked
+    n = News(c.new_keys, c.new_vals, c.late, c.files, len(c.vm) == 0)
+    c.new_keys = []
+    c.new_vals = []
+    return n
+
+fn hear_news(h: mut Host, n: News):
+    if n.failed:                                 # (then it does them itself)
+        h.alone = false
+        h.ice = ""
+    for i in 0..len(n.keys):
+        if keep_answer(&h, n.keys[i], n.vals[i]):
+            h.new_keys.push(n.keys[i])
+            h.new_vals.push(n.vals[i])
+    for k, x in n.late:
+        h.late[k] = x
+    for p, k in n.files:
+        if not (p in h.files):
+            h.files[p] = k
+            h.files_new = true
+
+fn from_ice(h: mut Host) bool:
+    if h.ice == "":
+        return false
+    h.vm = thawed(h.ice, crypto.sha256("crew"))
+    return len(h.vm) > 0
+
+fn part_ways(h: mut Host):                       # the files are read
+    if h.ice != "" and (len(h.vm) > 0 or h.on_disk or from_ice(&h)):
+        rest(&h)
+    h.ice = ""
+    h.spent = 0
+
+# Gives the engine's memory back until it's needed: it is on disk by then (snap.tn), and back in some 10 ms. What
+# it heard since it was written there is lost, which only plugins that treat each file by itself don't mind.
+fn rest(h: mut Host):
+    if not h.alone or h.dir == "" or h.session == "" or len(h.vm) == 0:
+        return
+    if not h.on_disk:
+        t = unpack(fs.read(h.dir + "/open/" + h.first + "/" + h.session))
+        if len(t) != 2:
+            return
+        keep_warm(&h)
+        keep_engine(&h, t[0])
+    h.vm = []

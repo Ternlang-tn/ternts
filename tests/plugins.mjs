@@ -1,6 +1,6 @@
 // plugins.mjs: `ternts serve` runs a config's own Vite plugins (engine/): hooks, routes, index.html, settings,
 // and the answers kept on disk, which must be what a fresh run gives after a file changes.
-import fs from 'node:fs'; import net from 'node:net'; import path from 'node:path'; import { spawn } from 'node:child_process';
+import fs from 'node:fs'; import net from 'node:net'; import os from 'node:os'; import path from 'node:path'; import { spawn } from 'node:child_process';
 import { ROOT, tmpdir, Results } from './lib.mjs';
 
 const FILES = {
@@ -71,5 +71,22 @@ export default { plugins: [{ name: 'many', configureServer(s: any) { setTimeout(
   for (let i = 0; i < 4; i++) await session(async (get) => { const text = await code(get); same &&= every.every((x) => text.includes(x)); });
   res.check(`repeat starts leave the plugins asleep (loaded ${times() - first} more times in 4 starts)`, times() === first && first > 0 && same);
   await session(async (get) => { has('a request they do answer wakes them', (await get('/zz', { headers: { 'x-mine': '1' } })).text, ['mine']); });
+  // (a log for each file: what one is changed to goes when a file it came from does, and one log for all would.)
+  // Slow plugins that only change files: copies of the engine share the work, and it is kept even when stopped halfway.
+  const did = path.join(tmp, 'did-'), more = [...'mnopqrst'], how = () => fs.readdirSync(tmp).filter((f) => f.startsWith('did-')).flatMap((f) => fs.readFileSync(path.join(tmp, f), 'utf8').split('\n').filter(Boolean));
+  for (const n of [...names, ...more]) fs.writeFileSync(path.join(dir, `src/${n}.ts`), `export const ${n}: string = "file ${n} ";\n`);
+  fs.writeFileSync(path.join(dir, 'src/main.ts'), names.map((n) => `import { ${n} } from "./${n}";\n`).join('') + `console.log(${names.join(', ')}, () => [${more.map((n) => `import("./${n}")`)}]);\n`);
+  fs.writeFileSync(path.join(dir, 'vite.config.ts'), `import fs from 'node:fs'; let count = 0;
+function* tree(n: number): any { if (n > 0) { const x = { n, s: 'x' + n, kids: [...tree(n - 1), ...tree(n - 1)] }; yield x; for (const k of x.kids) yield k.n || 1; } }
+const slow = { name: 'slow', transform(code: string, id: string) { const n = /\\/(\\w)\\.ts$/.exec(id); if (!n) return; let sum = 0; for (let i = 0; i < 6; i++) for (const x of tree(12)) sum += typeof x === 'number' ? x : x.kids.length;
+  fs.appendFileSync(${JSON.stringify(did)} + n[1], n[1] + ' ' + ++count + '\\n'); return code.replace('file ', 'slowly read ' + sum + ' '); } };
+export default { plugins: [{ name: 'gives', applyToEnvironment: (e: any) => e.name === 'client' && slow }, { name: 'not here', applyToEnvironment: () => false, transform: () => 'wrong' }] };\n`);
+  // (one may be done again: that is how it checks that the kept answers hold)
+  const read = (text, n) => new RegExp(`slowly read \\d{3,} ${n} `).test(text); let whole = '';
+  await session(async (get) => { whole = await code(get); res.check('files changed by copies of the engine', names.every((n) => read(whole, n)) && !whole.includes('wrong')); });
+  const lines = how(), counts = lines.map((l) => l.split(' ')[1]);
+  if (os.cpus().length >= 4) res.check(`more than one of them worked (${lines.length} files)`, new Set(counts).size < counts.length);
+  await session(async (get) => { const text = await code(get); const twice = names.filter((n) => how().filter((l) => l.startsWith(n + ' ')).length > 1);
+    res.check(`stopped before all was read, what was done is kept (done again: ${twice.join(" ") || "none"})`, text === whole && twice.length <= 1); });
   return res;
 }

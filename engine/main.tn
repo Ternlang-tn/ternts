@@ -149,7 +149,9 @@ fn drain(vm: mut Vm) bool:                       # promise callbacks, then timer
             f = vm.jobs[i]
             x = vm.jobs[i + 1]
             i += 2
+            vm.clean = true
             call_fn(&vm, f, UNDEF, [x])
+            d = vm.dollar
             if vm.throwing:
                 return false
             if wants_collect(vm):
@@ -160,7 +162,9 @@ fn drain(vm: mut Vm) bool:                       # promise callbacks, then timer
         vm.jobs = []
         k = atom(&vm, "tick")
         f = get(&vm, d, k)
+        vm.clean = true
         v = call_fn(&vm, f, d, [])
+        d = vm.dollar
         if vm.throwing:
             return false
         if v != TRUE:

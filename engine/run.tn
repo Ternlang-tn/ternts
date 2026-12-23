@@ -56,6 +56,8 @@ fn call_fn(vm: mut Vm, f: int, this: int, args: [int]) int:
     return invoke(&vm, f, this, args, UNDEF)
 
 fn invoke(vm: mut Vm, f0: int, this0: int, args0: [int], target0: int) int:      # target: for `new`
+    clean = vm.clean
+    vm.clean = false
     f = f0
     this = this0
     args = args0
@@ -81,6 +83,7 @@ fn invoke(vm: mut Vm, f0: int, this0: int, args0: [int], target0: int) int:     
     if class_of(vm, f) == C_NATIVE:
         vm.stack[base + 1] = this
         vm.free = base + 2 + n
+        vm.clean = clean
         r = native(&vm, vm_native(vm, f), this, base + 2, n, f, target)
         vm.free = base
         return r
@@ -93,6 +96,7 @@ fn invoke(vm: mut Vm, f0: int, this0: int, args0: [int], target0: int) int:     
         return UNDEF
     vm.stack[base + 1] = this
     if kind & (F_GEN | F_ASYNC) != 0:
+        vm.clean = clean
         r = start_gen(&vm, base, n)
         vm.free = base
         return r
@@ -100,7 +104,10 @@ fn invoke(vm: mut Vm, f0: int, this0: int, args0: [int], target0: int) int:     
     if not push_frame(&vm, 0, 0, 0, base, n, FL_STOP | (FL_NEW if target != UNDEF else 0), target):
         return UNDEF
     first = vm.finfo[id * 8]
+    held = 0 if clean else 1
+    vm.busy += held
     r = run(&vm, first, base + 2)
+    vm.busy -= held
     vm.free = base
     vm.pc = pc
     return r
@@ -145,6 +152,8 @@ fn class_call(vm: mut Vm, f: int):
 # ---------------------------------------------------------------- generators and async functions
 
 fn start_gen(vm: mut Vm, base: int, argc: int) int:
+    clean = vm.clean
+    vm.clean = false
     f = vm.stack[base]
     id = vm.heap[addr(f) + O_DATA]
     if not push_frame(&vm, 0, 0, 0, base, argc, 0, UNDEF):
@@ -181,10 +190,13 @@ fn start_gen(vm: mut Vm, base: int, argc: int) int:
     a = atom(&vm, "%async" if kind & F_GEN == 0 else "%asyncgen")
     w = vm.global
     h = get(&vm, w, a)
+    vm.clean = clean
     return call_fn(&vm, h, UNDEF, [o])           # (prelude.js: a promise, stepping the generator)
 
 # Runs a generator to its next yield. mode: 0 next, 1 throw, 2 return. (done, value); vm.throwing on a throw.
 fn resume(vm: mut Vm, o: int, mode: int, v: int) (bool, int):
+    held = 0 if vm.clean else 1
+    vm.clean = false
     g = vm.heap[addr(o) + O_DATA]
     state = vm.heap[g + 1]
     if state == GS_RUNNING:
@@ -240,7 +252,10 @@ fn resume(vm: mut Vm, o: int, mode: int, v: int) (bool, int):
             vm.sent = 0
             start = -1 - pc if mode == 1 else -1
             vm.error = v if mode == 1 else HOLE
+    vm.busy += held
     r = run(&vm, start, base + 2)
+    vm.busy -= held
+    g = vm.frames[q + 5]                         # (it may have moved)
     vm.free = base
     vm.pc = keep
     left = vm.left
@@ -311,6 +326,8 @@ fn open_iter(vm: mut Vm, r: int, v: int, waits: bool):
         vm.stack[r + 1] = TRUE
 
 fn step_iter(vm: mut Vm, r: int) (bool, int):    # (done, value)
+    clean = vm.clean
+    vm.clean = false
     v = vm.stack[r]
     at = vm.stack[r + 1]
     if at >> 48 == G_INT:
@@ -329,9 +346,11 @@ fn step_iter(vm: mut Vm, r: int) (bool, int):    # (done, value)
         if c == C_ITER:
             return iter_next(&vm, v)
         if c == C_GEN:
+            vm.clean = clean
             done, x = resume(&vm, v, 0, UNDEF)
             return done or vm.throwing, x
     f = get(&vm, v, K_NEXT)
+    vm.clean = clean and not vm.throwing
     x = call_fn(&vm, f, v, [])
     if vm.throwing:
         return true, UNDEF
@@ -742,6 +761,7 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                         elif fk & (F_GEN | F_ASYNC) != 0:
                             vm.free = max(b + 2 + c, fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1])
                             vm.pc = pc
+                            vm.clean = true
                             x = start_gen(&vm, b, c)
                             vm.stack[a] = x
                             fk = -1
@@ -749,6 +769,10 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                             vm.pc = pc
                             if push_frame(&vm, pc, fp, a, b, c, fl, t):
                                 fp = b + 2
+                                if vm.busy == 0 and must_collect(vm):
+                                    collect_from(&vm, max(fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1], fp + c))
+                                    pc = vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8]
+                                    continue
                                 pc = vm.finfo[vm.heap[o + O_DATA] * 8]
                                 continue
                     elif kind == C_NATIVE:
@@ -756,6 +780,7 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                         vm.pc = pc
                         id = vm.heap[o + O_DATA]
                         t = vm.stack[b + 1]
+                        vm.clean = true
                         x = native(&vm, id, t, b + 2, c, v, v if op == OP_NEW else UNDEF)
                         vm.stack[a] = x
                     elif kind == C_BOUND or kind == C_PROXY and vm.heap[o + O_META] & F_CALL != 0:
@@ -763,6 +788,7 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                         vm.pc = pc
                         args = vm.stack[b + 2..b + 2 + c]
                         t = vm.stack[b + 1]
+                        vm.clean = true
                         x = invoke(&vm, v, t, args, v if op == OP_NEW else UNDEF)
                         vm.stack[a] = x
                     else:
@@ -1036,6 +1062,7 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                     not_callable(&vm, pc, v)
                 else:
                     args = items_of(vm, vm.stack[b + 2])
+                    vm.clean = true
                     x = invoke(&vm, v, t, args, v if op == OP_NEWV else UNDEF)
                     vm.stack[a] = x
             OP_SUPER | OP_SUPERV:
@@ -1046,6 +1073,7 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                 if t == UNDEF:
                     t = vm.stack[b]              # (super() in an arrow function)
                 args = items_of(vm, vm.stack[b + 2]) if op == OP_SUPERV else vm.stack[b + 2..b + 2 + c]
+                vm.clean = true
                 x = invoke(&vm, v, UNDEF, args, t)
                 vm.stack[a] = x
             OP_SGET:
@@ -1099,6 +1127,7 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
             OP_NEXTJ | OP_NEXTV:
                 vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
                 vm.pc = pc
+                vm.clean = true
                 done, x = step_iter(&vm, a)
                 vm.stack[b] = x
                 if done:
@@ -1115,6 +1144,7 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                     x = call_fn(&vm, f, v, [])
                     vm.stack[b] = x
                 else:
+                    vm.clean = true
                     done, x = step_iter(&vm, a)
                     vm.stack[b] = x
                     if done:
@@ -1258,13 +1288,16 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                             vm.error = vm.stack[a + 2]
                             vm.throwing = true
                         else:
+                            vm.clean = true
                             done, x = step_iter(&vm, a)
                     elif is_obj(v) and class_of(vm, v) == C_GEN:
                         y = vm.stack[a + 2]
+                        vm.clean = true
                         done, x = resume(&vm, v, mode, y)
                     else:
                         f = get(&vm, v, K_NEXT if mode == 0 else K_THROW if mode == 1 else K_RETURN)
                         y = vm.stack[a + 2]
+                        vm.clean = true
                         r = call_fn(&vm, f, v, [y])
                         if not vm.throwing:
                             d = get(&vm, r, K_DONE)

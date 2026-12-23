@@ -36,6 +36,7 @@ struct Host:
     html: bool                       # they change index.html
     find: bool                       # they have a say in what an import leads to
     make: bool                       # ... and in modules' text
+    alone: bool                      # they only change files' text: each file is its own business, and copies of the engine can share them (crew.tn)
     first: str                       # what names this project's sessions
     session: str                     # names one state of its config, plugins and environment
     kept: {str: [str]}               # the session's answers
@@ -59,6 +60,10 @@ struct Host:
     woken: bool                      # it was a kept one (snap.tn)
     started: int                     # ms the engine took to start, if it did
     hits, runs, replays: int
+    spent: int                       # us the plugins ran since the server began reading (crew.tn)
+    ice: str                         # the engine, for copies of it; "": none are used
+    on_disk: bool                    # this engine, or what it was woken from
+    away: bool                       # only answer what's known: another copy finds out the rest
     err: str                         # why the plugins couldn't start
 
 fn pack(xs: [str]) str:
@@ -113,7 +118,7 @@ fn checkout_of(root: str) str:
 
 fn new_host(root: str, mode: str, command: str, skip: str, hot: str, dir: str) Host:
     r = fs.realpath(root)
-    h = Host(r, checkout_of(r), [mode, command, skip, hot], "automatic react React.createElement React.Fragment", dir, [], "", false, "", false, false, false, false, false, "", "", {}, [], [], {}, {}, [], {}, {}, 0, 0, 0, false, {}, false, {}, {}, {}, {}, 0, false, -1, 0, 0, 0, "")
+    h = Host(r, checkout_of(r), [mode, command, skip, hot], "automatic react React.createElement React.Fragment", dir, [], "", false, "", false, false, false, false, false, false, "", "", {}, [], [], {}, {}, [], {}, {}, 0, 0, 0, false, {}, false, {}, {}, {}, {}, 0, false, -1, 0, 0, 0, 0, "", false, false, "")
     if dir != "":
         t = unpack(fs.read(files_at(h)))
         for i in 0..len(t) / 4:
@@ -196,6 +201,7 @@ fn ask(h: mut Host, op: str, args: [str]) [str]: # ["ok", ...] or ["error", mess
     p = [str_v(&h.vm[0], op)]
     for x in args:
         p.push(str_v(&h.vm[0], x))
+    h.vm[0].clean = true
     call_fn(&h.vm[0], f, d, p)
     if h.vm[0].throwing or not drain(&h.vm[0]):
         report(&h.vm[0])
@@ -220,6 +226,8 @@ fn start(h: mut Host):
     t0 = time.now()
     os.chdir(h.root)
     known = h.session != ""
+    if from_ice(&h):
+        return
     h.woken = wake_engine(&h)
     if h.woken:
         h.vm[0].random = hash_int(str(time.now()) + str(os.getpid())) | 1
@@ -227,6 +235,7 @@ fn start(h: mut Host):
         return
     h.vm = [base_vm(false)]
     h.vm[0].tracing = true
+    h.vm[0].poison = os.env("JS_POISON", "") != ""
     h.vm[0].random = hash_int(str(time.now()) + str(os.getpid())) | 1
     r = ask(&h, "open", [h.root, h.how[0], h.how[1], h.how[2], h.how[3]])
     h.started = int((time.now() - t0) * 1000.0)
@@ -274,6 +283,7 @@ fn told(h: mut Host, t: [str]):                 # what `open` said of them
     h.html = t[5] != ""
     h.find = t[6] != ""
     h.make = t[7] != ""
+    h.alone = len(t) > 8 and t[8] != ""
 
 # A request that may be one of the plugins' own routes: status, headers (JSON) and body (base64), or [] when
 # none of them wants it. Only that is remembered, and only until the engine runs: an answer may change by itself.
@@ -459,7 +469,9 @@ fn run_live(h: mut Host, op: str, a: str, b: str) [str]:
     h.vm[0].clock = []
     h.vm[0].diced = false
     h.runs += 1
+    t0 = time.mono_ns()
     r = ask(&h, op, [a, b, json.encode(h.heads) if op == "request" else h.jsx])
+    h.spent += (time.mono_ns() - t0) / 1000
     if op == "request" and len(r) > 2 and r[1] == "next":
         for n in r[2].split("\n"):
             if n != "":
@@ -519,6 +531,8 @@ fn question(h: mut Host, op: str, a: str, b: str) [str]:
                     h.told[op + a] = call_hash(b, out)
                 h.hits += 1
                 return out
+    if h.away:
+        return [ASK, ASK]
     start(&h)
     if h.err != "":
         return ["error", h.err]

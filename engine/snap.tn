@@ -166,9 +166,7 @@ fn text_at(s: str, at: int, key: str) str:
     return x if not o.bad else ""
 
 fn rest_at(s: str, at: int, key: str) [Vm]:      # all but the big arrays
-    n = new_vm()
-    n.heap = []
-    n.chars = []
+    n = vm_with([], [])
     return [n] if json.decode(text_at(s, at, key), &n) else []
 
 fn thawed(s: str, key: str) [Vm]:                # [] when it isn't one, or not for this key
@@ -313,6 +311,7 @@ fn keep_engine(h: mut Host, seen: str):
     collect(&h.vm[0])
     key = snap_key(&h, seen + extra)
     put_file(snap_file(h), h.session + pack([extra]) + frozen(h.vm[0], key))
+    h.on_disk = true
     d = h.dir + "/engines"
     names = fs.list(d)
     while len(names) > SNAPSHOTS:                # the oldest goes
@@ -350,6 +349,7 @@ fn wake_engine(h: mut Host) bool:                # the one kept for this session
     h.vm = vm.join()
     if not same:
         h.vm = []
+    h.on_disk = len(h.vm) > 0
     if len(h.vm) > 0:
         looked(&h, extra)
     return len(h.vm) > 0

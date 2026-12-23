@@ -10,6 +10,7 @@
 # Weak maps let go of keys nothing else holds; shapes nobody has any more go, and the property caches with them.
 # Arrays, objects and generators give back the room they had to grow.
 import math
+import os
 
 const FIRST = 1048576                # the heap proper; below it are modules' variables, which never move
 const CELL = 0x7FF9                  # the word before a scope's variables: this << 48 | how many
@@ -325,17 +326,37 @@ fn move_inside(vm: mut Vm, g: Live, kind: int, p: int):
 fn wants_collect(vm: Vm) bool:
     return vm.mark == 0 and (vm.top > vm.limit or vm.ctop > vm.climit)
 
+fn must_collect(vm: Vm) bool:                    # the same while a script runs: later, as more is alive then
+    return vm.mark == 0 and (vm.top > vm.limit + (0 if vm.poison else LEAST) or vm.ctop > vm.climit * 2)
+
 # Everything the engine itself holds.
 fn roots(vm: Vm) [int]:
     return [vm.p_object, vm.p_function, vm.p_array, vm.p_string, vm.p_number, vm.p_boolean, vm.p_symbol, vm.p_error, vm.p_regexp, vm.p_map, vm.p_set, vm.p_weakmap, vm.p_weakset, vm.p_promise, vm.p_date, vm.p_gen, vm.p_iter, vm.p_bytes, vm.p_bigint, vm.p_asyncgen, vm.global, vm.dollar]
 
 fn collect(vm: mut Vm):
+    collect_from(&vm, 0)
+
+# The same while scripts run, at a call: `used` slots of the stack are theirs. Then nothing but the stack and the
+# frames may hold an address: no built-in that called back into a script and still has one in hand (vm.busy).
+# What a register held before counts too; it was moved along, so it is at worst something kept too long.
+fn collect_from(vm: mut Vm, used: int):
     words = (vm.top - FIRST) / 64 + 1
     pieces = vm.ctop / 512 + 1
     g = Live([0] * words, [0] * words, [0] * pieces, [0] * pieces, [], [], [])
-    for i in 0..len(vm.stack):                   # nothing is on it, but what was could be taken for something
+    for i in used..len(vm.stack):                # nothing is there, but what was could be taken for something
         vm.stack[i] = UNDEF
-    vm.error = UNDEF
+    if used == 0:
+        vm.error = UNDEF
+    see(vm, &g, vm.error)
+    for i in 0..used:
+        see(vm, &g, vm.stack[i])
+    frames = vm.sp if used > 0 else 0
+    for i in 0..frames:
+        x = vm.frames[i * FR + 5]
+        if vm.frames[i * FR + 4] & FL_GEN == 0:
+            see(vm, &g, x)
+        elif claim(&g, x, GN_REGS + 2 + vm.heap[x + 3]):
+            g.things.push(x << 3 | E_GEN)
     for v in roots(vm):
         see(vm, &g, v)
     for i in 16..vm.places:
@@ -435,6 +456,12 @@ fn collect(vm: mut Vm):
         vm.wide_ic[i] = 0
     vm.const_of = {}
     move_list(&vm, g)
+    vm.error = shifted(vm, g, vm.error)
+    for i in 0..used:
+        vm.stack[i] = shifted(vm, g, vm.stack[i])
+    for i in 0..frames:
+        x = vm.frames[i * FR + 5]
+        vm.frames[i * FR + 5] = shifted(vm, g, x) if vm.frames[i * FR + 4] & FL_GEN == 0 else slid(g, x)
     # slide it all down
     to = FIRST
     for w in 0..words:
@@ -480,7 +507,7 @@ fn collect(vm: mut Vm):
     vm.limit = vm.top + max(LEAST, live * 3 / 4)
     vm.climit = vm.ctop + max(LEAST * 8, vm.ctop * 3 / 4)
     if vm.poison:                                # tests: far more often than it pays
-        vm.limit = vm.top + 1000
+        vm.limit = vm.top + max(1000, os.env("JS_POISON", "").to_int(0))
     vm.collected += 1
 
 fn move_list(vm: mut Vm, g: Live):               # what roots() and collect() began from

@@ -168,6 +168,8 @@ struct Vm:
     limit: int                       # past these it's time to collect
     climit: int
     keep: [int]                      # what the host holds
+    busy: int                        # built-ins halfway through a callback, which may hold addresses: nothing can move
+    clean: bool                      # the call about to be made is from one that holds none
     collected: int
     lits_new: [int]                  # regular expression literals whose program was made since the mark
     cwd: str
@@ -221,7 +223,10 @@ struct Prog:                         # a regular expression
     fixed: bool                      # matches at the text's start or not at all
 
 fn new_vm() Vm:
-    return Vm([0] * 268435456, FIRST, 0, [], 0, [], Mark(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), [], false, [], [], [], 0, 0, false, false, [byte(0)] * 1073741824, 0, [UNDEF] * 1048576, [0] * 262144, 0, [], [], [], [0] * 32768, [], 1, [], [], [-1] * 65536, 0, [], {}, [], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, UNDEF, [], [], [], "", [], [], [], [], [], [], [], 0, false, false, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, [], 0, [-1] * 4096, 0, 0, 0, 0, 0, "", 88172645463325252, [], {}, {}, {}, 0, {}, false, 0, 16, FIRST + LEAST * 2, LEAST * 16, [], 0, [], os.cwd(), false, [], {}, [], false, 0.0, 0.0, 0.0)
+    return vm_with([0] * 268435456, [byte(0)] * 1073741824)
+
+fn vm_with(heap: [int], chars: [byte]) Vm:       # (such big arrays are free only while nothing of their size was given back)
+    return Vm(heap, FIRST, 0, [], 0, [], Mark(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), [], false, [], [], [], 0, 0, false, false, chars, 0, [UNDEF] * 1048576, [0] * 262144, 0, [], [], [], [0] * 32768, [], 1, [], [], [-1] * 65536, 0, [], {}, [], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, UNDEF, [], [], [], "", [], [], [], [], [], [], [], 0, false, false, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, [], 0, [-1] * 4096, 0, 0, 0, 0, 0, "", 88172645463325252, [], {}, {}, {}, 0, {}, false, 0, 16, FIRST + LEAST * 2, LEAST * 16, [], 0, false, 0, [], os.cwd(), false, [], {}, [], false, 0.0, 0.0, 0.0)
 
 # ---------------------------------------------------------------- values
 

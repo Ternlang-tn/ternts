@@ -807,6 +807,8 @@ fn eval_code(vm: mut Vm, code: int, scope: int, env: int, strict: bool, this: in
 fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) int:
     a0 = vm.stack[at] if n > 0 else UNDEF
     a1 = vm.stack[at + 1] if n > 1 else UNDEF
+    direct = vm.clean                            # called by the interpreter, not by another built-in
+    vm.clean = false
     match id:
         # ------------------------------------------------ Object
         N_OBJECT:  # Object 1
@@ -949,9 +951,11 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
         # ------------------------------------------------ Function
         N_CALL:  # Function.prototype.call 1
             args = vm.stack[at + 1..at + n] if n > 1 else []
+            vm.clean = direct
             return call_fn(&vm, this, a0, args)
         N_APPLY:  # Function.prototype.apply 2
             args = list_like(&vm, a1)
+            vm.clean = direct and not vm.throwing
             return call_fn(&vm, this, a0, args)
         N_BIND:  # Function.prototype.bind 1
             if not is_callable(vm, this):
@@ -1221,6 +1225,7 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             if not is_obj(this) or class_of(vm, this) != C_GEN:
                 type_error(&vm, "next method called on incompatible receiver")
                 return UNDEF
+            vm.clean = direct
             done, v = resume(&vm, this, 0 if id == N_GNEXT else 1 if id == N_GTHROW else 2, a0)
             return iter_result(&vm, done, v) if not vm.throwing else UNDEF
         N_WAITS:  # $.waits 0

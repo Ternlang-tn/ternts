@@ -23,9 +23,12 @@ struct Plugins:
     settings: str
     hot: bool                                    # they make their own hot updates: this isn't React
     host: shared[engine.Host]
+    alone: bool                                  # copies of the engine may share the files (engine/crew.tn)
+    crew: [shared[engine.Host]]
+    free: chan[int]                              # which of them have nothing to do
 
 fn no_plugins() Plugins:
-    return Plugins(false, false, false, false, false, false, "", false, task.shared(engine.new_host("/", "development", "serve", "", "", "")))
+    return Plugins(false, false, false, false, false, false, "", false, task.shared(engine.new_host("/", "development", "serve", "", "", "")), false, [], task.channel(CREW))
 
 # What's built in, by the names the plugins go by.
 const SKIP = "^(vite:react-refresh|vite:react-jsx|tanstack-router.*|tanstack:.*|unplugin-router.*|unplugin-tanstack.*|vite:react-virtual-preamble|vite:react-swc.*|@tailwindcss/.*|vite-tsconfig-paths|vite-plugin-svgr|vite-plugin-pwa.*|vite-plugin-checker|vite-plugin-ejs|vite-plugin-html.*|vite:html|vite:minify-html|vite:simple-html.*|vite-plugin-sitemap|vite-plugin-full-reload|vite-bundle-analyzer|vite:imagemin|vite:singlefile|vite:react:.*|@vitejs/plugin-react.*|vite-plugin-inspect|vite:legacy.*|sitemap|visualizer|sentry.*|vite-plugin-dts.*|vite:dts|vite:compression)$"
@@ -36,7 +39,7 @@ fn start_plugins(root: str, o: ts.Opts, unknown: [str], plain_react: bool, notes
         return no_plugins()
     host = engine.new_host(root, "development", "serve", SKIP, "hot plain" if plain_react else "hot", engine.cache_dir())
     host.jsx = ("preserve" if o.jsx == ts.JSX_PRESERVE else "classic" if o.jsx == ts.JSX_REACT else "automatic") + f" {o.jsx_source} {o.jsx_factory} {o.jsx_frag}"
-    p = Plugins(false, false, false, false, false, false, "", false, task.shared(host))
+    p = Plugins(false, false, false, false, false, false, "", false, task.shared(host), false, [], task.channel(CREW))
     err = p.host.update(fn(h) engine.prepare(&h))
     if err != "":
         notes.extend(unknown)
@@ -51,6 +54,11 @@ fn start_plugins(root: str, o: ts.Opts, unknown: [str], plain_react: bool, notes
         p.late_routes = h.late_routes
         p.html = h.html
         p.settings = h.settings
+        if h.alone and h.make:
+            p.alone = true
+            for i in 0..max(1, min(CREW, os.cpu_count() - 2)):
+                p.crew.push(task.shared(engine.copied(engine.new_host("/", "development", "serve", "", "", ""))))
+                p.free.send(i)
         if not (p.on or p.routes or p.late_routes or p.html):
             p.host = task.shared(engine.new_host("/", "development", "serve", "", "", ""))    # nothing left for them to do
     return p
@@ -167,7 +175,46 @@ struct Plugged:
 
 # A file's source after the plugins' load and transform.
 fn plugged(p: Plugins, path: str) Plugged:
-    return p.host.update(fn(h) both(&h, path))   # (nothing asked in between: what a virtual module may depend on)
+    if not p.alone:
+        return p.host.update(fn(h) both(&h, path))   # (nothing asked in between: what a virtual module may depend on)
+    r, base = p.host.update(fn(h) known_or_done(&h, path))
+    if len(base) == 0:
+        return r
+    i = p.free.recv()
+    news = p.crew[i].update(fn(c) crew_member(&c, base[0], path))
+    p.free.send(i)
+    return p.host.update(fn(h) heard_of(&h, news, path))
+
+const CREW = 4                                   # copies of the engine, each with some of the files; more memory otherwise
+
+# A file's source if it's known, or found out here; or what a copy of the engine that does it starts from.
+fn known_or_done(h: mut engine.Host, path: str) (Plugged, [engine.Host]):
+    if not engine.crew(&h):
+        return both(&h, path), []
+    h.away = true
+    r = both(&h, path)
+    h.away = false
+    if r.err != engine.ASK:
+        return r, []
+    return r, [engine.copied(h)]
+
+fn crew_member(c: mut engine.Host, base: engine.Host, path: str) engine.News:
+    if len(c.vm) == 0:
+        c = base
+        engine.hire(&c)
+    if len(c.vm) > 0:
+        _ = both(&c, path)
+    return engine.news(&c)
+
+fn heard_of(h: mut engine.Host, n: engine.News, path: str) Plugged:
+    engine.hear_news(&h, n)
+    return both(&h, path)                        # (one that couldn't be kept is found out again here)
+
+fn part_ways(p: Plugins):                        # the files are read: the copies' memory is given back
+    if p.alone:
+        p.host.update(fn(h) engine.part_ways(&h))
+        for c in p.crew:
+            c.set(engine.copied(p.host.get()))
 
 fn both(h: mut engine.Host, path: str) Plugged:
     id = path[1..] if is_plugged(path) else path
