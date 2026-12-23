@@ -106,6 +106,19 @@ export async function runWatch({ bin }) {
     res.check('... and again after another file is saved', /c\.ts:1/.test(log), () => log);
     await step('... until it is fixed', () => put('src/c.ts', 'export const c = 5;\n'));
     await step('tsconfig.json: a file no longer excluded', () => put('tsconfig.json', TSCONFIG.replace('**/*.skip.ts', 'nothing')));
+    // a directory linked from outside: macOS reports no events for it, so the watcher has to notice
+    // that, and polls from then on (the steps after it run that way there)
+    fs.mkdirSync(path.join(tmp, 'outside'));
+    fs.writeFileSync(path.join(tmp, 'outside/o.ts'), 'export const o = 1;\n');
+    await step('a linked directory', () => fs.symlinkSync(path.join(tmp, 'outside'), at('src/linked')));
+    for (const n of [2, 3]) {
+      await step(`... a file in it is saved (${n})`, () => fs.writeFileSync(path.join(tmp, 'outside/o.ts'), `export const o = ${n};\n`));
+      await sleep(1100);
+    }
+    await step('... a file is added to it', () => fs.writeFileSync(path.join(tmp, 'outside/p.ts'), 'export const p = 1;\n'));
+    await step('... then a save elsewhere', () => put('src/c.ts', 'export const c = 6;\n'));
+    await step('... and a new file', () => put('src/after/q.ts', 'export const q = 1;\n'));
+    await step('... and a config change', () => put('tsconfig.json', TSCONFIG));
     res.check('still running', p.exitCode === null, () => log);
     p.kill('SIGTERM');
     await sleep(100);

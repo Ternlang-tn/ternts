@@ -1,0 +1,49 @@
+# Linux: inotify, which watches one directory at a time (see events_macos.tn).
+import time
+
+extern "sys/inotify.h":
+    fn inotify_init1(flags: int) int
+    fn inotify_add_watch(fd: int, path: str, mask: int) int
+
+extern "unistd.h":
+    fn read_events(fd: int, buf: mut [byte], n: int) int = "read"
+    fn close_fd(fd: int) int = "close"
+
+const NONBLOCK_CLOEXEC = 0x80800
+# written, attributes (touch), closed after writing, moved out and in, created, deleted
+const MASK = 0x02 | 0x04 | 0x08 | 0x40 | 0x80 | 0x100 | 0x200
+
+struct Events:
+    on: bool                     # false: there are no events here, so poll
+    fd: int
+    buf: [byte]
+
+fn open(root: str) Events:
+    fd = inotify_init1(NONBLOCK_CLOEXEC)
+    return Events(fd >= 0, fd, [byte(0)] * 65536)
+
+# A directory below the root. Past the system's limit (fs.inotify.max_user_watches) it polls.
+fn add(e: mut Events, dir: str):
+    if e.on and inotify_add_watch(e.fd, dir, MASK) < 0:
+        close(&e)
+
+# Waits for an event, at most `ms`: whether there was one.
+fn wait(e: mut Events, ms: int) bool:
+    until = time.mono_ns() + ms * 1000000
+    while true:
+        heard = false
+        while read_events(e.fd, &e.buf, len(e.buf)) > 0:
+            heard = true
+        if heard:
+            return true
+        left = (until - time.mono_ns()) / 1000000
+        if left <= 0:
+            return false
+        time.sleep(min(10, left))
+    return false
+
+fn close(e: mut Events):
+    if e.fd >= 0:
+        close_fd(e.fd)
+    e.on = false
+    e.fd = -1

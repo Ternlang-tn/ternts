@@ -1,0 +1,82 @@
+# "Something below this directory changed", from the system, so waiting for a save costs nothing.
+# It says when to look, not what changed: watcher.tn finds that by modification time, and goes
+# back to polling where events don't work. One file per system, all with the same functions.
+# macOS: FSEvents, which watches a whole tree.
+import fs
+
+extern link "-framework CoreServices":
+    fn dlopen(path: ptr, flags: int) ptr
+    fn dlsym(lib: ptr, name: str) ptr
+    fn FSEventStreamCreate(alloc: ptr, heard: ptr, context: ptr, paths: ptr, since: int, latency: float, flags: int) ptr
+    fn FSEventStreamScheduleWithRunLoop(s: ptr, loop: ptr, mode: ptr)
+    fn FSEventStreamUnscheduleFromRunLoop(s: ptr, loop: ptr, mode: ptr)
+    fn FSEventStreamStart(s: ptr) bool
+    fn FSEventStreamStop(s: ptr)
+    fn FSEventStreamInvalidate(s: ptr)
+    fn FSEventStreamRelease(s: ptr)
+    fn CFRunLoopGetCurrent() ptr
+    fn CFRunLoopRunInMode(mode: ptr, seconds: float, once: bool) int
+    fn CFStringCreateWithCString(alloc: ptr, s: str, encoding: int) ptr
+    fn CFArrayCreateMutable(alloc: ptr, n: int, callbacks: ptr) ptr
+    fn CFArrayAppendValue(a: ptr, v: ptr)
+    fn CFRelease(x: ptr)
+
+const UTF8 = 0x08000100
+const SINCE_NOW = -1
+const NO_DEFER = 0x02            # the first event at once
+const FILE_EVENTS = 0x10
+const HANDLED = 4                # CFRunLoopRunInMode: an event came
+const TIMED_OUT = 3
+
+struct Events:
+    on: bool                     # false: there are no events here, so poll
+    stream: ptr
+    loop: ptr                    # the run loop (a thread's own) the stream is scheduled on
+    mode: ptr
+
+fn open(root: str) Events:
+    e = Events(false, null, null, null)
+    path = fs.realpath(root)
+    if path == "":
+        return e
+    p = CFStringCreateWithCString(null, path, UTF8)
+    if p.is_null():
+        return e
+    paths = CFArrayCreateMutable(null, 0, null)
+    CFArrayAppendValue(paths, p)
+    # FSEvents insists on a function to call. The run loop waking up says enough, so it gets
+    # one of the system's that does nothing here (getpid).
+    e.stream = FSEventStreamCreate(null, dlsym(dlopen(null, 1), "getpid"), null, paths, SINCE_NOW, 0.0, NO_DEFER | FILE_EVENTS)
+    CFRelease(paths)             # (p isn't released: the array has no callbacks that retain it)
+    if e.stream.is_null():
+        return e
+    e.mode = CFStringCreateWithCString(null, "kCFRunLoopDefaultMode", UTF8)
+    e.loop = CFRunLoopGetCurrent()
+    FSEventStreamScheduleWithRunLoop(e.stream, e.loop, e.mode)
+    e.on = FSEventStreamStart(e.stream)
+    return e
+
+# A directory below the root (one made later, too); only Linux needs to be told.
+fn add(e: mut Events, dir: str):
+    pass
+
+# Waits for an event, at most `ms`: whether there was one.
+fn wait(e: mut Events, ms: int) bool:
+    now = CFRunLoopGetCurrent()
+    if now != e.loop:            # (this task moved to another thread)
+        FSEventStreamScheduleWithRunLoop(e.stream, now, e.mode)
+        FSEventStreamUnscheduleFromRunLoop(e.stream, e.loop, e.mode)
+        e.loop = now
+    r = CFRunLoopRunInMode(e.mode, float(ms) / 1000.0, true)
+    if r != HANDLED and r != TIMED_OUT:
+        e.on = false             # nothing to wait for: it returned at once
+    return r == HANDLED
+
+fn close(e: mut Events):
+    if not e.stream.is_null():
+        if e.on:
+            FSEventStreamStop(e.stream)
+        FSEventStreamInvalidate(e.stream)
+        FSEventStreamRelease(e.stream)
+        CFRelease(e.mode)
+    e = Events(false, null, null, null)

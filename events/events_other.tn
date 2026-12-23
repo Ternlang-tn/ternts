@@ -1,0 +1,15 @@
+# Systems without events here yet (Windows, wasm): watcher.tn polls (see events_macos.tn).
+struct Events:
+    on: bool
+
+fn open(root: str) Events:
+    return Events(false)
+
+fn add(e: mut Events, dir: str):
+    pass
+
+fn wait(e: mut Events, ms: int) bool:
+    return false
+
+fn close(e: mut Events):
+    pass

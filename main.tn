@@ -165,6 +165,7 @@ fn rebuild(w: mut watcher.Watcher, s: mut session.Session, c: watcher.Change) in
         return session.update(&s, c.files, c.added, c.removed)
     watcher.hold_still(&w)                   # an install in progress
     at = w.last_change
+    watcher.stop(&w)
     w = watcher.start(s.src, session.config_files(s.src))
     w.last_change = at
     s = session.open(s.src, s.out, s.o, s.no_spec)

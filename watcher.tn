@@ -1,10 +1,13 @@
-# Notices saves by looking at modification times, in Tern alone (no system events), so it is the
-# same everywhere. Looking at every file of a big project takes ~10 ms, so the work is spread out:
+# Notices saves. Where the system reports changes (events/), it sleeps until there is one, then
+# looks at modification times to see what changed. Elsewhere, and where the events turn out not to
+# come (some network and container mounts), it polls: looking at every file of a big project takes
+# ~10 ms, so that work is spread out:
 #   every 10 ms     the files changed lately (people and agents edit the same ones again)
 #   often           the directories (a file added, removed, or saved by renaming over the old one,
 #                   as many editors and agents do) and the WARM files changed last before the start
 #   in slices       every file, each round taking SHARE times what it costs
 # For a minute after a change, while someone is at work, it looks more often.
+import events
 import fs
 import time
 
@@ -14,6 +17,11 @@ const BUSY_SHARE = 10            # ... and while there are changes
 const BUSY_DIR_SHARE = 12
 const BUSY_NS = 60_000_000_000
 const RECENT = 32
+# with events:
+const EVENT_SHARE = 1000         # a slow round of the files all the same, for changes events miss
+const CONFIG_NS = 1_000_000_000  # how often to look at the config files (they're all over the disk)
+const HOT_NS = 10_000_000_000    # after a change, the recent files are looked at every 10 ms
+const LATE_NS = 1_000_000_000    # an event this much later than its change isn't coming
 const WARM = 256
 
 struct Stamp:
@@ -41,6 +49,10 @@ struct Watcher:
     last: int                    # when the last slice was, and the last look at the directories
     last_dirs: int
     last_change: int
+    ev: events.Events
+    owed: bool                   # there was an event: look at everything
+    missed: int                  # when a change was found that no event had told of (0: none)
+    last_config: int
 
 struct Change:
     files: [str]
@@ -66,7 +78,7 @@ fn is_source(f: str) bool:
 
 # Call it before the build that reads the files, so a save during the build is noticed after it.
 fn start(src: str, config: [str]) Watcher:
-    w = Watcher(src, [], [], {}, [], [], {}, [], [], [], [], [], 0, 4000, 0, 0, 0, time.mono_ns(), time.mono_ns(), 0)
+    w = Watcher(src, [], [], {}, [], [], {}, [], [], [], [], [], 0, 4000, 0, 0, 0, time.mono_ns(), time.mono_ns(), 0, events.open(src), false, 0, time.mono_ns())
     c = nothing()
     add_dir(&w, src, &c)
     at = w.stamps
@@ -76,12 +88,16 @@ fn start(src: str, config: [str]) Watcher:
     also(&w, config)
     return w
 
+fn stop(w: mut Watcher):
+    events.close(&w.ev)
+
 fn also(w: mut Watcher, config: [str]):
     for c in config:
         w.config.push(c)
         w.config_stamps.push(stamp(c))
 
 fn add_dir(w: mut Watcher, dir: str, c: mut Change):
+    events.add(&w.ev, dir)                   # (first, so nothing made meanwhile is missed)
     d = len(w.dirs)
     if dir in w.dir_index:
         d = w.dir_index[dir]                 # (it was removed, and is back)
@@ -117,6 +133,47 @@ fn below(dir: str, n: str) str:
 
 # Waits for the next change, at most `ms`.
 fn wait(w: mut Watcher, ms: int) Change:
+    if w.ev.on:
+        return wait_event(&w, ms)
+    return poll(&w, ms)
+
+fn wait_event(w: mut Watcher, ms: int) Change:
+    until = time.mono_ns() + ms * 1000000
+    c = nothing()
+    while w.ev.on:
+        now = time.mono_ns()
+        hot = w.last_change > 0 and now - w.last_change < HOT_NS
+        left = max(1, (until - now) / 1000000)
+        if not w.owed and events.wait(&w.ev, min(10, left) if hot else left):
+            w.owed = true
+            w.missed = 0
+        now = time.mono_ns()
+        lately = w.recent
+        for k in lately:
+            look(&w, k, &c)
+        if w.owed and not any(c):
+            w.owed = false                   # (anything from here on is another event)
+            look_at_all(&w, &c)
+        elif not any(c):
+            look_at_some(&w, &c, now, EVENT_SHARE)
+            if any(c) and w.missed == 0:
+                w.missed = now
+        if now - w.last_config > CONFIG_NS:
+            look_at_config(&w, &c)
+            w.last_config = now
+        if w.missed > 0 and now - w.missed > LATE_NS:
+            events.close(&w.ev)              # they don't come here
+        if any(c) or c.config or c.dirs:
+            if not w.owed and any(c):
+                w.owed = true                # its event may be for more files than this one
+            settle(&w, &c)
+            w.last_change = now
+            return c
+        if now >= until:
+            return c
+    return c
+
+fn poll(w: mut Watcher, ms: int) Change:
     until = time.mono_ns() + ms * 1000000
     c = nothing()
     while true:
@@ -132,25 +189,14 @@ fn wait(w: mut Watcher, ms: int) Change:
             look(&w, k, &c)
         if now - w.last_dirs >= w.dir_ns * dir_share:
             look_at_dirs(&w, &c)
+            look_at_config(&w, &c)
             warm = w.warm
             for k in warm:
                 look(&w, k, &c)
             w.last_dirs = now
             w.dir_ns = time.mono_ns() - now
         if len(c.files) == 0:
-            n = min(len(w.files), (now - w.last) / (w.file_ns * share) + 1)
-            t = time.mono_ns()
-            for i in 0..n:
-                k = w.at
-                w.at = (k + 1) % len(w.files)
-                look(&w, k, &c)
-            w.looks += n
-            w.looks_ns += time.mono_ns() - t
-            if w.looks >= 500:
-                w.file_ns = max(500, w.looks_ns / w.looks)
-                w.looks = 0
-                w.looks_ns = 0
-        w.last = now
+            look_at_some(&w, &c, now, share)
         if any(c) or c.config or c.dirs:
             settle(&w, &c)
             w.last_change = now
@@ -159,12 +205,45 @@ fn wait(w: mut Watcher, ms: int) Change:
             return c
     return c
 
+# The next slice of the files: as many as a round that takes `share` times its cost allows.
+fn look_at_some(w: mut Watcher, c: mut Change, now: int, share: int):
+    n = min(len(w.files), (now - w.last) / (w.file_ns * share))
+    if n <= 0:
+        return                               # (w.last stays: the time adds up)
+    w.last = now
+    t = time.mono_ns()
+    for i in 0..n:
+        k = w.at
+        w.at = (k + 1) % len(w.files)
+        look(&w, k, &c)
+    w.looks += n
+    w.looks_ns += time.mono_ns() - t
+    if w.looks >= 500:
+        w.file_ns = max(500, w.looks_ns / w.looks)
+        w.looks = 0
+        w.looks_ns = 0
+
+# The directories first: a file added, removed or renamed over shows there, and is returned at
+# once (owed: the rest is still to look at). Else every file, on all cores.
+fn look_at_all(w: mut Watcher, c: mut Change):
+    look_at_dirs(&w, &c)
+    if any(c):
+        w.owed = true
+        return
+    files = w.files
+    was = w.stamps
+    moved = [0] * len(files)
+    parallel for k in 0..len(files):
+        moved[k] = 1 if stamp(files[k]) != was[k] else 0
+    for k in 0..len(files):
+        if moved[k] == 1:
+            look(&w, k, &c)
+
 # Everything, now.
 fn sweep(w: mut Watcher) Change:
     c = nothing()
-    look_at_dirs(&w, &c)
-    for k in 0..len(w.files):
-        look(&w, k, &c)
+    look_at_all(&w, &c)
+    look_at_config(&w, &c)
     if any(c):
         settle(&w, &c)
     return c
@@ -206,6 +285,8 @@ fn look_at_dirs(w: mut Watcher, c: mut Change):
                 add_file(&w, d, path, &c)
             elif (not (path in w.dir_index) or w.dir_stamps[w.dir_index[path]].size < 0) and fs.stat(path).is_dir:
                 add_dir(&w, path, &c)
+
+fn look_at_config(w: mut Watcher, c: mut Change):
     for k in 0..len(w.config):
         s = stamp(w.config[k])
         if s != w.config_stamps[k]:
