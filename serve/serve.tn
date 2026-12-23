@@ -215,8 +215,6 @@ fn load_site(root: str, opt: Options, settings: Settings) Site:
         early = Config(root, o, res, set.svg_all, set.scss_head, "", runtime_dir(), plugins, no_keep())
         first = first_files(root, settings) if not is_known(root, engine.cache_dir()) else none
         reading = task.spawn(fn() read_ahead(early, first, stop))
-        if len(first) > 0:
-            time.sleep(1)                        # (a task starts when this one first waits, not before)
         plugins = start_plugins(root, o, unknown, set.plain_react, &set.notes)
         stop.store(1)
         ahead = reading.join()
