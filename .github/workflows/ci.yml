@@ -1,4 +1,6 @@
-# ternts CI: the test suite (harness/test.sh) on macOS and Linux.
+# ternts CI: the test suite (harness/test.sh). Linux on every push (Windows has windows.yml);
+# macOS too once a day, on pull requests and by hand: GitHub often has no Mac free for 15 minutes,
+# and then fails the run without having started it.
 #
 # Tern isn't public yet: it's cloned from the private Ternlang-tn/tern with a read-only deploy
 # key (secret TERN_DEPLOY_KEY) and built by its ./install.sh, which starts from
@@ -8,13 +10,19 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, ubuntu-24.04]
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-24.04"]' || '["macos-15", "ubuntu-24.04"]') }}
     runs-on: ${{ matrix.os }}
     env:
       TERN_DEPLOY_KEY: ${{ secrets.TERN_DEPLOY_KEY }}
@@ -45,7 +53,7 @@ jobs:
       - name: Tests (fixtures vs tsc, wasm engine, whole-program builds, CLI)
         run: harness/test.sh --build-wasm
       - name: Corpus (NestJS, pinned; every option set)
-        if: github.event_name == 'push'
+        if: github.event_name != 'pull_request'
         run: |
           bench/setup.sh
           harness/test.sh fixtures --corpus
