@@ -66,6 +66,6 @@ export async function runKeep({ bin }, seed = 1, steps = 0) {
     const off = [...new Set([...Object.keys(got), ...Object.keys(want)])].filter((p) => got[p] !== want[p]);
     const bad = off.length > 0 || want.failed || !want['/@b/0']; res.check(`after ${done.at(-1)}${bad ? `: ${off.join(' ')} ${JSON.stringify(want).slice(0, 300)} got ${JSON.stringify(got[off[0]])?.slice(0, 600)}` : ''}`, !bad); if (bad) { if (steps) { console.log(done.slice(-6).join('\n')); break; } }
   }
-  res.check('it had something to go by', used > 0); if (!steps) res.check('the plugin was seen at work', plugged); return res;
+  res.check('it had something to go by', used > 0); if (!steps) res.check(process.platform === 'win32' ? 'no plugin ran (Windows is served without them)' : 'the plugin was seen at work', plugged === (process.platform !== 'win32')); return res;
 }
 if (process.argv[1] === import.meta.filename) { const r = await runKeep({ bin: path.resolve(process.argv[2]) }, Number(process.argv[3] || 1), Number(process.argv[4] || 0)); console.log(`seed ${process.argv[3] || 1}: ${r.passed} passed, ${r.failed.length} failed`); process.exit(r.failed.length ? 1 : 0); }
