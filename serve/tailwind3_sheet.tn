@@ -104,7 +104,7 @@ fn outside3(dir: str, globs: [str]) [str]:
     for g in globs:
         if g.starts_with("!") or g.find("node_modules") < 0 and not g.starts_with("../"):
             continue
-        out.push(g if g.starts_with("/") else tsconfig.join_path(dir, g))
+        out.push(g if tsconfig.is_abs(g) else tsconfig.join_path(dir, g))
     return out
 
 fn safe3(w: World3, x: V, given: mut [str]):

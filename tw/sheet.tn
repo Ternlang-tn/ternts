@@ -201,7 +201,7 @@ fn imports(s: mut Sheet, nodes: [Node], file: str, root: str, find: fn(str, str)
         ref = n.name.starts_with("@reference ")
         if n.kind == LINE and (n.name.starts_with("@source \"") or n.name.starts_with("@source '")):
             p = n.name[9..len(n.name) - 1]
-            out.push(Node(LINE, "@source \"" + (p if p.starts_with("/") else tsconfig.join_path(tsconfig.dir_of(file), p)) + "\"", "", []))
+            out.push(Node(LINE, "@source \"" + (p if tsconfig.is_abs(p) else tsconfig.join_path(tsconfig.dir_of(file), p)) + "\"", "", []))
             continue
         if (n.name.starts_with("@plugin ") or n.name.starts_with("@config ")) and len(n.name) > 10 and n.name.byte(9) == 46:
             out.push(Node(n.kind, n.name[..9] + tsconfig.join_path(tsconfig.dir_of(file), n.name[9..len(n.name) - 1]) + "\"", "", n.kids))

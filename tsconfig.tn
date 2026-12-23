@@ -2,6 +2,7 @@
 import fs
 import json
 import os
+import path
 import ts
 
 struct Config:
@@ -237,7 +238,7 @@ fn load_raw(path: str, depth: int) Raw:
 
 # "./base" / "../tsconfig.json" / "@tsconfig/node20/tsconfig.json" / "@scope/pkg" -> a file, or "".
 fn resolve_extends(dir: str, name: str) str:
-    if name.starts_with("./") or name.starts_with("../") or name.starts_with("/"):
+    if name.starts_with("./") or name.starts_with("../") or path.is_abs(name):
         p = join_path(dir, name)
         if fs.exists(p) and not fs.stat(p).is_dir:
             return p
@@ -359,32 +360,32 @@ fn apply(c: mut Config, r: Raw):
     if opt_bool(r, "inlineSourceMap", false):
         c.warnings.push("inlineSourceMap: not supported; use sourceMap")
 
-# Is `path` (absolute) one of the project's sources?
-fn included(c: Config, path: str) bool:
+# Is `file` (absolute) one of the project's sources?
+fn included(c: Config, file: str) bool:
     for f in c.files:
-        if f == path:
+        if f == file:
             return true
     ok = false
     for pat in c.include:
-        if matches(pat, path):
+        if matches(pat, file):
             ok = true
             break
     if not ok:
         return false
     for pat in c.exclude:
-        if matches(pat, path):
+        if matches(pat, file):
             return false
     return true
 
 # tsc's include/exclude patterns; one without wildcards matches a directory and all below it.
-fn matches(pat: str, path: str) bool:
+fn matches(pat: str, file: str) bool:
     if not pat.contains("*") and not pat.contains("?"):
-        return path == pat or path.starts_with(pat + "/")
+        return file == pat or file.starts_with(pat + "/")
     last = pat
     k = pat.find("/**/")
     if pat.ends_with("/**"):
-        return path.starts_with(pat[..len(pat) - 3] + "/")
-    return glob(pat, 0, path, 0)
+        return file.starts_with(pat[..len(pat) - 3] + "/")
+    return glob(pat, 0, file, 0)
 
 fn glob(p: str, i: int, s: str, j: int) bool:
     if i == len(p):
@@ -468,18 +469,24 @@ fn strip_jsonc(s: str) str:
             i += 1
     return out + s[start..]
 
+fn is_abs(p: str) bool:
+    return path.is_abs(p)
+
 fn absolute(p: str) str:
-    if p.starts_with("/"):
+    if path.is_abs(p):
         return normalize(p)
     return normalize(os.cwd() + "/" + p)
 
 fn join_path(dir: str, p: str) str:
-    if p.starts_with("/"):
+    if path.is_abs(p):
         return normalize(p)
     return normalize(dir + "/" + p)
 
-# Removes "." and "a/.." segments and trailing slashes.
+# Removes "." and "a/.." segments and trailing slashes. (Windows: "C:/a", or "C:\\a", is as
+# absolute as "/a"; dir_of goes "C:/a", "C:", "/", so what walks up ends at "/" everywhere.)
 fn normalize(p: str) str:
+    if os.name() == "windows" and (p.contains("\\") or p.find(":") == 1 or p.starts_with("//")):
+        return path.clean(p)
     parts: [str] = []
     for seg in p.split("/"):
         if seg == "" or seg == ".":

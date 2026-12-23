@@ -1,0 +1,59 @@
+# ternts.exe on Windows: cross-built on Linux with llvm-mingw, then the test suites on Windows.
+# (Tern comes from its private repository, as in ci.yml.)
+name: windows
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'bench/**']
+  workflow_dispatch:
+concurrency:
+  group: windows
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      TERN_DEPLOY_KEY: ${{ secrets.TERN_DEPLOY_KEY }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Tern
+        run: |
+          mkdir -p ~/.ssh && printf "%s\n" "$TERN_DEPLOY_KEY" > ~/.ssh/tern && chmod 600 ~/.ssh/tern
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/tern -o StrictHostKeyChecking=accept-new" git clone --depth 1 git@github.com:Ternlang-tn/tern.git "$RUNNER_TEMP/tern"
+          "$RUNNER_TEMP/tern/install.sh" "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: llvm-mingw
+        run: |
+          mkdir "$RUNNER_TEMP/mingw"
+          curl -fsSL https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz | tar xJ -C "$RUNNER_TEMP/mingw" --strip-components 1
+          echo "LLVM_MINGW_PATH=$RUNNER_TEMP/mingw" >> "$GITHUB_ENV"
+      - run: tern build main.tn --target windows -o ternts.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ternts-win32-x64
+          path: ternts.exe
+          retention-days: 7
+  test:
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.symlinks true
+        shell: bash
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: harness/package-lock.json
+      - uses: actions/download-artifact@v4
+        with:
+          name: ternts-win32-x64
+      - run: cd harness && npm ci
+        shell: bash
+      - name: Tests
+        shell: bash
+        run: TERNTS_BIN="$PWD/ternts.exe" node tests/run.mjs fixtures project watch cli nest

@@ -63,7 +63,7 @@ fn js4(c: Config, path: str, list: [tw.Js], th: tw.Theme, words: [str], paths: [
             args: [V] = []
             if len(s.opts) > 0:
                 args.push(options4(s.opts))
-            p = V.VCall(file if file != "" and s.spec.starts_with("/") else s.spec, "default", args)
+            p = V.VCall(file if file != "" and tsconfig.is_abs(s.spec) else s.spec, "default", args)
             add_source(&t, c, len(t.evals) - 1, V.VObj(["plugins"], [V.VArr([p])]), true)
         refs = refs and s.ref
     v, e = eval_file(dir + "/stubs/config.full.js", dir, [])
@@ -101,7 +101,7 @@ fn js4(c: Config, path: str, list: [tw.Js], th: tw.Theme, words: [str], paths: [
     return j.x
 
 fn module_file4(c: Config, path: str, spec: str) str:
-    if spec.starts_with("/"):
+    if tsconfig.is_abs(spec):
         f = file_at(spec, true)
         return real(f) if f != "" else ""
     f = resolve(c.res, spec, tsconfig.dir_of(path), false)

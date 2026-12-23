@@ -30,11 +30,11 @@ fn tailwind(c: Config, path: str, src: str, classes: [str]) tw.Out:
 
 fn sheet_at(c: Config, given: str, dir: str) str:
     spec, changed = aliased(c.res.aliases, given)
-    p = spec if spec.starts_with("/") else tsconfig.join_path(dir, spec)
+    p = spec if tsconfig.is_abs(spec) else tsconfig.join_path(dir, spec)
     for e in ["", ".css"]:
         if is_file(p + e):
             return real(p + e)
-    return "" if spec.starts_with(".") or spec.starts_with("/") else package_css(c.res, spec, dir)
+    return "" if spec.starts_with(".") or tsconfig.is_abs(spec) else package_css(c.res, spec, dir)
 
 # What a stylesheet is made from besides itself: its imports, and where @source looks.
 fn sheet_files(out: tw.Out) [str]:

@@ -58,6 +58,8 @@ fn lookup(r: Resolver, name: str, dir: str, esm: bool) str:
             if f != "":
                 return f
         return ""
+    if tsconfig.is_abs(spec):                      # (Windows: "C:/...")
+        return file_at(tsconfig.normalize(spec), esm)
     if spec.starts_with("node:") or spec.starts_with("virtual:"):   # (virtual: a Vite plugin's)
         return EMPTY
     if spec.starts_with("#"):

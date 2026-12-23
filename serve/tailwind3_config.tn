@@ -316,7 +316,7 @@ fn add_plugin(t: mut Tw3, c: Config, e: int, p: V, depth: int, at: int):
             t.notes.push(f"tailwind: a plugin it can't read ({why_not(p)}); its classes have no styles")
 
 fn package_file(t: Tw3, c: Config, e: int, mod: str) str:
-    if mod.starts_with("/"):
+    if tsconfig.is_abs(mod):
         return mod
     file = resolve(c.res, mod, t.evals[e].dir, false) if mod != "" else ""
     return "" if file == EMPTY or file in t.evals[e].parents else file

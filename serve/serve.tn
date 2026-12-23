@@ -299,6 +299,16 @@ fn root_file(root: str, path: str) str:
         return ""
     return p if p.starts_with(root + "/") and is_file(p) and real(p).starts_with(real(root) + "/") else ""
 
+# Other spellings Windows has for a file, which the checks for hidden files and keys don't look for:
+# "a\\b", "a.pem:$DATA", "a.pem." and "a.pem ", "ENV~1".
+fn odd_name(p: str) bool:
+    if p.contains("\\") or p.contains(":") or p.contains("~"):
+        return true
+    for seg in p.split("/"):
+        if seg.ends_with(".") or seg.ends_with(" "):
+            return true
+    return false
+
 fn send_file(path: str) http.Response:
     k = len(path)
     while k > 0 and path.byte(k - 1) != 46 and path.byte(k - 1) != 47:
@@ -319,6 +329,8 @@ fn other(s: Site, l: Live, asked: http.Request) http.Response:
         elif req.path == "/" or req.path + "/" == s.set.base:
             return http.redirect(s.set.base)
     if req.method != "GET" and req.method != "HEAD":
+        return http.not_found()
+    if os.name() == "windows" and odd_name(req.path):
         return http.not_found()
     if s.public != "" and req.path != "/":
         p = tsconfig.normalize(s.public + "/" + req.path)

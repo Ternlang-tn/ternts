@@ -1193,7 +1193,7 @@ fn join_paths(start: str, a: [V], absolute: bool) V:
     p = start
     for v in a:
         if v is VStr(s):
-            if absolute and s.starts_with("/"):
+            if absolute and tsconfig.is_abs(s):
                 p = s
             else:
                 p = tsconfig.join_path(p, "./" + s) if p != "" else s
@@ -1237,7 +1237,7 @@ fn known_call(e: mut Eval, mod: str, name: str, a: [V]) V:
     if mod == "fs" or mod == "fs/promises":
         if a.len() > 0 and arg_str(a, 0, "") != "":
             p = tsconfig.join_path(e.dir, arg_str(a, 0, ""))
-            if arg_str(a, 0, "").starts_with("/"):
+            if tsconfig.is_abs(arg_str(a, 0, "")):
                 p = arg_str(a, 0, "").replace("file://", "")
             if name == "readFileSync" or name == "readFile":
                 return V.VStr(fs.read(p)) if fs.exists(p) else V.VUnk("the file " + p)
@@ -1387,7 +1387,7 @@ fn env_object(e: Eval, a: [V]) V:
     if cfg_arg(a, 1) is VUnk(w):
         return cfg_arg(a, 1)
     dir = arg_str(a, 1, ".")
-    p = dir if dir.starts_with("/") else tsconfig.join_path(e.dir, "./" + dir)
+    p = dir if tsconfig.is_abs(dir) else tsconfig.join_path(e.dir, "./" + dir)
     prefixes = ["VITE_"]
     if len(a) > 2:
         prefixes = texts(a[2])

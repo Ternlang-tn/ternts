@@ -10,9 +10,10 @@ const { Worker, MessageChannel, receiveMessageOnPort } = require('node:worker_th
 function findBin(bin, strict = false) {
   if (bin) return bin;
   if (process.env.TERNTS_BIN) return process.env.TERNTS_BIN;
-  const local = path.join(__dirname, '..', 'ternts');
+  const exe = process.platform === 'win32' ? 'ternts.exe' : 'ternts';
+  const local = path.join(__dirname, '..', exe);
   if (fs.existsSync(local) && fs.statSync(local).isFile()) return local;
-  try { return require.resolve(`@ternlang/ternts-${process.platform}-${process.arch}/ternts`); } catch {}
+  try { return require.resolve(`@ternlang/ternts-${process.platform}-${process.arch}/${exe}`); } catch {}
   return strict ? null : 'ternts';
 }
 

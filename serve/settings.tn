@@ -68,7 +68,7 @@ fn note_unknown(s: mut Settings, name: str, v: V):
     s.notes.push(f"{name}: can't work it out ({why_not(v)}); left out")
 
 fn dir_setting(s: Settings, v: str) str:
-    return v if v.starts_with("/") else tsconfig.join_path(s.root, "./" + v)
+    return v if tsconfig.is_abs(v) else tsconfig.join_path(s.root, "./" + v)
 
 fn want_str(s: mut Settings, name: str, v: V, or_else: str) str:
     match v:
