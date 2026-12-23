@@ -35,7 +35,7 @@ const bin = process.env.TERNTS_CLI === 'wasm' ? null : findBin(undefined, true);
 if (!bin) {
   if (args[0] === 'serve' || args[0] === 'dev' || args.includes('--watch')) {
     const here = `${process.platform}-${process.arch}`;
-    process.stderr.write(['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64'].includes(here)
+    process.stderr.write(['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64', 'win32-x64'].includes(here)
       ? `ternts: ${args[0]} needs the native binary, and @ternlang/ternts-${here} isn't installed (npm leaves out an optional package it couldn't fetch): remove node_modules and the lock file, then install again.\n`
       : `ternts: ${args[0]} needs a native binary, and there's none for ${here}.\n`);
     process.exit(1);
@@ -60,7 +60,7 @@ function runWasm(argv) {
   const wasm = path.join(__dirname, 'ternts-cli.wasm');
   if (!fs.existsSync(wasm)) {
     process.stderr.write(`ternts: no native binary for ${process.platform}-${process.arch} ` +
-      `(there are builds for darwin-arm64, darwin-x64, linux-arm64 and linux-x64), and no ${wasm}.\n`);
+      `(there are builds for darwin-arm64, darwin-x64, linux-arm64, linux-x64 and win32-x64), and no ${wasm}.\n`);
     return 1;
   }
   const win = process.platform === 'win32';

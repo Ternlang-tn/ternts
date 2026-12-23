@@ -1,0 +1,25 @@
+# Do file events arrive? For CI on systems the watch tests can't tell apart from polling:
+#   tern build eventstool.tn --target windows -o events.exe && events.exe EMPTY_DIR
+import events
+import fs
+import os
+import time
+
+fn main():
+    d = os.args()[1]
+    fs.mkdir(d + "/sub")
+    e = events.open(d)
+    ok = e.on
+    print("events on:", e.on)
+    for name in ["/top.txt", "/sub/new.txt", "/sub/new.txt"]:
+        while e.on and events.wait(&e, 200):        # (what's left of the last one)
+            pass
+        t = time.mono_ns()
+        fs.write(d + name, str(t))
+        heard = e.on and events.wait(&e, 2000)
+        ok = ok and heard
+        print(name, "heard" if heard else "NOT heard", f"after {(time.mono_ns() - t) / 1000} us")
+    quiet = not e.on or not events.wait(&e, 1000) or not events.wait(&e, 1000)
+    print("quiet when nothing changes:", quiet)
+    events.close(&e)
+    os.exit(0 if ok and quiet else 1)

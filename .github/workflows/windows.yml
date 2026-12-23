@@ -30,11 +30,11 @@ jobs:
           mkdir "$RUNNER_TEMP/mingw"
           curl -fsSL https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz | tar xJ -C "$RUNNER_TEMP/mingw" --strip-components 1
           echo "LLVM_MINGW_PATH=$RUNNER_TEMP/mingw" >> "$GITHUB_ENV"
-      - run: tern build main.tn --target windows -o ternts.exe
+      - run: tern build main.tn --target windows -o ternts.exe && tern build eventstool.tn --target windows -o events.exe
       - uses: actions/upload-artifact@v4
         with:
           name: ternts-win32-x64
-          path: ternts.exe
+          path: '*.exe'
           retention-days: 7
   test:
     needs: build
@@ -54,6 +54,14 @@ jobs:
           name: ternts-win32-x64
       - run: cd harness && npm ci
         shell: bash
+      - name: File events arrive
+        shell: bash
+        run: mkdir ev && ./events.exe ev
+      - name: Smoke test (the dev server)
+        shell: bash
+        run: |
+          mkdir pkg && cp ternts.exe pkg/ && cp -r js/serve pkg/serve-js && echo ci > pkg/serve-js/version
+          tests/smoke.sh pkg/ternts.exe
       - name: Tests
         shell: bash
         run: TERNTS_BIN="$PWD/ternts.exe" node tests/run.mjs fixtures project watch cli nest

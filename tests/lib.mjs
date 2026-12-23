@@ -151,7 +151,7 @@ export function walk(dir, base = dir) {
   if (!fs.existsSync(dir)) return [];
   return fs.readdirSync(dir, { withFileTypes: true }).sort((x, y) => x.name < y.name ? -1 : 1).flatMap((e) => {
     const p = path.join(dir, e.name);
-    return e.isDirectory() ? walk(p, base) : [path.relative(base, p)];
+    return e.isDirectory() ? walk(p, base) : [path.relative(base, p).replaceAll('\\', '/')];
   });
 }
 

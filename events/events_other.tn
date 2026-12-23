@@ -1,4 +1,4 @@
-# Systems without events here yet (Windows, wasm): watcher.tn polls (see events_macos.tn).
+# Systems without events here (wasm): watcher.tn polls (see events_macos.tn).
 struct Events:
     on: bool
 

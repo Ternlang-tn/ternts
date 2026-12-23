@@ -1,11 +1,12 @@
 # Release: push a tag vX.Y.Z (or vX.Y.Z-experimental, -beta.1...) to publish @ternlang/ternts and its
-# four platform binaries to npm, with provenance. A pre-release version (with a -suffix) goes out
+# five platform binaries to npm, with provenance. A pre-release version (with a -suffix) goes out
 # under the dist-tag named by the suffix's first word (0.0.1-experimental -> "experimental"),
 # a plain version under "latest". Run it by hand (workflow_dispatch) to build without publishing.
 #
 #   build-mac      Tern, then @ternlang/ternts-darwin-{arm64,x64}, the two wasm files and @ternlang/ternts
 #   build-linux    @ternlang/ternts-linux-{arm64,x64}: static musl binaries, built (and
 #                  profile-trained) in Tern's linux-musl Docker image on a runner of that CPU
+#   build-windows  @ternlang/ternts-win32-x64: cross-built with llvm-mingw, smoke-tested on Windows
 #   publish        the binaries first, so @ternlang/ternts never points at missing packages
 #
 # Needs: secret TERN_DEPLOY_KEY (a read-only deploy key of the private Ternlang-tn/tern), secret
@@ -112,8 +113,45 @@ jobs:
           path: /tmp/ternts/npm/out/*.tgz
           if-no-files-found: error
 
+  build-windows:
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: 22 }
+      - name: Tern
+        run: |
+          mkdir -p ~/.ssh && printf "%s\n" "$TERN_DEPLOY_KEY" > ~/.ssh/tern && chmod 600 ~/.ssh/tern
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/tern -o StrictHostKeyChecking=accept-new" git clone -q --depth 1 git@github.com:Ternlang-tn/tern.git "$RUNNER_TEMP/tern"
+          (cd "$RUNNER_TEMP/tern" && ./install.sh "$HOME/.local/bin")
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: llvm-mingw
+        run: |
+          mkdir "$RUNNER_TEMP/mingw"
+          curl -fsSL https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz | tar xJ -C "$RUNNER_TEMP/mingw" --strip-components 1
+          echo "LLVM_MINGW_PATH=$RUNNER_TEMP/mingw" >> "$GITHUB_ENV"
+      - name: Build
+        run: node npm/build.mjs --version "${{ needs.version.outputs.version }}" --platforms win32-x64 --no-main
+      - uses: actions/upload-artifact@v5
+        with:
+          name: npm-win32-x64
+          path: npm/out/*.tgz
+          if-no-files-found: error
+
+  smoke-windows:
+    needs: build-windows
+    runs-on: windows-2022
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with: { name: npm-win32-x64, path: pkg }
+      - shell: bash
+        run: cd pkg && tar xzf *.tgz && cd .. && tests/smoke.sh pkg/package/ternts.exe
+
   publish:
-    needs: [version, build-mac, build-linux]
+    needs: [version, build-mac, build-linux, smoke-windows]
     if: github.ref_type == 'tag' || inputs.dry-run == false
     runs-on: ubuntu-24.04
     steps:
@@ -151,7 +189,7 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           mkdir dl
-          for p in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
+          for p in darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-x64; do
             mkdir "t-$p" && tar xzf "out/ternlang-ternts-$p-$VERSION.tgz" -C "t-$p"
             mv "t-$p/package" "t-$p/ternts" && rm "t-$p/ternts/package.json"
             tar czf "dl/ternts-$p.tar.gz" -C "t-$p" ternts

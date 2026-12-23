@@ -23,6 +23,7 @@ const PLATFORMS = [
   { name: 'darwin-x64', os: 'darwin', cpu: 'x64', target: 'macos-x86_64' },
   { name: 'linux-arm64', os: 'linux', cpu: 'arm64', target: 'linux-static', linux: true },
   { name: 'linux-x64', os: 'linux', cpu: 'x64', target: 'linux-static-x86_64', linux: true },
+  { name: 'win32-x64', os: 'win32', cpu: 'x64', target: 'windows', windows: true },   // (needs llvm-mingw)
 ];
 
 const run = (cmd, argv, cwd = ROOT) => execFileSync(cmd, argv, { cwd, stdio: 'inherit' });
@@ -34,7 +35,7 @@ const base = JSON.parse(fs.readFileSync(path.join(HERE, 'package.json'), 'utf8')
 const built = [];
 
 // PGO: train an instrumented build on the Nest corpus from bench/setup.sh (skipped by --no-pgo or no corpus).
-const macProfile = noPgo || !PLATFORMS.some((p) => !p.linux && (only.length === 0 || only.includes(p.name))) ? '' : trainProfile();
+const macProfile = noPgo || !PLATFORMS.some((p) => !p.linux && !p.windows && (only.length === 0 || only.includes(p.name))) ? '' : trainProfile();
 function trainProfile() {
   const corpus = path.join(ROOT, 'bench/corpus/nest');
   if (!fs.existsSync(corpus)) { console.log('note: no bench/corpus (bench/setup.sh): building without PGO'); return ''; }
@@ -82,12 +83,14 @@ function trainLinux(p) {
 }
 
 for (const p of PLATFORMS) {
+  if (p.windows && !only.includes(p.name) && !process.env.LLVM_MINGW_PATH) { console.log(`note: no ${p.name}: set LLVM_MINGW_PATH`); continue; }
   if ((p.linux && skipLinux) || (only.length > 0 && !only.includes(p.name))) continue;
   const dir = path.join(OUT, p.name);
-  const exe = path.join(dir, 'ternts');
+  const file = p.windows ? 'ternts.exe' : 'ternts';
+  const exe = path.join(dir, file);
   fs.mkdirSync(dir, { recursive: true });
   const targ = p.target ? ['--target', p.target] : [];
-  const profile = p.linux ? trainLinux(p) : macProfile;
+  const profile = p.linux ? trainLinux(p) : p.windows ? '' : macProfile;
   console.log(`building ${p.name}...`);
   if (profile) {
     try { run('tern', ['build', ...targ, '--profile-use', profile, 'main.tn', '-o', exe]); }
@@ -102,7 +105,7 @@ for (const p of PLATFORMS) {
   write(path.join(dir, 'package.json'), json({
     name: `@ternlang/ternts-${p.name}`, version, description: `The ternts binary for ${p.os} ${p.cpu}.`,
     license: base.license, repository: base.repository, os: [p.os], cpu: [p.cpu],
-    files: ['ternts', 'serve-js'], preferUnplugged: true,
+    files: [file, 'serve-js'], preferUnplugged: true,
   }));
   write(path.join(dir, 'README.md'), `The \`ternts\` binary for ${p.os}-${p.cpu}. Install [@ternlang/ternts](https://www.npmjs.com/package/@ternlang/ternts) instead; npm picks this package for you.\n`);
   built.push(p.name);

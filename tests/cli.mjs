@@ -92,7 +92,7 @@ export async function runCli({ bin }) {
     let cut = age();
     fs.writeFileSync(path.join(d, 'src', 'deep', 'util.ts'), 'export const twice = (n: number) => n * 3;\n');
     const r = tn(['build', 'src', 'dist'], { cwd: d });
-    const changed = outs.filter((o) => mtime(o) > cut).map((o) => path.relative(path.join(d, 'dist'), o));
+    const changed = outs.filter((o) => mtime(o) > cut).map((o) => path.relative(path.join(d, 'dist'), o).replaceAll('\\', '/'));
     res.check('incremental: only the edited file', r.status === 0 && changed.join(' ') === 'deep/util.js' && fs.readFileSync(path.join(d, 'dist', 'deep', 'util.js'), 'utf8').includes('n * 3'), () => show(r) + `\n  rewritten: ${changed.join(' ')}`);
     cut = age();
     const r2 = tn(['build', 'src', 'dist', '--force'], { cwd: d });
