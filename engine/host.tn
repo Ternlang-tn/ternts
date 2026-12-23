@@ -29,6 +29,10 @@ struct Host:
     vm: [Vm]                         # empty until it is needed
     names: str
     hot: bool                        # the plugins make their own hot updates
+    settings: str                    # aliases and defines as the plugins left them (JSON)
+    routes: bool                     # they answer requests themselves
+    late_routes: bool                # ... after the app's files, before its page
+    html: bool                       # they change index.html
     first: str                       # what names this project's sessions
     session: str                     # names one state of its config, plugins and environment
     kept: {str: [str]}               # the session's answers
@@ -98,7 +102,7 @@ fn checkout_of(root: str) str:
 
 fn new_host(root: str, mode: str, command: str, skip: str, hot: str, dir: str) Host:
     r = fs.realpath(root)
-    h = Host(r, checkout_of(r), [mode, command, skip, hot], "automatic react React.createElement React.Fragment", dir, [], "", false, "", "", {}, [], [], {}, {}, [], {}, 0, false, {}, false, {}, -1, 0, 0, 0, "")
+    h = Host(r, checkout_of(r), [mode, command, skip, hot], "automatic react React.createElement React.Fragment", dir, [], "", false, "", false, false, false, "", "", {}, [], [], {}, {}, [], {}, 0, false, {}, false, {}, -1, 0, 0, 0, "")
     if dir != "":
         t = unpack(fs.read(files_at(h)))
         for i in 0..len(t) / 4:
@@ -206,15 +210,14 @@ fn start(h: mut Host):
     if r[0] != "ok":
         h.err = r[1]
         return
-    h.names = r[1]
-    h.hot = r[2] != ""
+    told(&h, r[1..])
     if h.dir == "":
         return
     s = list_seen(h, seen)
     id = short_hash(h.first + s)
     if h.session == "":
         h.session = id
-        put_file(h.dir + "/open/" + h.first + "/" + id, pack([s, h.names, r[2]]))
+        put_file(h.dir + "/open/" + h.first + "/" + id, pack([s, pack(r[1..].map(fn(x) hide_root(h, x)))]))
         read_session(&h)
 
 fn make_dirs(d: str):
@@ -232,6 +235,25 @@ fn prepare(h: mut Host) str:
     if h.session == "" and len(h.vm) == 0:
         open_session(&h)
     return h.err
+
+fn told(h: mut Host, t: [str]):                 # what `open` said of them
+    h.names = t[0]
+    h.hot = t[1] != ""
+    h.settings = t[2]
+    h.routes = t[3] != ""
+    h.late_routes = t[4] != ""
+    h.html = t[5] != ""
+
+# A request that may be one of the plugins' own routes: status, headers (JSON) and body (base64), or [] when
+# none of them wants it. Only that is remembered, and only until the engine runs: an answer may change by itself.
+fn respond(h: mut Host, url: str, given: str) [str]:
+    if len(h.vm) == 0:
+        r = question(&h, "request", url, given)
+        return r[1..] if r[0] == "ok" and r[1] != "next" else []
+    r = run_live(&h, "request", url, given)
+    if r[0] != "ok":
+        return ["500", "[]", crypto.base64(r[1])]
+    return r[1..] if r[1] != "next" else []
 
 fn put_file(p: str, s: str):                     # whole or not at all
     k = len(p) - 1
@@ -258,10 +280,9 @@ fn open_session(h: mut Host):                    # the one whose config, plugins
             if ages[i] > ages[b]:
                 b = i
         t = unpack(fs.read(d + "/" + names[b]))
-        if len(t) == 3 and holds(&h, t[0]):
+        if len(t) == 2 and holds(&h, t[0]):
             h.session = names[b]
-            h.names = t[1]
-            h.hot = t[2] != ""
+            told(&h, unpack(t[1]).map(fn(x) show_root(h, x)))
             read_session(&h)
             return
         drop(&names, b)
@@ -375,8 +396,11 @@ fn hash_int(s: str) int:
         x = (x << 8) | d.byte(i)
     return x
 
+fn of_module(op: str) bool:                      # does it make a module's text?
+    return op == "load" or op == "transform" or op == "serve"
+
 fn hear(h: mut Host, c: Call):                   # a load or transform that happened: later ones may depend on it
-    if c.op == "resolve":
+    if not of_module(c.op):
         return
     x = hash_int(pack([c.op, hide_root(h, c.a), hide_root(h, c.b)]))
     k = str(x)
@@ -413,11 +437,11 @@ fn question(h: mut Host, op: str, a: str, b: str) [str]:
     if h.err != "":
         return ["error", h.err]
     file = file_of(a)
-    real = op == "resolve" or path_kind(file) == 1
-    if real and op != "resolve":
+    real = not of_module(op) or path_kind(file) == 1
+    if real and of_module(op):
         h.modules["R " + file] = true
     before = 0
-    if op != "resolve":
+    if of_module(op):
         before = h.hist
         if real:
             before = h.done["f" + file] if "f" + file in h.done and a != file else 0
@@ -434,14 +458,14 @@ fn question(h: mut Host, op: str, a: str, b: str) [str]:
                     out.push(show_root(h, x))
                 c = Call(op, a, b, out)
                 hear(&h, c)
-                if len(h.vm) > 0 or op != "resolve":
+                if of_module(op):
                     h.skipped.push(c)
                 h.hits += 1
                 return out
     start(&h)
     if h.err != "":
         return ["error", h.err]
-    if len(h.skipped) > 0 and op != "resolve":
+    if len(h.skipped) > 0 and of_module(op):
         replay(&h, file)
         if real and not h.probed:
             probe(&h, a)
@@ -457,6 +481,8 @@ fn question(h: mut Host, op: str, a: str, b: str) [str]:
             replay(&h, "")
             r = run_live(&h, op, a, b)
     hear(&h, Call(op, a, b, []))
+    if op == "request" and r[0] == "ok" and r[1] != "next":
+        return r
     if h.dir != "" and r[0] == "ok" and not dated(h, r) and (not h.vm[0].diced or steady(&h, key, r)):
         remember(&h, key, any, r, real)
     return r
@@ -509,7 +535,7 @@ fn probe(h: mut Host, a: str):
     b = -1
     for i in 0..len(h.skipped):
         c = h.skipped[i]
-        if c.op != "load" and c.op != "resolve" and c.a == file_of(c.a) and len(c.out) > 2 and c.out[2] != "" and (b < 0 or len(c.b) < len(h.skipped[b].b)):
+        if (c.op == "transform" or c.op == "serve") and c.a == file_of(c.a) and len(c.out) > 2 and c.out[2] != "" and (b < 0 or len(c.b) < len(h.skipped[b].b)):
             b = i
     if b < 0:
         return

@@ -59,6 +59,11 @@ fn run(opt: Options):
     index, bad = ejs(fs.read(root + "/index.html"), set)
     if bad != "":
         fail(bad)
+    ready, wrong, left = plugin_html(site.cfg.plugins, root, index)
+    index = ready
+    for n in [wrong, left]:                      # (what's wrong is on the page too, until it's fixed)
+        if n != "":
+            site.set.notes.push(n)
     entries = page(index, "", fn(h) own_sheet(site.cfg, site.public, h)).entries
     if len(entries) == 0:
         fail("index.html has no <script type=\"module\" src=...>")
@@ -185,6 +190,10 @@ fn load_site(root: str, opt: Options, settings: Settings) Site:
     env: {str: str} = {}
     if edir != "":
         env = load_env(edir)
+    unknown = set.unknown
+    plugins = start_plugins(root, o, unknown, &set.notes) if set.plugins else no_plugins()
+    if plugins.on:
+        take_settings(&set, plugins)
     exe = fs.stat(os.executable())
     build = f"{exe.size} {exe.modified} {json.encode(o)} {set.svg_all} {set.scss_head}"
     res = Resolver(paths, set.aliases, root, pub, task.shared_map(), task.shared_map())
@@ -195,8 +204,6 @@ fn load_site(root: str, opt: Options, settings: Settings) Site:
         for pre in set.prefixes:
             if k.starts_with(pre):
                 shown[k] = v
-    unknown = set.unknown
-    plugins = start_plugins(root, o, unknown, &set.notes) if set.plugins else no_plugins()
     return Site(Config(root, o, res, set.svg_all, set.scss_head, build, runtime_dir(), plugins), set, pub, shown, runtime_dir(), port, host)
 
 # What npm/build.mjs wrote beside client.js; "dev" in a checkout.
@@ -401,6 +408,9 @@ fn send_file(path: str) http.Response:
     return r
 
 fn other(s: Site, l: Live, asked: http.Request, streams: shared[Streams]) http.Response:
+    if s.cfg.plugins.on and s.cfg.plugins.routes:
+        if plugin_answer(s.cfg.plugins, asked, false) is Some(r):
+            return r
     via = proxy_for(s.set, asked.path)
     if via >= 0 and not asked.path.starts_with("/@"):
         return proxied(s.set, via, asked, streams)
@@ -411,6 +421,9 @@ fn other(s: Site, l: Live, asked: http.Request, streams: shared[Streams]) http.R
         elif req.path == "/" or req.path + "/" == s.set.base:
             return http.redirect(s.set.base)
     if req.method != "GET" and req.method != "HEAD":
+        if s.cfg.plugins.on and s.cfg.plugins.late_routes:
+            if plugin_answer(s.cfg.plugins, asked, true) is Some(r):
+                return r
         return http.not_found()
     if os.name() == "windows" and odd_name(req.path):
         return http.not_found()
@@ -421,6 +434,9 @@ fn other(s: Site, l: Live, asked: http.Request, streams: shared[Streams]) http.R
     p = root_file(s.cfg.root, req.path)
     if p != "":
         return send_file(p)
+    if s.cfg.plugins.on and s.cfg.plugins.late_routes:
+        if plugin_answer(s.cfg.plugins, asked, true) is Some(r):
+            return r
     last = req.path
     k = last.find("/")
     while k >= 0:
@@ -429,6 +445,10 @@ fn other(s: Site, l: Live, asked: http.Request, streams: shared[Streams]) http.R
     if req.path.starts_with("/@") or last.find(".") >= 0 and last != "index.html":
         return http.not_found()
     index, bad = ejs(fs.read(s.cfg.root + "/index.html"), s.set)
+    if bad == "":
+        ready, wrong, _ = plugin_html(s.cfg.plugins, s.cfg.root, index)
+        index = ready
+        bad = wrong
     if bad != "":
         return http.status(500, "ternts serve: " + bad)
     r = http.html(page(html_env(index, s.env), scripts(l), fn(h) own_sheet(s.cfg, s.public, h)).html)

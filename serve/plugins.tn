@@ -1,8 +1,12 @@
 # The project's own Vite plugins, run by the JavaScript engine in engine/ (no Node). Only for what isn't
 # built in: with no such plugin in the config nothing here starts. Answers are kept on disk, so mostly the
 # engine doesn't start either (engine/host.tn).
+import crypto
 import engine
 import fs
+import http
+import json
+import re
 import task
 import ts
 
@@ -10,11 +14,15 @@ const MARK = "\x01"          # before the path of a module only plugins can read
 
 struct Plugins:
     on: bool
+    routes: bool                                 # they answer some requests themselves
+    late_routes: bool                            # ... those that no file of the app does
+    html: bool                                   # they change index.html
+    settings: str
     hot: bool                                    # they make their own hot updates: this isn't React
     host: shared[engine.Host]
 
 fn no_plugins() Plugins:
-    return Plugins(false, false, task.shared(engine.new_host("/", "development", "serve", "", "", "")))
+    return Plugins(false, false, false, false, "", false, task.shared(engine.new_host("/", "development", "serve", "", "", "")))
 
 # What's built in, by the names the plugins go by.
 const SKIP = "^(vite:react-refresh|vite:react-virtual-preamble|vite:react-swc.*|@tailwindcss/.*|vite-tsconfig-paths|vite-plugin-svgr|vite-plugin-pwa.*|vite-plugin-checker|vite-plugin-ejs|vite-plugin-html.*|vite-plugin-inspect|vite:legacy.*|sitemap|visualizer|sentry.*|vite-plugin-dts.*|vite:dts|vite:compression)$"
@@ -22,14 +30,74 @@ const SKIP = "^(vite:react-refresh|vite:react-virtual-preamble|vite:react-swc.*|
 fn start_plugins(root: str, o: ts.Opts, unknown: [str], notes: mut [str]) Plugins:
     host = engine.new_host(root, "development", "serve", SKIP, "hot", engine.cache_dir())
     host.jsx = ("preserve" if o.jsx == ts.JSX_PRESERVE else "classic" if o.jsx == ts.JSX_REACT else "automatic") + f" {o.jsx_source} {o.jsx_factory} {o.jsx_frag}"
-    p = Plugins(true, false, task.shared(host))
+    p = Plugins(true, false, false, false, "", false, task.shared(host))
     err = p.host.update(fn(h) engine.prepare(&h))
     if err != "":
         p.on = false
         notes.extend(unknown)
         notes.push(f"the config's own plugins don't run here: {err.split("\n")[0]}")
-    p.hot = p.host.update(fn(h) h.hot)
+    if p.on:
+        h = p.host.get()
+        p.hot = h.hot
+        p.routes = h.routes
+        p.late_routes = h.late_routes
+        p.html = h.html
+        p.settings = h.settings
     return p
+
+# The plugins' answer to a request, if one of them has it.
+fn plugin_answer(p: Plugins, req: http.Request, last: bool) Option[http.Response]:
+    heads: {str: str} = {}
+    for k, v in req.headers():
+        if not (k in ["user-agent", "connection", "cache-control", "pragma", "upgrade-insecure-requests", "if-none-match", "if-modified-since", "accept-encoding", "accept-language", "dnt", "purpose"]) and not k.starts_with("sec-"):
+            heads[k] = v
+    url = req.path + ("?" + req.raw_query if req.raw_query != "" else "")
+    # (by then Vite has made a page's address /index.html)
+    accept = req.header("accept")
+    now = "/index.html" if last and (req.method == "GET" or req.method == "HEAD") and (accept == "" or accept.contains("text/html") or accept.contains("*/*")) else ""
+    given = f"{{\"last\":{last},\"now\":{json.encode(now)},\"method\":{json.encode(req.method)},\"headers\":{json.encode(heads)},\"body\":{json.encode(crypto.base64(req.body))}}}"
+    r = p.host.update(fn(h) engine.respond(&h, url, given))
+    if len(r) < 3:
+        return None
+    res = http.status(r[0].to_int(200), crypto.base64_decode(r[2]))
+    res.content_type = "application/octet-stream" if len(res.body) > 0 else ""
+    if json.parse(r[1]) is Ok(list):
+        for x in list.elems():
+            k = x.at(0).str_or("")
+            v = x.at(1).str_or("")
+            match k.lower():
+                "content-type":
+                    res.content_type = v
+                "content-length" | "transfer-encoding" | "connection":
+                    pass
+                _:
+                    res.headers += http.header_line(k, v)
+    return Some(res)
+
+# index.html as the plugins leave it, why they couldn't, and which were left out (native code).
+fn plugin_html(p: Plugins, root: str, html: str) (str, str, str):
+    if not p.on or not p.html:
+        return html, "", ""
+    r = asked(p, "html", root + "/index.html", html)
+    if r[0] != "ok":
+        return html, "index.html: " + r[1], ""
+    return r[1], "", r[2]
+
+# The config's aliases and defines, with what the plugins added to them.
+fn take_settings(s: mut Settings, p: Plugins):
+    if json.parse(p.settings) is Ok(v):
+        s.aliases = []
+        for a in v.field("alias").elems():
+            pattern = a.at(1).str_or("")
+            if pattern != "":
+                if re.compile(pattern) is Err(m):
+                    s.notes.push(f"resolve.alias: the pattern /{pattern}/ isn't supported ({m}); left out")
+                    continue
+            s.aliases.push(Alias(a.at(0).str_or(""), pattern, a.at(2).str_or("")))
+        s.defines = []
+        for d in v.field("define").elems():
+            s.defines.push(d.at(0).str_or(""))
+            s.defines.push(d.at(1).str_or(""))
 
 fn asked(p: Plugins, op: str, a: str, b: str) [str]:
     return p.host.update(fn(h) engine.question(&h, op, a, b))
