@@ -1,6 +1,6 @@
 {
   "name": "@ternlang/ternts",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "TypeScript to JavaScript as tsc emits it, 6-45x faster, and a dev server with Tailwind built in that runs Vite plugins without Node: one native binary.",
   "keywords": ["typescript", "transpiler", "compiler", "nestjs", "decorators", "emitDecoratorMetadata", "jsx", "tsc", "swc", "esbuild", "dev-server", "react", "vue", "svelte", "solid", "vite", "vite-plugin", "hmr", "fast-refresh", "tailwindcss"],
   "license": "MIT OR Apache-2.0",

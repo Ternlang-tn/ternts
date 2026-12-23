@@ -59,8 +59,8 @@ package's index (an icon library, `date-fns`) loads the files that define them, 
 the package's `sideEffects` allows that.
 
 It reads these from `vite.config.ts`: `base`, `define`, `resolve.alias`, `server.proxy`,
-`server.port`, `envDir`, `envPrefix`, `publicDir` and SCSS `additionalData`. These plugins are built
-in: React, tsconfig paths, svgr, EJS (`if`/`else` and values) and the PWA plugin's modules.
+`resolve.conditions`, `server.port`, `envDir`, `envPrefix`, `publicDir` and SCSS `additionalData`.
+These plugins are built in: React, tsconfig paths, svgr, EJS (`if`/`else` and values) and the PWA plugin's modules.
 
 Other Vite plugins run as they are, still without Node: ternts has a JavaScript engine of its own,
 which starts only when a config has such a plugin. Vue, Svelte, Solid, Preact, MDX, UnoCSS, Lingui
@@ -85,20 +85,28 @@ container-queries) and those an app writes itself. It's checked against 3.4.17 t
 
 Its proxy passes on requests, event streams and WebSockets, to `http` and `https`. Still missing: source maps, Less and production builds.
 
-Excalidraw's app, from starting the server to its canvas in a fresh Chrome tab, and the server's
-memory 2 s later (macOS footprint, all processes; median of 3, M-series Mac in normal use):
+### Five agents, one laptop
 
-| | first start | next start | memory |
-|---|---|---|---|
-| **ternts serve** | **0.40 s** | **0.41 s** | **50-67 MB** |
-| oj 0.5.20 | 1.98 s | 0.76 s | 303-370 MB |
-| Vite 5.0.12, type checker plugin off | 2.59 s | 2.17 s | 555-1,098 MB |
+A script plays five coding agents: each has its own checkout of Excalidraw and its own dev server, and
+all save at once. On fresh checkouts:
 
-Excalidraw pins that Vite version. oj and Vite support Excalidraw's Vite plugins (PWA, SVG
-components, HTML templates); ternts has its own SVG components and leaves the rest out. Since 0.2.0
-it also runs Excalidraw's font plugin: the very first start of a project then takes about 0.2 s and
-90 MB more, until that plugin's answers are on disk. Its index.html had its template blocks
-removed for all three. `bench/serve.mjs` runs the comparison.
+| | Vite 5.4 | **ternts serve** |
+|---|---|---|
+| memory, all five servers | 4.1 GB | **599 MB** |
+| CPU time | 42.7 s | **10.6 s** |
+| all five apps on screen | 7.5 s | **2.1 s** |
+| a save, until it's on screen (median) | 178 ms | **77 ms** |
+
+Started again, with their caches: on screen in 8.0 s and **0.65 s**, with 2.5 GB and **704 MB**.
+
+M4 Pro, 24 GB, in normal use. Memory is what macOS charges the servers after 40 saves, without Chrome.
+Excalidraw pins that Vite version; its type checker plugin is off, as ternts doesn't check types. The
+first save after a restart takes ternts about 0.8 s, when it starts the app's own plugins. Run it yourself
+(it downloads Excalidraw into `./ternts-agents-demo`):
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/Ternlang-tn/ternts/main/bench/agents.mjs && node agents.mjs
+```
 
 ## Status
 
