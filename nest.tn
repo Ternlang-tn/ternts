@@ -4,6 +4,7 @@
 # says which others it doesn't run.
 import fs
 import json
+import os
 import swagger
 import ts
 import tsconfig
@@ -17,17 +18,25 @@ struct Nest:
     on: bool
     root: str               # sourceRoot, absolute
     entry: str              # entryFile
+    swc: bool               # builder: "swc", which compiles sourceRoot and nothing beside it
     config: str             # the tsconfig it builds with ("": tsconfig.json)
     assets: [Asset]
     plugins: [str]          # compiler plugins listed that ternts doesn't have
     swagger: swagger.Options
 
 fn none() Nest:
-    return Nest(false, "", "main", "", [], [], swagger.off())
+    return Nest(false, "", "main", false, "", [], [], swagger.off())
+
+# The project's nest-cli.json, or the file --config named (from the project, as Nest reads it).
+fn file(dir: str) str:
+    f = os.env("TERNTS_NEST_CLI", "nest-cli.json")
+    if f.starts_with("/"):
+        return f
+    return dir + "/" + f
 
 fn load(dir: str) Nest:
     n = none()
-    f = dir + "/nest-cli.json"
+    f = file(dir)
     if not fs.exists(f):
         return n
     match json.parse(tsconfig.strip_jsonc(fs.read(f))):
@@ -36,6 +45,10 @@ fn load(dir: str) Nest:
             n.on = true
             n.root = tsconfig.join_path(tsconfig.absolute(dir), v.field("sourceRoot").str_or("src"))
             n.entry = v.field("entryFile").str_or("main")
+            b = o.field("builder")
+            n.swc = b.str_or(b.field("type").str_or("")) == "swc"
+            if n.swc and swc_maps(dir, b.field("options").field("swcrcPath").str_or(".swcrc")):
+                os.setenv("TERNTS_SOURCEMAP", "1")
             n.config = o.field("tsConfigPath").str_or("")
             if n.config == "" and fs.exists(dir + "/tsconfig.build.json"):
                 n.config = "tsconfig.build.json"
@@ -59,6 +72,15 @@ fn load(dir: str) Nest:
         Err(e):
             pass
     return n
+
+# Whether .swcrc asks for source maps (the tsconfig may too).
+fn swc_maps(dir: str, name: str) bool:
+    match json.parse(tsconfig.strip_jsonc(fs.read(dir + "/" + name))):
+        Ok(v):
+            return v.field("sourceMaps").bool_or(false)
+        Err(e):
+            return false
+    return false
 
 fn items(v: json.Value) [json.Value]:
     match v:

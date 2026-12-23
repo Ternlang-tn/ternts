@@ -1,0 +1,1 @@
+{ "compilerOptions": { "rootDir": "src", "outDir": "dist", "module": "commonjs", "target": "es2022", "baseUrl": ".", "strict": true, "paths": { "@lib/*": ["src/lib/*"] } }, "include": ["src"], "exclude": ["**/*spec.ts", "**/*.skip"] }

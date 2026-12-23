@@ -127,6 +127,21 @@ export async function runNest({ bin }) {
     res.check('without nest-cli.json, what tsc writes', fs.readFileSync(path.join(d, 'dist/app.js'), 'utf8').includes('require("@one")') && !fs.existsSync(path.join(d, 'dist/mail')));
   }
   {
+    // the swc builder compiles sourceRoot only; the worker is a second nest-cli.json (--config)
+    const cli = (entryFile, builder) => JSON.stringify({ sourceRoot: 'src', entryFile, compilerOptions: { builder } });
+    const d = project('swc', { 'nest-cli.json': cli('app', { type: 'swc', options: {} }), 'nest-worker.json': cli('worker', 'swc'), 'src/worker.ts': 'console.log("worker");\n', 'scripts/seed.ts': 'export {};\n', '.swcrc': '{ "sourceMaps": true }' });
+    const has = (f) => fs.existsSync(path.join(d, 'dist', f));
+    const r = run(bin, ['build'], { cwd: d });
+    res.check('builder swc: sourceRoot is what is built', has('app.js') && has('app.js.map') && !has('src') && !has('scripts') && node(d, 'dist/app.js').stdout.trim() === WANT, () => r.stderr);
+    const p = spawn(bin, ['dev', '--config', 'nest-worker.json'], { cwd: d });
+    let log = ''; p.stdout.on('data', (b) => { log += b; }); p.stderr.on('data', (b) => { log += b; });
+    for (let k = 0; k < 100 && !/^worker$/m.test(log); k++) await sleep(40);
+    p.kill('SIGTERM');
+    res.check('--config: the entryFile of another nest-cli.json runs', /^worker$/m.test(log), () => log);
+    const bad = run(bin, ['build', '--config', 'nope.json'], { cwd: d });
+    res.check('... a missing one is an error', bad.status === 1 && /nope\.json/.test(bad.stderr), () => bad.stderr);
+  }
+  {
     const d = project('dev', {});
     const p = spawn(bin, ['dev'], { cwd: d });
     let log = '';

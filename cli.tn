@@ -32,6 +32,7 @@ fn parse(args: [str]) Args:
     project_next = false
     target = 0
     target_next = false
+    config_next = false
     rest: [str] = []
     for k in 1..len(args):
         if project_next:
@@ -42,12 +43,20 @@ fn parse(args: [str]) Args:
             target = tsconfig.target_year(args[k].lower())
             target_next = false
             continue
+        if config_next:
+            os.setenv("TERNTS_NEST_CLI", args[k])
+            config_next = false
+            continue
         if args[k] == "--":                 # dev: the app's command follows
             break
         if args[k] == "-p" or args[k] == "--project":
             project_next = true
         elif args[k].starts_with("--project="):
             project = args[k][10..]
+        elif args[k] == "--config":         # nest-cli.json by another name
+            config_next = true
+        elif args[k].starts_with("--config="):
+            os.setenv("TERNTS_NEST_CLI", args[k][9..])
         elif args[k] == "--target":
             target_next = true
         elif args[k].starts_with("--target="):
@@ -113,6 +122,9 @@ fn project(a: Args) Project:
         if cfg == "":
             cfg = "tsconfig.json"
             n = nest.load(".")
+            if not n.on and os.env("TERNTS_NEST_CLI", "") != "":
+                os.eprint("ternts: --config: can't read " + nest.file("."))
+                os.exit(1)
             if n.config != "":
                 cfg = n.config               # what nest build takes
         c = tsconfig.load(cfg)
@@ -122,11 +134,15 @@ fn project(a: Args) Project:
         for w in c.warnings:
             os.eprint("ternts: " + cfg + ": " + w)
         o = tsconfig.options(c, o, a.jsx_given)
+        os.setenv("TERNTS_TSCONFIG", c.path)
+        nst = nest_of()
         if src == "":
             if c.no_emit:
                 os.eprint("ternts: " + cfg + " has noEmit, so tsc writes nothing for it; give SRC and OUT to build it anyway")
                 os.exit(1)
             src = c.root
+            if src == "" and nst.swc:
+                src = nst.root              # (so src/main.ts is dist/main.js, whatever else the tsconfig has)
             if src == "":
                 src = common_dir(tsconfig.project_files(c))
             out = c.out_dir
@@ -134,8 +150,7 @@ fn project(a: Args) Project:
                 out = src                   # no outDir: next to the sources, as tsc
         if c.source_map:
             os.setenv("TERNTS_SOURCEMAP", "1")
-        os.setenv("TERNTS_TSCONFIG", c.path)
-        skipped = nest_of().plugins
+        skipped = nst.plugins
         if len(skipped) > 0:
             os.eprint("ternts: nest-cli.json: compiler plugins aren't run (" + ", ".join(skipped) + "): what they add, such as undecorated DTO fields in the API docs, is missing from this build")
     return Project(src, out, o)
@@ -251,6 +266,12 @@ struct Built:
     specs: {str: bool}      # the packages looked up
     state: state.State
     errs: {int: str}        # files that don't compile
+    left: Left              # sources the tsconfig leaves out
+
+# Sources below src that the tsconfig excludes. As in tsc, one that a built file imports is built.
+struct Left:
+    pr: ts.Project          # to resolve imports to them
+    paths: {str: str}       # key -> the file
 
 # A project: every .ts file under src (not .d.ts, not node_modules) to out, same layout.
 fn build(src: str, out: str, opt: ts.Opts, no_spec: bool, force: bool) Built:
@@ -260,7 +281,42 @@ fn build(src: str, out: str, opt: ts.Opts, no_spec: bool, force: bool) Built:
     timing = os.env("TERNTS_TIME", "") != ""
     maps = os.env("TERNTS_SOURCEMAP", "") != ""
     t0 = time.mono_ns()
-    files = sources(src, out, no_spec)
+    files: [str] = []
+    left = no_left()
+    cfg_path = os.env("TERNTS_TSCONFIG", "")
+    c0 = config_of(cfg_path)
+    for f in source_walk(src, out):
+        if wanted(f, c0, cfg_path != "", no_spec):
+            files.push(f)
+        else:
+            leave(&left, f)
+    for f in files:                              # (a.ts is built: an excluded a.tsx never is)
+        left.paths.remove(strip_ext(f))
+        left.pr.files.remove(strip_ext(f))
+    if len(left.paths) > 0 and cfg_path != "":
+        left.pr.paths = tsconfig.load(cfg_path).paths
+        for b in tsconfig.base_url(cfg_path):
+            left.pr.paths.push(b)
+    t1 = time.mono_ns()
+    # pass 1: which exports are types, so imports of them can be dropped
+    srcs: [str] = []
+    infos: [ts.Exports] = []
+    at = 0
+    while at < len(files):                       # (again for the excluded files these import)
+        for k in at..len(files):
+            srcs.push("")
+            infos.push(ts.no_exports())
+        parallel for k in at..len(files):
+            srcs[k] = fs.read(files[k])
+            infos[k] = ts.scan_exports_in(srcs[k], files[k].ends_with(".tsx"))
+            if opt.metadata:
+                ts.scan_meta(srcs[k], files[k].ends_with(".tsx"), &infos[k])   # metadata as a whole-program tsc
+        had = len(files)
+        for k in at..had:
+            for f in take_left(&left, strip_ext(files[k]), infos[k], srcs[k]):
+                files.push(f)
+        at = had
+    t2 = time.mono_ns()
     outs: [str] = []
     dirs: {str: bool} = {}
     for f in files:
@@ -270,20 +326,8 @@ fn build(src: str, out: str, opt: ts.Opts, no_spec: bool, force: bool) Built:
         while k > 0 and o.byte(k) != 47:
             k -= 1
         dirs[o[..k]] = true
-    t1 = time.mono_ns()
     for d in dirs.keys():
         mkdir_p(d)
-    t2 = time.mono_ns()
-    # pass 1: which exports are types, so imports of them can be dropped
-    srcs = [""] * len(files)
-    infos: [ts.Exports] = []
-    for f in files:
-        infos.push(ts.no_exports())
-    parallel for k in 0..len(files):
-        srcs[k] = fs.read(files[k])
-        infos[k] = ts.scan_exports_in(srcs[k], files[k].ends_with(".tsx"))
-        if opt.metadata:
-            ts.scan_meta(srcs[k], files[k].ends_with(".tsx"), &infos[k])   # metadata as a whole-program tsc
     t3 = time.mono_ns()
     pr = ts.empty_project()
     keys: [str] = []
@@ -302,7 +346,6 @@ fn build(src: str, out: str, opt: ts.Opts, no_spec: bool, force: bool) Built:
                 seen_spec[s] = true
                 specs.push(s)
                 spec_dirs.push(tsconfig.dir_of(tsconfig.absolute(files[k])))
-    cfg_path = os.env("TERNTS_TSCONFIG", "")
     mode = "bundler"                             # no tsconfig: find what's there
     if cfg_path != "":
         pr.paths = tsconfig.load(cfg_path).paths
@@ -353,7 +396,7 @@ fn build(src: str, out: str, opt: ts.Opts, no_spec: bool, force: bool) Built:
     nest.copy_assets(nst, src, out)
     t4 = time.mono_ns()
     if timing:
-        os.eprint(f"walk {(t1 - t0) / 1000}us  mkdir {(t2 - t1) / 1000}us  read+scan {(t3 - t2) / 1000}us  packages {(t3b - t3) / 1000}us  transpile+write {(t4 - t3b) / 1000}us  ({written} written)")
+        os.eprint(f"walk {(t1 - t0) / 1000}us  read+scan {(t2 - t1) / 1000}us  mkdir {(t3 - t2) / 1000}us  packages {(t3b - t3) / 1000}us  transpile+write {(t4 - t3b) / 1000}us  ({written} written)")
     bad: {int: str} = {}
     for i, e in errs:
         if e != "":
@@ -361,7 +404,7 @@ fn build(src: str, out: str, opt: ts.Opts, no_spec: bool, force: bool) Built:
             os.eprint(e)
     if len(bad) > 0 and not watching(opt):
         os.exit(1)
-    return Built(written + removed, files, outs, keys, infos, pr, seen_spec, now, bad)
+    return Built(written + removed, files, outs, keys, infos, pr, seen_spec, now, bad, left)
 
 struct Job:
     src: str                # ("": read it)
@@ -511,6 +554,55 @@ fn config_of(cfg: str) tsconfig.Config:
     if cfg != "":
         return tsconfig.load(cfg)
     return tsconfig.Config("", "", "", "", "", false, false, false, false, false, false, false, false, false, "", "", "", "", "", "", false, false, false, [], [], [], [], [], false)
+
+fn no_left() Left:
+    return Left(ts.empty_project(), {})
+
+fn leave(l: mut Left, f: str):
+    key = strip_ext(f)
+    l.paths[key] = f
+    l.pr.files[key] = ts.no_exports()
+    l.pr.abs[tsconfig.absolute(key)] = key
+
+# The left-out files that this file (its key and exports) imports; they aren't left out any more.
+fn take_left(l: mut Left, key: str, info: ts.Exports, src: str) [str]:
+    out: [str] = []
+    if len(l.paths) == 0:
+        return out
+    specs = specs_of(info)
+    for x in dynamic(src):
+        specs.push(x)
+    for spec in specs:
+        t = ts.target_of(l.pr, key, spec)
+        if t != "" and (t in l.paths):
+            out.push(l.paths[t])
+            l.paths.remove(t)
+            l.pr.files.remove(t)
+            l.pr.abs.remove(tsconfig.absolute(t))
+    return out
+
+# The strings in import("...") (one in a comment only builds a file too many).
+fn dynamic(src: str) [str]:
+    out: [str] = []
+    parts = src.split("import(")
+    for i in 1..len(parts):
+        p = parts[i].trim()
+        if p == "" or (p.byte(0) != 34 and p.byte(0) != 39 and p.byte(0) != 96):
+            continue
+        e = p[1..].find(p[..1])
+        if e > 0:
+            out.push(p[1..e + 1])
+    return out
+
+# Everything a file imports or re-exports from.
+fn specs_of(info: ts.Exports) [str]:
+    specs = info.local
+    for x in info.imports:
+        specs.push(x)
+    for x in state.passes_on(state.visible(info)).keys():     # (export ... from isn't among its imports)
+        if not (x in specs):
+            specs.push(x)
+    return specs
 
 fn wanted(f: str, c: tsconfig.Config, has_config: bool, no_spec: bool) bool:
     if no_spec and (f.ends_with(".spec.ts") or f.ends_with(".test.ts") or f.ends_with(".spec.tsx") or f.ends_with(".test.tsx")):

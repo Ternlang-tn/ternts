@@ -81,6 +81,18 @@ fn update(s: mut Session, changed: [str], added: [str], removed: [str]) int:
         cli.mkdir_p(cli.dir_of(out))
         ids.push(k)
     came = len(ids)
+    more = false
+    for f in added:                          # one the tsconfig leaves out, unless it's imported
+        if not (f in s.index) and cli.is_source(cli.base_name(f)) and not f.starts_with(s.out + "/"):
+            cli.leave(&s.b.left, f)
+            more = true
+    for f in removed:
+        s.b.left.paths.remove(cli.strip_ext(f))
+        s.b.left.pr.files.remove(cli.strip_ext(f))
+    if more:
+        for k in 0..len(s.b.files):
+            if len(cli.take_left(&s.b.left, s.b.keys[k], s.b.infos[k], fs.read(s.b.files[k]))) > 0:
+                return again(&s)
     for p in changed:
         if p in s.index:
             ids.push(s.index[p])
@@ -99,6 +111,8 @@ fn update(s: mut Session, changed: [str], added: [str], removed: [str]) int:
         for spec in info.imports:
             if not (spec in s.b.specs):      # a package not seen before: read its types
                 return again(&s)
+        if len(cli.take_left(&s.b.left, s.b.keys[k], info, text)) > 0:
+            return again(&s)
         if i < came or state.visible(info) != state.visible(s.b.infos[k]):
             reshaped.push(k)
         s.b.infos[k] = info
@@ -154,13 +168,7 @@ fn links(s: Session, k: int) Links:
     l = Links([], [])
     info = s.b.infos[k]
     on = state.passes_on(state.visible(info))
-    specs = info.local
-    for x in info.imports:
-        specs.push(x)
-    for x in on.keys():                      # (export ... from isn't among its imports)
-        if not (x in specs):
-            specs.push(x)
-    for spec in specs:
+    for spec in cli.specs_of(info):
         t = ts.target_of(s.b.pr, s.b.keys[k], spec)
         if t == "":
             continue
@@ -241,7 +249,7 @@ fn config_files(src: str) [str]:
         d = tsconfig.dir_of(d)
     n = cli.nest_of()
     if n.on:
-        out.push(tsconfig.dir_of(cfg) + "/nest-cli.json")
+        out.push(nest.file(tsconfig.dir_of(cfg)))
         for f in nest.asset_files(n):        # (a changed one is copied by the build)
             out.push(f)
     return out

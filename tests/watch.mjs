@@ -85,6 +85,9 @@ export async function runWatch({ bin }) {
     await step('... removed and written again at once', () => { fs.rmSync(at('src/twin.ts')); put('src/twin.ts', 'export const t = 2;\n'); });
     await step('add, change and remove in one go', () => { put('src/one.ts', 'export const one = 1;\n'); put('src/a.ts', FILES['src/a.ts'] + 'import { one } from "./one";\nconsole.log(one);\n'); fs.rmSync(at('src/twin.ts')); });
     await step('an excluded file changed', () => put('src/left.skip.ts', 'export const skipped = 2;\n'));
+    await step('... then imported: it is built, as tsc does', () => put('src/wants.ts', 'export { skipped } from "./left.skip";\nimport "./later.skip";\n'));
+    await step('... and changed again', () => put('src/left.skip.ts', 'export const skipped = 3;\n'));
+    await step('... an excluded file that was imported before it was there', () => put('src/later.skip.ts', 'console.log("later");\n'));
     await step('many files at once', () => { for (const f of ['a', 'b', 'c', 'alias']) put(`src/${f}.ts`, FILES[`src/${f}.ts`] + '\nconsole.log("again");\n'); });
     // the same names come, change and go at every point of the watcher's rounds
     for (let i = 0; i < 150 && p.exitCode === null; i++) {
