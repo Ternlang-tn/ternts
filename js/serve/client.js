@@ -270,7 +270,7 @@
   self.addEventListener('error', (ev) => { if (ev.error instanceof SyntaxError) overlay(ev.error); });
   let queue = Promise.resolve();
   function connect(again) {
-    const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/@ws`);
+    const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/@ws${self.__ternts.css ? '?css=' + self.__ternts.css : ''}`);
     ws.onopen = () => { if (again) location.reload(); };
     ws.onmessage = (ev) => {
       const msg = JSON.parse(ev.data);
@@ -282,5 +282,5 @@
     };
     ws.onclose = () => setTimeout(() => connect(true), 500);
   }
-  connect(false);
+  document.addEventListener('DOMContentLoaded', () => connect(false));   // (after the page's scripts: they say which CSS they have)
 })();

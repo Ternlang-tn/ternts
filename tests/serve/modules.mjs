@@ -13,16 +13,17 @@ put('node_modules/plain/package.json', '{"name":"plain","main":"i.js"}'); put('n
 put('node_modules/newer/package.json', '{"name":"newer","type":"module","main":"i.js"}'); put('node_modules/newer/i.js', 'import old from "old"; export const seen = typeof old + ":" + old.default;');
 put('src/first.ts', ran('first') + 'export {};');
 put('src/last.ts', ran('last') + '(window as any).last = true; export {};');
-put('src/slow.ts', `import "./before";\n${ran('slow starts')}export const v = await new Promise<number>((r) => setTimeout(() => r(42), 60));\nexport let tried = "";\ntry { await Promise.reject(new Error("no")); } catch (e) { tried = (e as Error).message; }\nfor await (const x of [Promise.resolve("x")]) tried += x;\nconst inner = async () => { await null; return 1; };\n${ran('slow ends')}export default inner;`);
+put('src/slow.ts', `import "./before";\n${ran('slow starts')}export const v = await new Promise<number>((r) => setTimeout(() => r(42), 60));\nexport let tried = "";\ntry { await Promise.reject(new Error("no")); } catch (e) { tried = (e as Error).message; }\nfor await (const x of [Promise.resolve("x")]) tried += x;\nconst inner = async () => { await null; return 1; };\nconst short = async (x: any) => await x, two = [async () => (await null, 1), await 2];\nif (two[1] !== 2) throw 1; else { await short(1); }\nclass C { static async m() { for (const x of [1]) { if (x) { await x; } } } } await C.m();\n${ran('slow ends')}export default inner;`);
 put('src/before.ts', ran('before') + 'export {};'); put('src/after.ts', ran('after') + 'import { up } from "./up"; export const back = () => up;');
 put('src/up.ts', `import { v } from "./slow";\nimport "./after";\n${ran('up')}export const up = v + 1;`);
 put('src/lazy.ts', 'import { v } from "./slow2"; export default "lazy " + v;'); put('src/slow2.ts', 'export const v = await Promise.resolve("two");');
 put('src/main.ts', `import old, { other } from "old"; import * as star from "old"; import plain from "plain"; import { seen } from "newer";
 import { up } from "./up"; import { tried } from "./slow"; import { back } from "./after";
+const own = (k: string) => { const got: string[] = []; const require = (x: string) => { got.push(x); }; require("not a module"); return got.length + k; };
 ${ran('main')}const im = await import("old"), pl = await import("plain"), lazy = await import("./lazy");
-(window as any).out = { old, other, star: star.default, plain: plain.a, seen, im: im.default, pl: [pl.default.a, pl.a], up, back: back(), tried, lazy: lazy.default };`);
-const srv = spawn(path.resolve(process.argv[2]), ['serve', P, '--port', '5298'], { env: { ...process.env, TERNTS_SERVE_JS: path.join(import.meta.dirname, '../../js/serve') }, stdio: ['ignore', 'pipe', 'inherit'] });
-await new Promise((r) => { let log = ''; srv.stdout.on('data', (d) => { log += d; if (log.includes('http://')) r(); }); });
+(window as any).out = { old, other, star: star.default, plain: plain.a, seen, im: im.default, pl: [pl.default.a, pl.a], up, back: back(), tried, lazy: lazy.default, own: own("!") };`);
+const srv = spawn(path.resolve(process.argv[2]), ['serve', P, '--port', '5298'], { env: { ...process.env, TERNTS_SERVE_JS: path.join(import.meta.dirname, '../../js/serve') }, stdio: ['ignore', 'pipe', 'pipe'] }); let log = ''; srv.stderr.on('data', (d) => log += d);
+await new Promise((r) => { srv.stdout.on('data', (d) => { log += d; if (log.includes('http://')) r(); }); });
 const br = await chromium.launch({ channel: 'chrome', headless: true }); let bad = 0;
 const eq = (n, a, b) => { try { assert.deepStrictEqual(a, b); console.log('PASS', n); } catch { bad++; console.log('FAIL', n, JSON.stringify(a), 'want', JSON.stringify(b)); } };
 try {
@@ -33,6 +34,7 @@ try {
   eq("a package that is follows Node's rules", o.seen, 'object:chart');
   eq('top-level await: what imports it waits', [o.up, o.back, o.tried], [43, 43, 'nox']);
   eq('top-level await behind import()', o.lazy, 'lazy two');
+  eq('a function of its own called require', [o.own, /not a module/.test(log)], ['1!', false]);
   eq('in order', await p.evaluate(() => window.ran), ['first', 'before', 'slow starts', 'slow ends', 'after', 'up', 'main', 'last']);
   await p.evaluate(() => { window.out = undefined; }); put('src/slow2.ts', 'export const v = await Promise.resolve("three");');
   await p.waitForFunction(() => window.out?.lazy === 'lazy three', null, { timeout: 5000 }).then(() => eq('saving one that waits', 1, 1), () => eq('saving one that waits', 0, 1));

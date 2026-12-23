@@ -68,17 +68,21 @@ fn run(opt: Options):
         if p == "":
             fail(f"can't find {e}, which index.html loads")
         ids.push(module_id(&g, real(p), &fresh))
-    read_from(&g, site.cfg, fresh)
+    later: [int] = []
+    first = read_now(&g, site.cfg, fresh, &later)
     notes: [str] = []
     read_from(&g, site.cfg, find_classes(&g, site.cfg, [], true, &notes))
     live = Live(g, ids, [], [], 1)
     split_buckets(&live)
     report(live.g, site.cfg, 0)
-    n = len(live.g.mods)
+    n = len(first)
     state = task.shared(live)
     clients = task.shared(Clients([], 1))
+    reading = site.cfg
     site.cfg.res = forget(site.cfg.res)  # (drops what the first read looked up)
-    srv = routes(site, state, clients)
+    none: [int] = []
+    asked = task.shared(none)
+    srv = routes(site, state, clients, asked)
     srv.listen(site.host, site.port, fn(req) guard(site, req, fn(q) other(site, state.get(), q)))
     print(f"  ternts serve  {n} modules in {(time.mono_ns() - t0) / 1000000} ms\n  http://localhost:{srv.port}{set.base}")
     for n in set.notes:
@@ -86,7 +90,67 @@ fn run(opt: Options):
     for n in notes:
         print("  note: " + n)
     os.flush()
+    read_rest(reading, state, clients, asked, later)
     watch(site, state, clients)
+
+# Reads what's behind import() while the page is being used: first what a page asks for.
+fn read_rest(c: Config, state: shared[Live], clients: shared[Clients], asked: shared[[int]], first: [int]):
+    t0 = time.mono_ns()
+    later = first
+    at = 0
+    n = 0
+    l = state.get()
+    while true:
+        batch: [int] = []
+        for id in asked.update(fn(a) all_of(&a)):
+            if id < len(l.g.mods) and not l.g.mods[id].read and not (id in batch):
+                batch.push(id)
+        wanted = len(batch) > 0
+        while not wanted and at < len(later) and len(batch) < AT_ONCE:
+            if not l.g.mods[later[at]].read and not (later[at] in batch):
+                batch.push(later[at])
+            at += 1
+        if len(batch) == 0:
+            if at >= len(later):
+                break
+            continue
+        done = read_now(&l.g, c, batch, &later)
+        n += len(done)
+        notes: [str] = []
+        sheets = find_classes(&l.g, c, done, false, &notes)
+        read_from(&l.g, c, sheets)
+        l.version += 1
+        state.set(l)
+        for id in done:
+            report_one(l.g, c, id)
+        if len(sheets) > 0:
+            broadcast(clients, update_of(l, sheets, sheets))
+    if n > 0:
+        print(f"  and {n} more, behind import(), in {(time.mono_ns() - t0) / 1000000} ms")
+        os.flush()
+
+const AT_ONCE = 64
+
+fn all_of(a: mut [int]) [int]:
+    x = a
+    a = []
+    return x
+
+# The graph once `id` has been read.
+fn when_read(state: shared[Live], asked: shared[[int]], id: int) Live:
+    l = state.get()
+    if id < 0 or id >= len(l.g.mods) or l.g.mods[id].read:
+        return l
+    asked.update(fn(a) a.push(id))
+    for i in 0..15000:
+        time.sleep(4)
+        l = state.get()
+        if l.g.mods[id].read:
+            break
+    return l
+
+fn update_of(l: Live, changed: [int], ids: [int]) str:
+    return f"{{\"type\":\"update\",\"version\":{l.version},\"changed\":{json.encode(changed)},\"ids\":{json.encode(ids)}}}"
 
 fn load_site(root: str, opt: Options, set: Settings) Site:
     o = ts.opts()
@@ -96,7 +160,7 @@ fn load_site(root: str, opt: Options, set: Settings) Site:
     cdir = upward(root, fn(d) fs.exists(d + "/tsconfig.json"))
     if cdir != "":
         # (a solution-style tsconfig.json leaves the app's options to tsconfig.app.json)
-        f = cdir + "/tsconfig.app.json" if fs.exists(cdir + "/tsconfig.app.json") else cdir + "/tsconfig.json"
+        f = set.tsconfig if set.tsconfig != "" and is_file(set.tsconfig) else cdir + "/tsconfig.app.json" if fs.exists(cdir + "/tsconfig.app.json") else cdir + "/tsconfig.json"
         c = tsconfig.load(f)
         if c.err != "":
             fail(c.err)
@@ -220,16 +284,16 @@ fn param_id(l: Live, req: http.Request, name: str) int:
     id = req.param_int(name, -1)
     return id if id < len(l.g.mods) else -1
 
-fn routes(s: Site, state: shared[Live], clients: shared[Clients]) http.Server:
+fn routes(s: Site, state: shared[Live], clients: shared[Clients], asked: shared[[int]]) http.Server:
     r = http.new_server()
     get(r, s, "/@ternts/client.js", fn(req) js(prelude(s, false)))
     get(r, s, "/@ternts/start.js", fn(req) js(starts(state.get().entries)))
     get(r, s, "/@b/{k}", fn(req) bucket(s, state.get(), req))
-    get(r, s, "/@c/{id}", fn(req) chunk(s, state.get(), req))
-    get(r, s, "/@w/{id}/{name}", fn(req) worker(s, state.get(), req))
+    get(r, s, "/@c/{id}", fn(req) chunk(s, when_read(state, asked, req.param_int("id", -1)), req))
+    get(r, s, "/@w/{id}/{name}", fn(req) worker(s, when_read(state, asked, req.param_int("id", -1)), req))
     get(r, s, "/@u/{ids}", fn(req) update(s, state.get(), req))
     get(r, s, "/@a/{id}/{name}", fn(req) asset(state.get(), req))
-    r.add_route("GET", "/@ws", fn(req) guard(s, req, http.ws_upgrade), fn(req, ws) live_socket(clients, req, ws), http.no_sse, false)
+    r.add_route("GET", "/@ws", fn(req) guard(s, req, http.ws_upgrade), fn(req, ws) live_socket(clients, state, req, ws), http.no_sse, false)
     return r
 
 fn get(r: http.Server, s: Site, path: str, h: fn(http.Request) http.Response):
@@ -252,7 +316,13 @@ fn bucket(s: Site, l: Live, req: http.Request) http.Response:
     k = req.param_int("k", -1)
     if k < 0 or k >= len(l.buckets):
         return http.not_found()
-    return cached(req, stamp(l.g, s.cfg, l.buckets[k]), fn() define_all(l.g, s.cfg, l.buckets[k]))
+    return cached(req, stamp(l.g, s.cfg, l.buckets[k]), fn() define_all(l.g, s.cfg, l.buckets[k]) + (f"__ternts.css={json.encode(l.g.classes_tag)};\n" if has_sheet(l.g, l.buckets[k]) else ""))
+
+fn has_sheet(g: Graph, ids: [int]) bool:
+    for id in ids:
+        if g.mods[id].tailwind >= 3:
+            return true
+    return false
 
 fn chunk(s: Site, l: Live, req: http.Request) http.Response:
     id = param_id(l, req, "id")
@@ -354,7 +424,7 @@ fn other(s: Site, l: Live, asked: http.Request) http.Response:
     r.set_header("Cache-Control", "no-cache")
     return r
 
-fn live_socket(clients: shared[Clients], req: http.Request, ws: http.Socket):
+fn live_socket(clients: shared[Clients], state: shared[Live], req: http.Request, ws: http.Socket):
     origin = req.header("origin")
     k = origin.find("://")
     if k < 0 or origin[k + 3..] != req.header("host"):
@@ -363,6 +433,13 @@ fn live_socket(clients: shared[Clients], req: http.Request, ws: http.Socket):
     out: chan[str] = task.channel(64)
     id = clients.update(fn(c) add_client(&c, out))
     sender = task.spawn(fn() send_all(ws, out))
+    l = state.get()
+    if req.query("css") != "" and req.query("css") != l.g.classes_tag:
+        sheets: [int] = []                       # (its Tailwind CSS is from before some page was read)
+        for id in 0..len(l.g.mods):
+            if l.g.mods[id].tailwind >= 3 and l.g.mods[id].read:
+                sheets.push(id)
+        out.send(update_of(l, sheets, sheets))
     msg = ""
     while ws.next(&msg):
         pass
@@ -504,4 +581,4 @@ fn watch(s: Site, state: shared[Live], clients: shared[Clients]):
         if err != "":
             broadcast(clients, "{\"type\":\"error\",\"message\":" + json.encode(err) + "}")
         else:
-            broadcast(clients, f"{{\"type\":\"update\",\"version\":{l.version},\"changed\":{json.encode(moved)},\"ids\":{json.encode(ids)}}}")
+            broadcast(clients, update_of(l, moved, ids))

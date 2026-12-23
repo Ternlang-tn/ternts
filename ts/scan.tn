@@ -173,6 +173,7 @@ fn scan(src: str, want_comps: bool, want_names: bool) Scan:
     dead_b = -1
     fn_depth = 0
     i = 0
+    own_end = 0
     while i < n:
         if t.kind[i] != T_NAME:
             i += 1
@@ -185,7 +186,9 @@ fn scan(src: str, want_comps: bool, want_names: bool) Scan:
                 dead_b = b
         elif kw == K_AWAIT and r.await_at < 0 and not in_function(t, i):
             r.await_at = t.a[i]
-        elif kw == K_REQUIRE and not (i >= dead_a and i <= dead_b) and not t_op(t, i - 1, 46):
+        elif kw == K_REQUIRE and i > 0 and t.kind[i - 1] == T_NAME and (t.kw[i - 1] == K_CONST or t.kw[i - 1] == K_LET or t.kw[i - 1] == K_VAR or t.kw[i - 1] == K_FUNCTION):
+            own_end = max(own_end, block_end(t, i))   # (a `require` of its own)
+        elif kw == K_REQUIRE and i >= own_end and not (i >= dead_a and i <= dead_b) and not t_op(t, i - 1, 46):
             if t_op(t, i + 1, 40) and i + 3 < n and t.kind[i + 2] == T_STR and t_op(t, i + 3, 41):
                 add_dep(&r, t_str(src, t, i + 2), DEP_REQUIRE)
                 i += 4
@@ -338,15 +341,37 @@ fn find_comps(src: str, t: Toks, out: mut [Comp]):
                 c.hooks.push(src[t.a[s]..t.b[k]])
         out.push(c)
 
-# Is a token in a function's body (or an arrow's)? For an `await` outside any.
-fn in_function(t: Toks, i: int) bool:
+# Where the block around a token ends.
+fn block_end(t: Toks, i: int) int:
     k = i - 1
     while k >= 0:
         if t_op(t, k, 41) or t_op(t, k, 93) or t_op(t, k, 125):
-            k = t.mate[k] - 1 if t.mate[k] >= 0 and t.mate[k] < k else k - 1
+            k = t.mate[k] if t.mate[k] >= 0 and t.mate[k] < k else k
+        elif t_op(t, k, 123):
+            return t.mate[k] if t.mate[k] > k else len(t.kind)
+        k -= 1
+    return len(t.kind)
+
+# Is a token in a function's body (or an arrow's)? For an `await` outside any.
+fn in_function(t: Toks, i: int) bool:
+    k = i - 1
+    past_end = false                             # past where an arrow before here would have ended
+    while k >= 0:
+        if t_op(t, k, 41) or t_op(t, k, 93) or t_op(t, k, 125):
+            m = t.mate[k]
+            if m < 0 or m >= k:
+                k -= 1
+            elif t_op(t, k, 125) and t_op(t, m - 1, O_ARROW):
+                k = m - 2
+            else:
+                k = m - 1
             continue
-        if t_op(t, k, O_ARROW):
+        if t_op(t, k, O_ARROW) and not past_end:
             return true
+        if t_op(t, k, 59) or t_op(t, k, 44):
+            past_end = true
+        elif t_op(t, k, 40) or t_op(t, k, 91) or t_op(t, k, 123):
+            past_end = false
         if t_op(t, k, 123):
             if t_op(t, k - 1, O_ARROW):
                 return true

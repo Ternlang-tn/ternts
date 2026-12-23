@@ -35,12 +35,13 @@ struct Settings:
     ejs: bool               # index.html is a template
     ejs_data: V
     scss_head: str          # css.preprocessorOptions.scss.additionalData
+    tsconfig: str           # vite-tsconfig-paths' project ("": the nearest)
     eval: Eval              # for the functions in it (a proxy's rewrite)
 
 const CONFIGS = ["vite.config.ts", "vite.config.mts", "vite.config.js", "vite.config.mjs", "vite.config.cts", "vite.config.cjs"]
 
 fn no_settings(root: str) Settings:
-    return Settings("", [], root, "/", "", "", ["VITE_"], [], [], 0, "", [], false, false, V.VUndef, "", evaluator("", root + "/x"))
+    return Settings("", [], root, "/", "", "", ["VITE_"], [], [], 0, "", [], false, false, V.VUndef, "", "", evaluator("", root + "/x"))
 
 fn read_settings(dir: str) Settings:
     s = no_settings(dir)
@@ -202,7 +203,7 @@ fn read_server(s: mut Settings, v: V):
         note_unknown(&s, "server.proxy", list)
 
 # Built in, or only for production builds.
-const FINE = " @vitejs/plugin-react @vitejs/plugin-react-swc @vitejs/plugin-react-refresh vite-tsconfig-paths vite-plugin-sitemap vite-plugin-compression vite-plugin-compression2 rollup-plugin-visualizer vite-bundle-visualizer vite-bundle-analyzer @vitejs/plugin-legacy vite-plugin-inspect vite-plugin-dts vite-plugin-imagemin vite-plugin-image-optimizer vite-plugin-static-copy-build @rollup/plugin-terser vite-plugin-minify vite-plugin-webfont-dl vite-plugin-css-injected-by-js vite-plugin-singlefile vite-plugin-lib-inject-css @sentry/vite-plugin vite-plugin-remove-console vite-plugin-full-reload "
+const FINE = " @vitejs/plugin-react @vitejs/plugin-react-swc @vitejs/plugin-react-refresh vite-plugin-sitemap vite-plugin-compression vite-plugin-compression2 rollup-plugin-visualizer vite-bundle-visualizer vite-bundle-analyzer @vitejs/plugin-legacy vite-plugin-inspect vite-plugin-dts vite-plugin-imagemin vite-plugin-image-optimizer vite-plugin-static-copy-build @rollup/plugin-terser vite-plugin-minify vite-plugin-webfont-dl vite-plugin-css-injected-by-js vite-plugin-singlefile vite-plugin-lib-inject-css @sentry/vite-plugin vite-plugin-remove-console vite-plugin-full-reload "
 const FRAMEWORKS = {"@sveltejs/kit/vite": "SvelteKit", "@sveltejs/vite-plugin-svelte": "Svelte", "@vitejs/plugin-vue": "Vue", "@vitejs/plugin-vue2": "Vue", "vite-plugin-solid": "Solid", "@builder.io/qwik/optimizer": "Qwik", "@remix-run/dev": "Remix", "@react-router/dev/vite": "React Router's framework mode", "@tanstack/react-start/plugin/vite": "TanStack Start", "@analogjs/vite-plugin-angular": "Angular", "astro/config": "Astro"}
 
 fn read_plugin(s: mut Settings, v: V):
@@ -228,6 +229,11 @@ fn known_plugin(s: mut Settings, mod: str, name: str, args: [V]):
     opt = cfg_arg(args, 0)
     if mod in FRAMEWORKS:
         fail(f"{FRAMEWORKS[mod]} isn't supported: this server is for React and plain TypeScript apps")
+    if mod == "vite-tsconfig-paths":
+        for p in texts(member_or(e, opt, "projects")):
+            if s.tsconfig == "":
+                s.tsconfig = tsconfig.join_path(tsconfig.dir_of(s.file), p)
+        return
     if FINE.find(" " + mod + " ") >= 0:
         return
     match mod:

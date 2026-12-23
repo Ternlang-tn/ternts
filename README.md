@@ -53,7 +53,8 @@ ternts serve              # React + TypeScript on http://localhost:5173
 ```
 
 One binary, no Node process. It has Fast Refresh, CSS, CSS modules, SCSS, npm packages, workers,
-`import()`, `import.meta.glob`, `.env` files and tsconfig `paths`. Importing a few names from a big
+`import()`, `import.meta.glob`, `.env` files and tsconfig `paths`. What's behind `import()` is read
+after the server is up, first what a page asks for. Importing a few names from a big
 package's index (an icon library, `date-fns`) loads the files that define them, not all of it, when
 the package's `sideEffects` allows that.
 

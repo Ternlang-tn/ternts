@@ -34,6 +34,7 @@ struct Mod:
     files: [str]            # Sass partials it's made from
     files_at: float         # their newest change
     tailwind: int           # a Tailwind stylesheet: its major version
+    read: bool              # (one only import() leads to is read later)
 
 struct Config:
     root: str               # the app's directory
@@ -361,7 +362,7 @@ fn module_id(g: mut Graph, key: str, fresh: mut [int]) int:
         return g.index[key]
     id = len(g.mods)
     path, query = split_query(key)
-    g.mods.push(Mod(path, kind_of(path, query), is_user(path), 1, [], [], 0, 0.0, "", [], 0.0, 0))
+    g.mods.push(Mod(path, kind_of(path, query), is_user(path), 1, [], [], 0, 0.0, "", [], 0.0, 0, false))
     g.index[key] = id
     fresh.push(id)
     return id
@@ -382,7 +383,19 @@ fn key_of(m: Mod) str:
 # Reads the modules in `todo` and everything new they load, a round at a time, each round's files
 # in parallel. Ids are given in order, so the same app always gets the same ids.
 fn read_from(g: mut Graph, c: Config, first: [int]):
+    later: [int] = []
+    read_now(&g, c, first, &later)
+    while len(later) > 0:
+        next = later
+        later = []
+        read_now(&g, c, next, &later)
+
+# The same without what only an import() or a worker leads to: that goes in `later`. Gives what it read.
+fn read_now(g: mut Graph, c: Config, first: [int], later: mut [int]) [int]:
+    all: [int] = []
     todo = first
+    for id in first:
+        g.mods[id].read = true
     while len(todo) > 0:
         found = [Found(Text("", [], 1, "", []), [], 0, 0.0, 0)] * len(todo)
         keys: [str] = []
@@ -392,7 +405,9 @@ fn read_from(g: mut Graph, c: Config, first: [int]):
         parallel for k in 0..len(keys):
             found[k] = find_all(c, keys[k], classes)
         fresh: [int] = []
+        next: [int] = []
         for k in 0..len(todo):
+            all.push(todo[k])
             to: [int] = []
             for f in found[k].files:
                 to.push(module_id(&g, f, &fresh))
@@ -406,7 +421,15 @@ fn read_from(g: mut Graph, c: Config, first: [int]):
             g.mods[id].files = found[k].text.files
             g.mods[id].files_at = newest(found[k].text.files)
             g.mods[id].tailwind = found[k].tailwind
-        todo = fresh
+            for i, t in to:
+                if t >= 0 and not g.mods[t].read:
+                    if g.mods[id].deps[i].kind == ts.DEP_REQUIRE or g.mods[t].kind == K_ASSET:
+                        g.mods[t].read = true
+                        next.push(t)
+                    else:
+                        later.push(t)
+        todo = next
+    return all
 
 fn newest(files: [str]) float:
     t = 0.0
