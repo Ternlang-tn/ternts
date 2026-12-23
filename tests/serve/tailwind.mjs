@@ -13,8 +13,9 @@ put('vite.config.ts', "import { defineConfig } from 'vite'; import tailwindcss f
 put('src/main.tsx', "import { createRoot } from 'react-dom/client'; import './styles/index.css'; import App from './App'; createRoot(document.getElementById('root')!).render(<App />);");
 const app = (cls) => `import { useState } from 'react'; export default function App() { const [n, set] = useState(0); return <button id="b" className="${cls}" onClick={() => set(n + 1)}>{n}</button>; }`;
 put('src/App.tsx', app('w-40 bg-brand hover:opacity-50 md:h-12'));
-put('src/styles/index.css', "@import 'tailwindcss'; @import './theme.css'; @source '../../content'; .card { @apply p-3 font-bold; }");
+put('src/styles/index.css', "@import 'tailwindcss'; @import './theme.css'; @import '@look/more.css'; @source '../../content'; .card { @apply p-3 font-bold; }");
 put('src/styles/theme.css', '@theme { --color-brand: rgb(1 2 3); }');
+put('tsconfig.json', '{"compilerOptions":{"paths":{"@look/*":["./look/*"]}}}'); put('look/more.css', '.more { width: 77px; }');
 put('content/post.md', 'has `mt-[13px]` in it');
 let out = ''; const srv = spawn(bin, ['serve', d, '--port', '5341'], { env: { ...process.env, TERNTS_SERVE_JS: path.join(import.meta.dirname, '../../js/serve') } }); srv.stdout.on('data', (x) => out += x); srv.stderr.on('data', (x) => out += x);
 const b = await chromium.launch({ channel: 'chrome', headless: true }); const p = await b.newPage({ viewport: { width: 1000, height: 700 } });
@@ -28,6 +29,7 @@ try {
   is('spacing, and a breakpoint', [await css('width'), await css('height')], ['160px', '48px']);
   is('a class in index.html', await css('paddingLeft', 'body'), '8px');
   is('@source and @apply', await p.evaluate(() => { const e = document.createElement('i'); e.className = 'card mt-[13px]'; document.body.append(e); const s = getComputedStyle(e); return [s.marginTop, s.paddingTop, s.fontWeight]; }), ['13px', '12px', '700']);
+  is('a stylesheet by tsconfig paths', await p.evaluate(() => { const e = document.createElement('p'); e.className = 'more'; document.body.append(e); return getComputedStyle(e).width; }), '77px');
   await p.click('#b'); await p.click('#b');
   put('src/App.tsx', app('w-52 bg-brand/50 rotate-3'));
   is('an edit brings new classes', await until(() => css('width'), '208px'), '208px');

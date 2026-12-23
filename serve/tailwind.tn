@@ -34,7 +34,10 @@ fn sheet_at(c: Config, given: str, dir: str) str:
     for e in ["", ".css"]:
         if is_file(p + e):
             return real(p + e)
-    return "" if spec.starts_with(".") or tsconfig.is_abs(spec) else package_css(c.res, spec, dir)
+    if spec.starts_with(".") or tsconfig.is_abs(spec):
+        return ""
+    own = from_paths(c.res, spec, true)          # (tsconfig's paths)
+    return real(own) if own.ends_with(".css") else package_css(c.res, spec, dir)
 
 # What a stylesheet is made from besides itself: its imports, and where @source looks.
 fn sheet_files(out: tw.Out) [str]:

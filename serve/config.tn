@@ -990,6 +990,11 @@ fn primary(e: mut Eval) V:
     if kw == ts.K_IMPORT and ts.t_op(e.t, at + 1, 46):
         e.i += 3
         return V.VRef("", "import.meta")
+    if kw == ts.K_REQUIRE and ts.t_op(e.t, at + 1, 46) and tok(e, at + 2) == "resolve" and ts.t_op(e.t, at + 3, 40):
+        e.i += 3
+        a = arguments(&e)
+        p = lookup(plain_resolver(), arg_str(a, 0, "."), e.dir, false)
+        return V.VUnk("require.resolve()") if p == "" or p == EMPTY else V.VStr(real(p))
     if kw == ts.K_IMPORT or kw == ts.K_REQUIRE:
         e.i += 1
         if on(e, 40):

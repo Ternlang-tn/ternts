@@ -21,7 +21,7 @@ const o=await p.evaluate(()=>({...window.out,err:document.getElementById('ternts
 eq('base redirect',new URL(p.url()).pathname,'/sub/'); eq('title',await p.title(),'Hi there'); eq('ejs',await p.textContent('#ejs'),'dev ejs');
 eq('alias',o.alias,'hihi'); eq('a package\'s "browser" files',o.swapped,[true,"other"]); eq('raw',o.text,'# note\n'); eq('inline css',o.css,'.q{color:red}\n'); eq('svg url',/^\/@a\/\d+\/icon\.svg$/.test(o.url),true);
 eq('glob lazy',o.lazy,['./pages/a.tsx','./pages/b.tsx','./pages/deep/c.tsx']); eq('glob eager',o.eager,{'./pages/a.tsx':'a','./pages/b.tsx':'b'}); eq('glob raw',o.raws,{'/src/note.md':'# note\n'}); eq('glob page',o.page,'deep/c');
-eq('define',o.define,['1.2.3',7,'plug']); eq('env',o.env,{DEV:true,PROD:false,SSR:false,MODE:'development',BASE_URL:'/sub/',VITE_TITLE:'Hi there',APP_KEY:'k1'});
+eq('define',o.define,['1.2.3',7,'plug','react/index.js']); eq('env',o.env,{DEV:true,PROD:false,SSR:false,MODE:'development',BASE_URL:'/sub/',VITE_TITLE:'Hi there',APP_KEY:'k1'});
 eq('worker',o.worker,10); eq('proxy',o.api,{u:'/api/x?y=1',m:'POST',b:'abc',h:o.api?.h}); eq('proxy rewrite',o.re,{u:'/new/z',m:'GET',b:'',h:'127.0.0.1:5298'});
 eq('svg component',await p.evaluate(()=>{const s=document.getElementById('ic');return [s.getAttribute('width'),s.getAttribute('class'),s.getAttribute('stroke-width'),s.style.fill,s.querySelector('path').getBBox().width,s.namespaceURI,!!document.getElementById('ic2')]}),['40','x','2','red',8,'http://www.w3.org/2000/svg',true]);
 eq('scss additionalData',await p.evaluate(()=>getComputedStyle(document.getElementById('b')).color),'rgb(1, 2, 3)'); eq('pwa hook',await p.textContent('#b'),'false');
