@@ -57,5 +57,19 @@ export async function runPlugins({ bin }) {
     for (let i = 0; i < 100 && !text.includes('third memo'); i++) { await new Promise((r) => setTimeout(r, 50)); text = await code(get); }
     has('a save while it runs', text, ['memo:third memo']);
   });
+  // A repeat start is answered from the disk: the plugins aren't even loaded, whatever they did in the background and in whatever order files were read.
+  const woken = path.join(tmp, 'woken'), times = () => fs.readFileSync(woken, 'utf8').length, names = [...'abcdefghijkl'];
+  for (const n of names) fs.writeFileSync(path.join(dir, `src/${n}.ts`), `import v from "virtual:${n}";\nexport const ${n}: string = "file ${n} " + v;\n${'export const pad = 1;\n'.repeat(n.charCodeAt(0) % 5 * 200)}`.replace(/(export const pad = 1;\n)+/, (m) => m.split('\n').filter(Boolean).map((_, i) => `export const pad${i} = ${i};`).join('\n')));
+  fs.writeFileSync(path.join(dir, 'src/main.ts'), names.map((n) => `import { ${n} } from "./${n}";\n`).join('') + `console.log(${names.join(', ')});\n`);
+  fs.writeFileSync(path.join(dir, 'vite.config.ts'), `import fs from 'node:fs'; fs.appendFileSync(${JSON.stringify(woken)}, 'x'); let ids = [], seen = 0;
+export default { plugins: [{ name: 'many', configureServer(s: any) { setTimeout(() => ids.push(Math.random()), 0); setTimeout(() => ids.push(Math.random()), 30); s.middlewares.use((req: any, res: any, next: any) => { if (req.headers['x-mine']) return res.end('mine'); next(); }); },
+  resolveId: (id: string) => id.startsWith('virtual:') ? '\\0' + id : undefined, load: (id: string) => id.startsWith('\\0virtual:') ? 'export default "made ' + id.slice(9) + '"' : undefined,
+  transform(code: string, id: string) { if (id.endsWith('.ts')) { seen++; return code.replace('file ', 'read '); } } }] };\n`);
+  const every = names.flatMap((n) => [`read ${n} `, `made ${n}`]);
+  await session(async (get) => { has('many made-up modules', await code(get), every); });
+  const first = times(); let same = true;
+  for (let i = 0; i < 4; i++) await session(async (get) => { const text = await code(get); same &&= every.every((x) => text.includes(x)); });
+  res.check(`repeat starts leave the plugins asleep (loaded ${times() - first} more times in 4 starts)`, times() === first && first > 0 && same);
+  await session(async (get) => { has('a request they do answer wakes them', (await get('/zz', { headers: { 'x-mine': '1' } })).text, ['mine']); });
   return res;
 }

@@ -38,6 +38,8 @@ fn made(vm: mut Vm, path: str):                                # it wrote this: 
             vm.seen["S " + p] = "2"
         elif i.exists:
             vm.seen["R " + p] = short_hash(fs.read(p))
+            if "S " + p in vm.seen:              # (that it was missing before is what it no longer finds)
+                vm.seen["S " + p] = "1"
         else:
             vm.seen["S " + p] = "0"
 

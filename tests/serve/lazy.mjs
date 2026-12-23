@@ -8,7 +8,7 @@ const P = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ternts-lazy-'))
 const put = (f, t) => { const at = path.join(P, f); fs.mkdirSync(path.dirname(at), { recursive: true }); fs.writeFileSync(at, t); };
 put('package.json', '{"type":"module"}'); put('index.html', '<div id="root"></div><script type="module" src="/src/main.ts"></script>');
 fs.mkdirSync(P + '/node_modules'); fs.symlinkSync(fs.realpathSync(path.join(process.argv[3], 'tailwindcss')), P + '/node_modules/tailwindcss');
-const N = 3000, filler = 'export const x = [' + '{ a: 1, b: "two", c: () => null },'.repeat(150) + '];';
+const N = 9000, filler = 'export const x = [' + '{ a: 1, b: "two", c: () => null },'.repeat(150) + '];';
 for (let i = 0; i < N; i++) put(`src/fill/f${i}.ts`, filler);
 put('src/many.ts', Array.from({ length: N }, (_, i) => `export const l${i} = () => import("./fill/f${i}");`).join('\n'));
 put('src/main.css', '@import "tailwindcss";');

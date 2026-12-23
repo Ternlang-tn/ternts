@@ -4,6 +4,7 @@
 # kept relative to the checkout.
 import crypto
 import fs
+import json
 import os
 import re
 import time
@@ -48,6 +49,9 @@ struct Host:
     files: {str: Known}
     files_new: bool
     now_: {str: str}                 # what was looked at already in this run
+    heads: {str: str}                # the headers of the request being answered
+    made: {str: [str]}               # for the server: the modules that aren't files, as they are until something changes
+    unsteady: int                    # answers that came out different when asked again
     started: int                     # ms the engine took to start, if it did
     hits, runs, replays: int
     err: str                         # why the plugins couldn't start
@@ -104,7 +108,7 @@ fn checkout_of(root: str) str:
 
 fn new_host(root: str, mode: str, command: str, skip: str, hot: str, dir: str) Host:
     r = fs.realpath(root)
-    h = Host(r, checkout_of(r), [mode, command, skip, hot], "automatic react React.createElement React.Fragment", dir, [], "", false, "", false, false, false, false, false, "", "", {}, [], [], {}, {}, [], {}, 0, false, {}, false, {}, -1, 0, 0, 0, "")
+    h = Host(r, checkout_of(r), [mode, command, skip, hot], "automatic react React.createElement React.Fragment", dir, [], "", false, "", false, false, false, false, false, "", "", {}, [], [], {}, {}, [], {}, 0, false, {}, false, {}, {}, {}, 0, -1, 0, 0, 0, "")
     if dir != "":
         t = unpack(fs.read(files_at(h)))
         for i in 0..len(t) / 4:
@@ -131,7 +135,12 @@ fn file_hash(h: mut Host, p: str) str:
         h.files_new = true
     return x
 
+fn head_hash(h: Host, name: str) str:
+    return short_hash(json.encode(h.heads) if name == "*" else h.heads.get(name, "\x01"))
+
 fn is_now(h: mut Host, key: str) str:            # what looking again would give
+    if key.starts_with("H "):                    # a header ("*": all of them)
+        return head_hash(h, key[2..])
     if key in h.now_:
         return h.now_[key]
     p = key[2..]
@@ -189,6 +198,8 @@ fn ask(h: mut Host, op: str, args: [str]) [str]: # ["ok", ...] or ["error", mess
     d = h.vm[0].dollar
     k = atom(&h.vm[0], "out")
     v = get(&h.vm[0], d, k)
+    dice = atom(&h.vm[0], "dice")
+    h.vm[0].diced = get(&h.vm[0], d, dice) == TRUE     # (not what background work drew since)
     if not is_obj(v):
         return ["error", "a plugin never answered"]
     out: [str] = []
@@ -250,11 +261,17 @@ fn told(h: mut Host, t: [str]):                 # what `open` said of them
 
 # A request that may be one of the plugins' own routes: status, headers (JSON) and body (base64), or [] when
 # none of them wants it. Only that is remembered, and only until the engine runs: an answer may change by itself.
-fn respond(h: mut Host, url: str, given: str) [str]:
+fn respond(h: mut Host, url: str, given: str, heads: {str: str}) [str]:
+    h.heads = heads
     if len(h.vm) == 0:
         r = question(&h, "request", url, given)
+        save(&h)
         return r[1..] if r[0] == "ok" and r[1] != "next" else []
     r = run_live(&h, "request", url, given)
+    if r[0] == "ok" and r[1] == "next" and h.dir != "" and not h.vm[0].diced:
+        any = asked_key(h, "request", url, given)
+        remember(&h, short_hash(any + "0"), any, given, r, true)    # (so the next start needn't wake them to hear it)
+        save(&h)
     if r[0] != "ok":
         return ["500", "[]", crypto.base64(r[1])]
     return r[1..] if r[1] != "next" else []
@@ -331,6 +348,7 @@ fn changed(h: mut Host, file: str) str:
 # Files changed: look again. (What was kept is still right for what it was made from.)
 fn look_again(h: mut Host):
     h.now_ = {}
+    h.made = {}
 
 fn save(h: mut Host):
     if h.dir == "":
@@ -420,7 +438,12 @@ fn run_live(h: mut Host, op: str, a: str, b: str) [str]:
     h.vm[0].clock = []
     h.vm[0].diced = false
     h.runs += 1
-    return ask(&h, op, [a, b, h.jsx])
+    r = ask(&h, op, [a, b, json.encode(h.heads) if op == "request" else h.jsx])
+    if op == "request" and len(r) > 2 and r[1] == "next":
+        for n in r[2].split("\n"):
+            if n != "":
+                h.vm[0].seen["H " + n] = head_hash(h, n)
+    return r
 
 fn replay(h: mut Host, file: str):               # tells the running plugins what the cache answered ("": all of it)
     rest: [Call] = []
@@ -435,6 +458,9 @@ fn replay(h: mut Host, file: str):               # tells the running plugins wha
 
 # One answer. A file's own hooks are taken to depend on what they looked at and on the hooks before them on the
 # same file; a module only plugins know (`virtual:uno.css`) on everything asked before it.
+fn asked_key(h: Host, op: str, a: str, b: str) str:
+    return short_hash(pack([op, hide_root(h, a), hide_root(h, b), h.jsx]))
+
 fn question(h: mut Host, op: str, a: str, b: str) [str]:
     if h.session == "":
         open_session(&h)
@@ -449,7 +475,7 @@ fn question(h: mut Host, op: str, a: str, b: str) [str]:
         before = h.hist
         if real:
             before = h.done["f" + file] if "f" + file in h.done and a != file else 0
-    any = short_hash(pack([op, hide_root(h, a), hide_root(h, b), h.jsx]))
+    any = asked_key(h, op, a, b)
     key = short_hash(any + str(before))
     if h.dir != "" and key in h.kept:
         l = h.kept[key]
@@ -487,7 +513,7 @@ fn question(h: mut Host, op: str, a: str, b: str) [str]:
     hear(&h, Call(op, a, b, []))
     if op == "request" and r[0] == "ok" and r[1] != "next":
         return r
-    if h.dir != "" and r[0] == "ok" and not dated(h, r) and (not h.vm[0].diced or steady(&h, key, r)):
+    if h.dir != "" and r[0] == "ok" and not dated(h, r) and (not h.vm[0].diced or steady(&h, key, r) or steady_now(&h, op, a, b, r)):
         remember(&h, key, any, b, r, real)
     return r
 
@@ -511,6 +537,22 @@ fn steady(h: mut Host, key: str, r: [str]) bool:
     return false
 
 const AS_GIVEN = "\x00="                          # an answer that is the text it was asked about
+
+# The same, asked at once a second time: unless it's an answer the plugin kept, which draws nothing.
+fn steady_now(h: mut Host, op: str, a: str, b: str, r: [str]) bool:
+    if h.unsteady >= 3 or op == "request":       # (these plugins' answers do depend on them)
+        return false
+    seen = h.vm[0].seen
+    r2 = run_live(&h, op, a, b)
+    drew = h.vm[0].diced
+    for k, v in h.vm[0].seen:
+        if not (k in seen):
+            seen[k] = v
+    h.vm[0].seen = seen
+    if drew and pack(r2) == pack(r) and not dated(h, r2):
+        return true
+    h.unsteady += 1
+    return false
 
 fn remember(h: mut Host, key: str, any: str, b: str, r: [str], real: bool):
     late = list_seen(h, h.late)

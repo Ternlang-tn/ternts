@@ -1833,6 +1833,10 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             if vm.tracing:
                 vm.seen["E " + k] = short_hash(v)
             return str_v(&vm, v) if v != "\x01" else UNDEF
+        N_DICED:  # $.diced 1: was a random number drawn? and says whether that counts
+            was = vm.diced
+            vm.diced = a0 == TRUE
+            return TRUE if was else FALSE
         N_ENVNAMES:  # $.env_names 1
             p = to_text(&vm, a0)
             out: [int] = []

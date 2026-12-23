@@ -442,6 +442,13 @@ fn read_from(g: mut Graph, c: Config, first: [int]):
         later = []
         read_now(&g, c, next, &later)
 
+fn find_these(found: mut [Found], c: Config, keys: [str], which: [int], classes: [str]):
+    got = [Found(Text("", [], 1, "", []), [], 0, 0.0, 0)] * len(which)
+    parallel for n in 0..len(which):
+        got[n] = find_all(c, keys[which[n]], classes)
+    for n, k in which:
+        found[k] = got[n]
+
 # The same without what only an import() or a worker leads to: that goes in `later`. Gives what it read.
 fn read_now(g: mut Graph, c: Config, first: [int], later: mut [int]) [int]:
     all: [int] = []
@@ -454,8 +461,20 @@ fn read_now(g: mut Graph, c: Config, first: [int], later: mut [int]) [int]:
         for id in todo:
             keys.push(key_of(g.mods[id]))
         classes = g.classes
-        parallel for k in 0..len(keys):
-            found[k] = find_all(c, keys[k], classes)
+        files: [int] = []
+        made: [int] = []
+        names: [str] = []
+        for k, id in todo:
+            m = g.mods[id]
+            if c.plugins.make and is_user(m.path) and (m.kind == K_PLUGIN or m.kind == K_PLUGIN_CSS) and is_made(m.path):
+                made.push(k)
+                names.push(m.path)
+            else:
+                files.push(k)
+        find_these(&found, c, keys, files, classes)
+        for name in names.sorted():              # (after the files, in the same order each time: they may depend on what came before)
+            _ = plugged(c.plugins, name)
+        find_these(&found, c, keys, made, classes)
         fresh: [int] = []
         next: [int] = []
         for k in 0..len(todo):

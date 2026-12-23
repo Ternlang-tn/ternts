@@ -135,6 +135,18 @@ fn read_rest(c: Config, state: shared[Live], clients: shared[Clients], asked: sh
             report_one(l.g, c, id)
         if len(sheets) > 0:
             broadcast(clients, update_of(l, sheets, sheets))
+    if n > 0:                                    # (what a plugin makes of all the files, now that they're all read)
+        before = len(l.g.mods)
+        again = remade(&l.g, c)
+        if len(again) > 0:
+            l.version += 1
+            split_buckets(&l)
+            state.set(l)
+            ids = again
+            for id in before..len(l.g.mods):
+                if l.g.mods[id].kind != K_ASSET:
+                    ids.push(id)
+            broadcast(clients, update_of(l, again, ids))
     save_plugins(c)
     if n > 0:
         print(f"  and {n} more, behind import(), in {(time.mono_ns() - t0) / 1000000} ms")
