@@ -1,0 +1,402 @@
+# What a start found out about the app's files and its libraries, kept on disk for the next: which files each
+# loads and where those are. Reading ten thousand of them again is most of a big app's start, and few change
+# in between. But nothing is taken on trust: everything a record came from is looked at again first, all of
+# it at once.
+#   Libraries (node_modules): the files, the directories they and their packages are in (so a package that
+#   came, went or moved is seen, whatever installed it) and every package.json. A file changed by hand costs
+#   its own record, anything else all of them.
+#   The app's files: a file and the names in its directories. One that came or went costs the records that
+#   import something of that name.
+import binary
+import compress
+import crypto
+import engine
+import fs
+import json
+import task
+import time
+import ts
+import tsconfig
+
+const PROJECTS = 12                              # whose records are kept
+
+struct Rec:
+    node: int
+    size: int
+    modified: float
+    deps: [ts.Dep]
+    files: [str]                                 # each dep's file, as in Found
+
+struct Keep:
+    dir: str                                     # this project's ("": nothing is kept)
+    recs: {str: Rec}
+    through: [str]                               # files that were only looked through, for these
+    born: float                                  # when it was read
+
+fn no_keep() Keep:
+    return Keep("", {}, [], 0.0)
+
+fn is_lib(path: str) bool:
+    return path.starts_with("/") and path.find("/node_modules/") >= 0 or tsconfig.is_abs(path) and path.find("/node_modules/") >= 0
+
+# May what was found in a module be kept? Not when it hangs on more than files and where they are.
+fn keepable(c: Config, m: Mod, g: Graph) bool:
+    if not m.read or m.err != "" or len(m.files) > 0 or (m.kind != K_JS and m.kind != K_JSON) or is_plugged(m.path) or len(m.to) != len(m.deps):
+        return false
+    lib = is_lib(m.path)
+    if not lib and (c.plugins.find or c.plugins.make):
+        return false
+    for k, t in m.to:
+        if m.deps[k].spec.find("*") >= 0 or lib and t >= 0 and not is_lib(g.mods[t].path) or not lib and (t == NONE or t >= 0 and is_plugged(g.mods[t].path)):
+            return false
+    return true
+
+# A directory as it is: its names, and where links in node_modules lead.
+fn dir_state(d: str) str:
+    links = d.ends_with("/node_modules") or tsconfig.dir_of(d).ends_with("/node_modules")
+    out: [str] = []
+    for n in fs.list(d).sorted():
+        if n.starts_with("."):
+            continue
+        out.push(n + "\x00" + fs.realpath(d + "/" + n) if links else n)
+    return engine.short_hash("\n".join(out))
+
+# The directories that decide where imports lead: in and above node_modules, and the app's own.
+fn dirs_of(root: str, files: [str]) ([str], [str]):
+    seen: {str: bool} = {}
+    libs: [str] = []
+    own: [str] = []
+    for f in files:
+        d = tsconfig.dir_of(f)
+        while d != "" and not (d in seen):
+            seen[d] = true
+            if d.find("/node_modules") >= 0:
+                libs.push(d)
+            else:
+                above = root.starts_with(d + "/") or d == "/"
+                if not above:
+                    own.push(d)
+                m = "/node_modules" if d == "/" else d + "/node_modules"
+                if above or fs.exists(m):        # (one that isn't there yet would be a new name in the app's)
+                    if not (m in seen):
+                        seen[m] = true
+                        libs.push(m)
+            up = tsconfig.dir_of(d)
+            if up == d:
+                break
+            d = up
+    all = libs
+    for d in libs:                               # (scoped packages may be links too)
+        if d.ends_with("/node_modules"):
+            for n in fs.list(d):
+                if n.starts_with("@") and not (d + "/" + n in seen):
+                    seen[d + "/" + n] = true
+                    all.push(d + "/" + n)
+    return all, own
+
+fn names_in(d: str) str:
+    out: [str] = []
+    for n in fs.list(d).sorted():
+        if not n.starts_with("."):
+            out.push(n)
+    return "\n".join(out)
+
+# What an import that leads to a file of this name may end with: "a/Button.tsx" by "./Button".
+fn stem(p: str) str:
+    k = len(p)
+    while k > 0 and p.byte(k - 1) != 47:
+        k -= 1
+    n = p[k..]
+    dot = n.find(".")
+    return n[..dot] if dot > 0 else n
+
+fn keep_name(c: Config) str:                     # all that decides what's found, besides the files
+    return engine.short_hash("\x00".join([c.build, c.runtime, c.root, json.encode(c.res.paths), json.encode(c.res.aliases), c.res.root, c.res.public, str(c.plugins.on), str(c.plugins.find), str(c.plugins.make)]))
+
+fn put_name(w: mut binary.Writer, s: str):
+    w.put_uvarint(len(s))
+    w.put_bytes(s)
+
+# Paths next to each other mostly start the same: how much of the one before, then the rest.
+fn put_paths(w: mut binary.Writer, paths: [str]):
+    w.put_uvarint(len(paths))
+    last = ""
+    for p in paths:
+        k = 0
+        while k < min(len(p), len(last)) and p.byte(k) == last.byte(k):
+            k += 1
+        w.put_uvarint(k)
+        put_name(&w, p[k..])
+        last = p
+
+fn take_paths(r: mut binary.Reader) [str]:
+    out: [str] = []
+    last = ""
+    n = r.read_uvarint()
+    for i in 0..n:
+        k = r.read_uvarint()
+        m = r.read_uvarint()
+        rest = r.read_bytes(m)
+        if r.error() != "" or k > len(last):
+            return []
+        last = last[..k] + rest
+        out.push(last)
+    return out
+
+fn write_keep(c: Config, g: Graph):
+    if c.keep.dir == "":
+        return
+    news = false
+    ids: [int] = []
+    paths: [str] = []
+    for id in 0..len(g.mods):
+        if keepable(c, g.mods[id], g):
+            ids.push(id)
+            paths.push(g.mods[id].path)
+            news = news or not (key_of(g.mods[id]) in c.keep.recs)
+    if not news and len(ids) == len(c.keep.recs):
+        return                                   # (it's all there already)
+    looked = c.res.looked.get()                  # (files only looked through: a package's index)
+    once: {str: bool} = {}
+    for f in looked:
+        if is_lib(f):
+            once[f] = true
+    for f in c.keep.through:                     # (those of the records that were taken over)
+        if is_file(f):
+            once[f] = true
+    barrels = once.keys()
+    all = paths
+    all.extend(barrels)
+    libs, mine = dirs_of(c.root, all)
+    dirs = libs.sorted()
+    own = mine.sorted()
+    both = dirs
+    both.extend(own)
+    states = [""] * len(dirs)
+    times = [0.0] * len(dirs)
+    mans = [""] * len(both)
+    parallel for i in 0..len(dirs):
+        times[i] = fs.stat(dirs[i]).modified
+        states[i] = dir_state(dirs[i])
+    parallel for i in 0..len(both):
+        mans[i] = both[i] + "/package.json" if is_file(both[i] + "/package.json") else ""
+    ot = [0.0] * len(own)
+    on = [""] * len(own)
+    parallel for i in 0..len(own):
+        ot[i] = fs.stat(own[i]).modified
+        on[i] = names_in(own[i])
+    whole = barrels
+    for m in mans:
+        if m != "":
+            whole.push(m)
+    whole = whole.sorted()
+    for t in times:                              # (something changed since it was read: next time)
+        if t >= c.keep.born:
+            return
+    for t in ot:
+        if t >= c.keep.born:
+            return
+    w = binary.writer()
+    put_paths(&w, dirs)
+    for i in 0..len(dirs):
+        w.put_f64le(times[i])
+        put_name(&w, states[i])
+    put_paths(&w, whole)
+    for f in whole:
+        s = fs.stat(f)
+        if s.modified >= c.keep.born:
+            return
+        w.put_f64le(s.modified)
+        w.put_uvarint(s.size)
+    put_paths(&w, own)
+    for i in 0..len(own):
+        w.put_f64le(ot[i])
+        put_name(&w, on[i])
+    # the records: names once, then numbers
+    names: {str: int} = {}
+    list: [str] = []
+    b = binary.writer()
+    b.put_uvarint(len(ids))
+    for id in ids:
+        m = g.mods[id]
+        keys = [key_of(m)]
+        for k, d in m.deps:
+            t = m.to[k]
+            keys.push(d.spec)
+            keys.push(EMPTY if t == NOTHING else "" if t == NONE else key_of(g.mods[t]))
+            keys.extend(d.names)
+        for x in keys:
+            if not (x in names):
+                names[x] = len(list)
+                list.push(x)
+        b.put_uvarint(names[keys[0]])
+        b.put_uvarint(m.node)
+        b.put_uvarint(m.size)
+        b.put_f64le(m.modified)
+        b.put_uvarint(len(m.deps))
+        at = 1
+        for d in m.deps:
+            b.put_uvarint(names[keys[at]])
+            b.put_uvarint(names[keys[at + 1]])
+            b.put_uvarint(d.kind)
+            b.put_uvarint(len(d.names))
+            for i in 0..len(d.names):
+                b.put_uvarint(names[keys[at + 2 + i]])
+            at += 2 + len(d.names)
+    put_paths(&w, list)
+    w.put_bytes(b.bytes())
+    engine.put_file(c.keep.dir + "/graph", crypto.sha256(w.bytes()) + compress.zstd(w.bytes(), 1))
+    trim_keeps(tsconfig.dir_of(c.keep.dir))
+
+fn trim_keeps(d: str):
+    names = fs.list(d)
+    while len(names) > PROJECTS:                 # the one not started for longest goes
+        b = 0
+        for i in 0..len(names):
+            if fs.stat(d + "/" + names[i] + "/graph").modified < fs.stat(d + "/" + names[b] + "/graph").modified:
+                b = i
+        fs.remove_all(d + "/" + names[b])
+        names[b] = names[len(names) - 1]
+        _ = names.pop()
+
+# What's on disk, if it's all still so. A library file changed by hand costs only its own record.
+fn read_keep(c: Config, cache: str) Keep:
+    if cache == "":
+        return no_keep()
+    k = Keep(cache + "/libs/" + keep_name(c), {}, [], time.now())
+    s = fs.read(k.dir + "/graph")
+    if len(s) < 33:
+        return k
+    match compress.unzstd(s[32..]):
+        Ok(x):
+            if crypto.sha256(x) == s[..32]:
+                take_keep(&k, x)
+        Err(e):
+            pass
+    return k
+
+fn take_keep(k: mut Keep, x: str):
+    r = binary.reader(x)
+    dirs = take_paths(&r)
+    times: [float] = []
+    states: [str] = []
+    for i in 0..len(dirs):
+        times.push(r.read_f64le())
+        n = r.read_uvarint()
+        states.push(r.read_bytes(n))
+    whole = take_paths(&r)
+    wt: [float] = []
+    ws: [int] = []
+    for i in 0..len(whole):
+        wt.push(r.read_f64le())
+        ws.push(r.read_uvarint())
+    same = [true] * (len(dirs) + len(whole))
+    parallel for i in 0..len(same):
+        if i < len(dirs):
+            same[i] = fs.stat(dirs[i]).modified == times[i] or dir_state(dirs[i]) == states[i]
+        else:
+            f = fs.stat(whole[i - len(dirs)])
+            same[i] = f.exists and f.modified == wt[i - len(dirs)] and f.size == ws[i - len(dirs)]
+    for y in same:
+        if not y:
+            return
+    own = take_paths(&r)
+    ot: [float] = []
+    on: [str] = []
+    for i in 0..len(own):
+        ot.push(r.read_f64le())
+        n = r.read_uvarint()
+        on.push(r.read_bytes(n))
+    now = on
+    parallel for i in 0..len(own):
+        now[i] = on[i] if fs.stat(own[i]).modified == ot[i] else names_in(own[i])
+    moved: {str: bool} = {}                      # names that came or went
+    for i in 0..len(own):
+        if now[i] == on[i]:
+            continue
+        for a, b in {on[i]: now[i], now[i]: on[i]}:
+            have: {str: bool} = {}
+            for x in b.split("\n"):
+                have[x] = true
+            for x in a.split("\n"):
+                if x in have or x == "":
+                    continue
+                if x == "package.json" or x == "node_modules":
+                    return
+                moved[stem(x)] = true
+                if stem(x) == "index":           # (what the directory itself stands for)
+                    moved[stem(own[i])] = true
+                    moved["."] = true
+                    moved[".."] = true
+                    moved[""] = true
+    for f in whole:
+        if not f.ends_with("/package.json"):
+            k.through.push(f)
+    names = take_paths(&r)
+    n = r.read_uvarint()
+    keys: [str] = []
+    recs: [Rec] = []
+    for i in 0..n:
+        key = names[r.read_uvarint()]
+        rec = Rec(r.read_uvarint(), 0, 0.0, [], [])
+        rec.size = r.read_uvarint()
+        rec.modified = r.read_f64le()
+        nd = r.read_uvarint()
+        for j in 0..nd:
+            spec = names[r.read_uvarint()]
+            rec.files.push(names[r.read_uvarint()])
+            d = ts.Dep(spec, r.read_uvarint(), [])
+            nn = r.read_uvarint()
+            for z in 0..nn:
+                d.names.push(names[r.read_uvarint()])
+            rec.deps.push(d)
+        if r.error() != "":
+            return
+        keys.push(key)
+        recs.push(rec)
+    fine = [false] * len(keys)
+    parallel for i in 0..len(keys):
+        f = fs.stat(module_parts(keys[i]).0)
+        fine[i] = f.exists and f.size == recs[i].size and f.modified == recs[i].modified
+    for i in 0..len(keys):
+        if not fine[i] or len(moved) > 0 and not is_lib(keys[i]) and hangs_on(recs[i], moved):
+            continue
+        k.recs[keys[i]] = recs[i]
+
+fn hangs_on(x: Rec, moved: {str: bool}) bool:
+    for i, d in x.deps:
+        if stem(d.spec) in moved or stem(x.files[i]) in moved or stem(tsconfig.dir_of(x.files[i])) in moved:
+            return true
+    return false
+
+# One of the page's scripts: as it was made last time, if its files are what they were (`tag`).
+fn kept_script(c: Config, k: int, tag: str, make: fn() str) str:
+    if c.keep.dir == "":
+        return make()
+    f = c.keep.dir + f"/script{k}"
+    s = fs.read(f)
+    if len(s) > 64 and s[..32] == tag:
+        match compress.unzstd(s[64..]):
+            Ok(x):
+                if crypto.sha256(x) == s[32..64]:
+                    return x
+            Err(e):
+                pass
+    out = make()
+    task.spawn(fn() engine.put_file(f, tag + crypto.sha256(out) + compress.zstd(out, 1)))
+    return out
+
+# Are a script's modules made of nothing but their files?
+fn only_files(c: Config, g: Graph, ids: [int]) bool:
+    if not c.plugins.make:
+        return true
+    for id in ids:
+        if g.mods[id].user:
+            return false
+    return true
+
+fn names_tag(g: Graph, tag: str, ids: [int]) str:
+    s = tag
+    for id in ids:
+        s += "\n" + key_of(g.mods[id])
+    return engine.short_hash(s)

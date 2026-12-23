@@ -834,7 +834,7 @@ fn before4(j: mut Js4, one: Match4, a: V, ra: int, b: V, rb: int) bool:
     return text3(member(j.t.evals[one.e], a, "value")) < text3(member(j.t.evals[one.e], b, "value"))
 
 fn print_tailwind4(sheet: str, classes: str, runtime: str):
-    c = Config(tsconfig.dir_of(sheet), ts.opts(), plain_resolver(), false, "", "", runtime, no_plugins())
+    c = Config(tsconfig.dir_of(sheet), ts.opts(), plain_resolver(), false, "", "", runtime, no_plugins(), no_keep())
     t = tw.load(fs.read(runtime + "/tailwind.txt"))
     out = tw.compile(t, fs.read(sheet), sheet, fs.read(classes).split("\n"), fn(spec, dir) sheet_at(c, spec, dir), fn(list, th, words, paths) js4(c, sheet, list, th, words, paths))
     if out.err != "":

@@ -100,6 +100,7 @@ fn read_exports(r: Resolver, file: str) str:
     if hit != "\x01":
         return hit
     src = fs.read(file)
+    r.looked.update(fn(l) l.push(file))
     out = "?"
     if ts.is_es_module(src):
         x = ts.exports_of(src)

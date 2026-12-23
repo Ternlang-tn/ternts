@@ -49,6 +49,7 @@ struct Config:
     build: str              # this program's own version: a new one makes new text
     runtime: str            # the directory with client.js and tailwind.txt
     plugins: Plugins
+    keep: Keep              # what's known of the libraries already
 
 struct Text:
     code: str
@@ -337,10 +338,13 @@ fn split_query(spec: str) (str, str):
     return spec[..k], spec[k + 1..]
 
 fn find_all(c: Config, key: str, classes: [str]) Found:
+    if key in c.keep.recs:
+        k = c.keep.recs[key]
+        return Found(Text("", k.deps, k.node, "", []), k.files, k.size, k.modified, 0)
     path, query = module_parts(key)
     kind = kind_of(path, query)
+    st = fs.stat(disk_path(path))                # (before it's read: a save meanwhile is then a change)
     t = compile(c, path, kind, classes)
-    st = fs.stat(disk_path(path))
     if is_plugged(path) and not st.exists:       # no file: it changes when its text does
         st.size = engine.hash_int(t.code) & 0xFFFFFFFFFFFF
     t.code = ""

@@ -16,13 +16,15 @@ struct Resolver:
     public: str
     seen: task.SharedMap    # what was looked up already
     exports: task.SharedMap # what packages' files export (trace)
+    looked: shared[[str]]   # those files
 
 fn plain_resolver() Resolver:
-    return Resolver([], [], "", "", task.shared_map(), task.shared_map())
+    none: [str] = []
+    return Resolver([], [], "", "", task.shared_map(), task.shared_map(), task.shared(none))
 
 # The same with nothing looked up yet.
 fn forget(r: Resolver) Resolver:
-    return Resolver(r.paths, r.aliases, r.root, r.public, task.shared_map(), r.exports)
+    return Resolver(r.paths, r.aliases, r.root, r.public, task.shared_map(), r.exports, r.looked)
 
 fn is_file(p: str) bool:
     s = fs.stat(p)

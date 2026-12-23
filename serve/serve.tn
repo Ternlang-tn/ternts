@@ -87,6 +87,7 @@ fn run(opt: Options):
     clients = task.shared(Clients([], 1))
     reading = site.cfg
     site.cfg.res = forget(site.cfg.res)  # (drops what the first read looked up)
+    site.cfg.keep.recs = {}
     none: [int] = []
     asked = task.shared(none)
     srv = routes(site, state, clients, asked)
@@ -147,6 +148,7 @@ fn read_rest(c: Config, state: shared[Live], clients: shared[Clients], asked: sh
                 if l.g.mods[id].kind != K_ASSET:
                     ids.push(id)
             broadcast(clients, update_of(l, again, ids))
+    write_keep(c, l.g)
     save_plugins(c)
     if n > 0:
         print(f"  and {n} more, behind import(), in {(time.mono_ns() - t0) / 1000000} ms")
@@ -208,7 +210,8 @@ fn load_site(root: str, opt: Options, settings: Settings) Site:
         take_settings(&set, plugins)
     exe = fs.stat(os.executable())
     build = f"{exe.size} {exe.modified} {json.encode(o)} {set.svg_all} {set.scss_head}"
-    res = Resolver(paths, set.aliases, root, pub, task.shared_map(), task.shared_map())
+    none: [str] = []
+    res = Resolver(paths, set.aliases, root, pub, task.shared_map(), task.shared_map(), task.shared(none))
     port = opt.port if opt.port > 0 else set.port if set.port > 0 else 5173
     host = opt.host if opt.host != "" else set.host if set.host != "" and set.host != "localhost" else "127.0.0.1"
     shown = {"MODE": "development", "BASE_URL": set.base, "DEV": "true", "PROD": "false"}
@@ -216,7 +219,9 @@ fn load_site(root: str, opt: Options, settings: Settings) Site:
         for pre in set.prefixes:
             if k.starts_with(pre):
                 shown[k] = v
-    return Site(Config(root, o, res, set.svg_all, set.scss_head, build, runtime_dir(), plugins), set, pub, shown, runtime_dir(), port, host)
+    cfg = Config(root, o, res, set.svg_all, set.scss_head, build, runtime_dir(), plugins, no_keep())
+    cfg.keep = read_keep(cfg, engine.cache_dir())
+    return Site(cfg, set, pub, shown, runtime_dir(), port, host)
 
 # What npm/build.mjs wrote beside client.js; "dev" in a checkout.
 fn version() str:
@@ -346,7 +351,12 @@ fn bucket(s: Site, l: Live, req: http.Request) http.Response:
     k = req.param_int("k", -1)
     if k < 0 or k >= len(l.buckets):
         return http.not_found()
-    return cached(req, stamp(l.g, s.cfg, l.buckets[k]), fn() define_all(l.g, s.cfg, l.buckets[k]) + (f"__ternts.css={json.encode(l.g.classes_tag)};\n" if has_sheet(l.g, l.buckets[k]) else ""))
+    ids = l.buckets[k]
+    tag = stamp(l.g, s.cfg, ids)
+    make = fn() define_all(l.g, s.cfg, ids) + (f"__ternts.css={json.encode(l.g.classes_tag)};\n" if has_sheet(l.g, ids) else "")
+    if not only_files(s.cfg, l.g, ids):
+        return cached(req, tag, make)
+    return cached(req, tag, fn() kept_script(s.cfg, k, names_tag(l.g, tag, ids), make))
 
 fn has_sheet(g: Graph, ids: [int]) bool:
     for id in ids:

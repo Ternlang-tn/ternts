@@ -576,7 +576,7 @@ fn joined3(nodes: [tw.Node]) [tw.Node]:
 # (tests/tailwind3.mjs compares this with the real one)
 fn print_tailwind3(sheet: str, classes: str, runtime: str):
     root = tsconfig.dir_of(sheet)
-    c = Config(root, ts.opts(), plain_resolver(), false, "", "", runtime, no_plugins())
+    c = Config(root, ts.opts(), plain_resolver(), false, "", "", runtime, no_plugins(), no_keep())
     out = tailwind3(c, sheet, fs.read(sheet), fs.read(classes).split("\n"))
     if out.err != "":
         os.eprint("error: " + out.err)

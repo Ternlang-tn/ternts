@@ -64,4 +64,4 @@ jobs:
           tests/smoke.sh pkg/ternts.exe
       - name: Tests
         shell: bash
-        run: TERNTS_BIN="$PWD/ternts.exe" node tests/run.mjs fixtures project watch cli nest plugins
+        run: TERNTS_BIN="$PWD/ternts.exe" node tests/run.mjs fixtures project watch cli nest plugins keep
