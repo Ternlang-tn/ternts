@@ -90,12 +90,14 @@ memory 2 s later (macOS footprint, all processes; median of 3, M-series Mac in n
 
 | | first start | next start | memory |
 |---|---|---|---|
-| **ternts serve** | **0.40 s** | **0.41 s** | **50-52 MB** |
+| **ternts serve** | **0.40 s** | **0.41 s** | **50-67 MB** |
 | oj 0.5.20 | 1.98 s | 0.76 s | 303-370 MB |
 | Vite 5.0.12, type checker plugin off | 2.59 s | 2.17 s | 555-1,098 MB |
 
 Excalidraw pins that Vite version. oj and Vite support Excalidraw's Vite plugins (PWA, SVG
-components, HTML templates), which ternts leaves out, and its index.html had its template blocks
+components, HTML templates); ternts has its own SVG components and leaves the rest out. Since 0.2.0
+it also runs Excalidraw's font plugin: the very first start of a project then takes about 0.2 s and
+90 MB more, until that plugin's answers are on disk. Its index.html had its template blocks
 removed for all three. `bench/serve.mjs` runs the comparison.
 
 ## Status
