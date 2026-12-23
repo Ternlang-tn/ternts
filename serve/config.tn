@@ -316,6 +316,8 @@ fn import_line(e: mut Eval):
         v = V.VRef(mod, names[2 * k])
         if mod.starts_with(".") and mod.ends_with(".json") and names[2 * k] == "default":
             v = parsed(fs.read(tsconfig.join_path(e.dir, mod)))
+        elif mod == "vite" and names[2 * k] == "defaultClientConditions":
+            v = V.VArr([V.VStr("module"), V.VStr("browser"), V.VStr("development|production")])
         elif e.tw != "":
             v = tw_module(&e, mod, names[2 * k])
         define_var(&e, names[2 * k + 1], v)

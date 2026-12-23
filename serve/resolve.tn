@@ -7,6 +7,7 @@ import tsconfig
 
 const EMPTY = "\x00empty"      # a module with nothing in it (a Node builtin, or "browser": false)
 const EXTS = [".mjs", ".js", ".mts", ".ts", ".jsx", ".tsx", ".json", ".cjs", ".cts"]
+const CONDITIONS = ["browser", "module", "development"]
 const BUILTINS = " assert async_hooks buffer child_process cluster console constants crypto dgram diagnostics_channel dns domain events fs fs/promises http http2 https inspector module net os path path/posix path/win32 perf_hooks process punycode querystring readline repl stream stream/promises stream/web string_decoder sys timers timers/promises tls trace_events tty url util util/types v8 vm wasi worker_threads zlib "
 
 struct Resolver:
@@ -14,17 +15,18 @@ struct Resolver:
     aliases: [Alias]        # the Vite config's
     root: str               # "/x" is in it, or else in `public`
     public: str
+    conditions: [str]       # of packages' "exports" that hold, besides "default" and import/require
     seen: task.SharedMap    # what was looked up already
     exports: task.SharedMap # what packages' files export (trace)
     looked: shared[[str]]   # those files
 
 fn plain_resolver() Resolver:
     none: [str] = []
-    return Resolver([], [], "", "", task.shared_map(), task.shared_map(), task.shared(none))
+    return Resolver([], [], "", "", CONDITIONS, task.shared_map(), task.shared_map(), task.shared(none))
 
 # The same with nothing looked up yet.
 fn forget(r: Resolver) Resolver:
-    return Resolver(r.paths, r.aliases, r.root, r.public, task.shared_map(), r.exports, r.looked)
+    return Resolver(r.paths, r.aliases, r.root, r.public, r.conditions, task.shared_map(), r.exports, r.looked)
 
 fn is_file(p: str) bool:
     s = fs.stat(p)
@@ -151,7 +153,7 @@ fn lookup(r: Resolver, name: str, dir: str, esm: bool) str:
         pkg = package_dir(r, dir)
         if pkg == "":
             return ""
-        t = exports_target(manifest(pkg).field("imports"), spec, esm)
+        t = exports_target(r, manifest(pkg).field("imports"), spec, esm)
         if t.starts_with("./"):
             return file_of(r, pkg + t[1..], esm)
         return "" if t == "" else lookup(r, t, pkg, esm)
@@ -268,7 +270,7 @@ fn look_in_package(r: Resolver, pkg: str, sub: str, esm: bool) str:
     v = manifest(pkg)
     ex = v.field("exports")
     if ex.size() > 0 or ex.str_or("") != "":
-        t = exports_target(ex, "." if sub == "" else "./" + sub, esm)
+        t = exports_target(r, ex, "." if sub == "" else "./" + sub, esm)
         return "" if t == "" else file_at(tsconfig.join_path(pkg, t), esm)
     return file_at(pkg if sub == "" else pkg + "/" + sub, esm)
 
@@ -293,13 +295,13 @@ fn package_css(r: Resolver, spec: str, dir: str) str:
     return ""
 
 # "exports" (or "imports") -> the target for a key, "" when it has none.
-fn exports_target(ex: json.Value, key: str, esm: bool) str:
+fn exports_target(r: Resolver, ex: json.Value, key: str, esm: bool) str:
     keys = ex.fields()
     if len(keys) == 0 or not (keys[0].starts_with(".") or keys[0].starts_with("#")):
-        return condition(ex, "", esm) if key == "." else ""
+        return condition(r, ex, "", esm) if key == "." else ""
     for k in keys:
         if k == key:
-            return condition(ex.field(k), "", esm)
+            return condition(r, ex.field(k), "", esm)
     best = ""
     rest = ""
     for k in keys:
@@ -314,20 +316,20 @@ fn exports_target(ex: json.Value, key: str, esm: bool) str:
     if best == "":
         return ""
     if best.find("*") < 0:
-        return condition(ex.field(best), "", esm) + rest
-    return condition(ex.field(best), rest, esm)
+        return condition(r, ex.field(best), "", esm) + rest
+    return condition(r, ex.field(best), rest, esm)
 
-fn condition(v: json.Value, star: str, esm: bool) str:
+fn condition(r: Resolver, v: json.Value, star: str, esm: bool) str:
     s = v.str_or("")
     if s != "":
         return s.replace("*", star)
     for k in v.fields():
-        if k == "browser" or k == "module" or k == "development" or k == "default" or k == ("import" if esm else "require"):
-            t = condition(v.field(k), star, esm)
+        if k == "default" or k == ("import" if esm else "require") or k in r.conditions:
+            t = condition(r, v.field(k), star, esm)
             if t != "":
                 return t
     for x in v.elems():
-        t = condition(x, star, esm)
+        t = condition(r, x, star, esm)
         if t != "":
             return t
     return ""

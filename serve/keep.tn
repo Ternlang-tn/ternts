@@ -121,7 +121,7 @@ fn is_known(root: str, cache: str) bool:
     return false
 
 fn keep_name(c: Config) str:                     # all that decides what's found, besides the files
-    return engine.short_hash("\x00".join([c.build, c.runtime, c.root, json.encode(c.res.paths), json.encode(c.res.aliases), c.res.root, c.res.public, str(c.plugins.on), str(c.plugins.find), str(c.plugins.make)]))
+    return engine.short_hash("\x00".join([c.build, c.runtime, c.root, json.encode(c.res.paths), json.encode(c.res.aliases), json.encode(c.res.conditions), c.res.root, c.res.public, str(c.plugins.on), str(c.plugins.find), str(c.plugins.make)]))
 
 fn put_name(w: mut binary.Writer, s: str):
     w.put_uvarint(len(s))

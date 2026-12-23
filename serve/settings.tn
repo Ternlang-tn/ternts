@@ -31,6 +31,7 @@ struct Settings:
     prefixes: [str]
     defines: [str]          # pairs: name, JavaScript expression
     aliases: [Alias]
+    conditions: [str]       # resolve.conditions
     port: int               # 0: not set
     host: str
     proxies: [Proxy]
@@ -47,7 +48,7 @@ struct Settings:
 const CONFIGS = ["vite.config.js", "vite.config.mjs", "vite.config.ts", "vite.config.cjs", "vite.config.mts", "vite.config.cts"]   # (in Vite's order)
 
 fn no_settings(root: str) Settings:
-    return Settings("", [], root, "/", "", "", ["VITE_"], [], [], 0, "", [], false, false, V.VUndef, "", "", evaluator("", root + "/x"), false, [], false)
+    return Settings("", [], root, "/", "", "", ["VITE_"], [], [], [], 0, "", [], false, false, V.VUndef, "", "", evaluator("", root + "/x"), false, [], false)
 
 fn read_settings(dir: str) Settings:
     s = no_settings(dir)
@@ -125,6 +126,7 @@ fn setting(s: mut Settings, key: str, v: V):
                 note_unknown(&s, key, v)
         "resolve":
             read_aliases(&s, member(e, v, "alias"))
+            read_conditions(&s, member(e, v, "conditions"))
         "server":
             read_server(&s, v)
         "css":
@@ -147,6 +149,30 @@ fn is_missing(v: V) bool:
 
 fn member_or(e: Eval, v: V, name: str) V:
     return V.VUndef if is_missing(v) else member(e, v, name)
+
+fn read_conditions(s: mut Settings, v: V):
+    if v is VArr(items):
+        for x in items:
+            if x is VStr(t):
+                s.conditions.push(t)
+            else:
+                note_unknown(&s, "resolve.conditions", x)
+    elif not is_missing(v):
+        note_unknown(&s, "resolve.conditions", v)
+
+# The conditions that hold in packages' "exports". Up to Vite 5 the config's come on top of the usual
+# ones; since Vite 6 they're instead of them (and "development|production" stands for the mode).
+fn conditions_of(s: Settings, root: str) [str]:
+    if len(s.conditions) == 0:
+        return CONDITIONS
+    out: [str] = []
+    at = installed(plain_resolver(), "vite", root)
+    major = manifest(at).field("version").str_or("").split(".")[0].to_int(6) if at != "" else 6
+    if major < 6:
+        out = CONDITIONS
+    for c in s.conditions:
+        out.push("development" if c == "development|production" else c)
+    return out
 
 fn read_aliases(s: mut Settings, v: V):
     if v is VObj(keys, vals):

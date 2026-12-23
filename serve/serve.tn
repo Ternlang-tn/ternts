@@ -206,7 +206,7 @@ fn load_site(root: str, opt: Options, settings: Settings) Site:
         env = load_env(edir)
     unknown = set.unknown
     none: [str] = []
-    res = Resolver(paths, set.aliases, root, pub, task.shared_map(), task.shared_map(), task.shared(none))
+    res = Resolver(paths, set.aliases, root, pub, conditions_of(set, root), task.shared_map(), task.shared_map(), task.shared(none))
     plugins = no_plugins()
     ahead: {str: Rec} = {}
     began = time.now()
@@ -226,7 +226,7 @@ fn load_site(root: str, opt: Options, settings: Settings) Site:
         ahead = libraries(ahead)
     exe = fs.stat(os.executable())
     build = f"{exe.size} {exe.modified} {json.encode(o)} {set.svg_all} {set.scss_head}"
-    res = Resolver(paths, set.aliases, root, pub, task.shared_map(), res.exports, res.looked)
+    res = Resolver(paths, set.aliases, root, pub, res.conditions, task.shared_map(), res.exports, res.looked)
     port = opt.port if opt.port > 0 else set.port if set.port > 0 else 5173
     host = opt.host if opt.host != "" else set.host if set.host != "" and set.host != "localhost" else "127.0.0.1"
     shown = {"MODE": "development", "BASE_URL": set.base, "DEV": "true", "PROD": "false"}
