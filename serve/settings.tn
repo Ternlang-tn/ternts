@@ -17,6 +17,9 @@ struct Proxy:
     target: str
     host: bool              # send the target's own Host (changeOrigin)
     rewrite: V
+    ws: bool
+    insecure: bool          # `secure: false`: any certificate will do
+    heads: str              # `headers`: more to send
 
 struct Settings:
     file: str               # the config ("" without one)
@@ -184,15 +187,19 @@ fn read_server(s: mut Settings, v: V):
     list = member(e, v, "proxy")
     if list is VObj(keys, vals):
         for k in 0..len(keys):
-            p = Proxy(keys[k], "", false, V.VUndef)
+            p = Proxy(keys[k], "", false, V.VUndef, false, false, "")
             if vals[k] is VStr(t):
                 p.target = t
             else:
                 p.target = text_or(member(e, vals[k], "target"), "")
                 p.host = truth(member(e, vals[k], "changeOrigin")) == 1
                 p.rewrite = member(e, vals[k], "rewrite")
-                if truth(member(e, vals[k], "ws")) == 1:
-                    s.notes.push(f"server.proxy {keys[k]}: WebSockets aren't passed on, only requests")
+                p.ws = truth(member(e, vals[k], "ws")) == 1
+                p.insecure = truth(member(e, vals[k], "secure")) == 0
+                heads = member(e, vals[k], "headers")
+                if heads is VObj(hk, hv):
+                    for x in 0..len(hk):
+                        p.heads += http.header_line(hk[x], text_or(hv[x], ""))
             if p.target.ends_with("/"):
                 p.target = p.target[..len(p.target) - 1]
             if p.target == "" or p.target == "undefined":
@@ -296,50 +303,6 @@ fn defines_js(s: Settings) str:
                 out += f"{at}??={{}};\n"
         out += f"{at}[{json.encode(parts[len(parts) - 1])}]=({s.defines[2 * k + 1]});\n"
     return out
-
-# ---------------------------------------------------------------- the proxy
-
-fn proxy_for(s: Settings, path: str) int:
-    for k in 0..len(s.proxies):
-        p = s.proxies[k].pre
-        if p.starts_with("^"):
-            if re.compile(p) is Ok(r):
-                if r.test(path):
-                    return k
-        elif path.starts_with(p):
-            return k
-    return -1
-
-const HOP = " connection keep-alive proxy-connection transfer-encoding upgrade te trailer content-length host accept-encoding "
-
-fn proxied(s: Settings, k: int, req: http.Request) http.Response:
-    p = s.proxies[k]
-    path = req.path + ("?" + req.raw_query if req.raw_query != "" else "")
-    if p.rewrite is VFn(id):
-        e = s.eval
-        e.steps = 0
-        if invoke(&e, id, [V.VStr(path)]) is VStr(t):
-            path = t
-        else:
-            return http.status(500, f"ternts serve: can't work out server.proxy {p.pre}'s rewrite")
-    heads = ""
-    for name, v in req.headers():
-        if HOP.find(" " + name + " ") < 0:
-            heads += http.header_line(name, v)
-    if not p.host:
-        heads += http.header_line("X-Forwarded-Host", req.header("host"))
-    cr = http.ClientRequest(req.method, p.target + path, heads, req.body, 120000, 0)
-    match http.try_fetch(cr):
-        Ok(r):
-            out = http.status(r.status, r.body)
-            out.content_type = r.content_type
-            for line in r.headers.split("\r\n"):
-                c = line.find(":")
-                if c > 0 and HOP.find(" " + line[..c].lower() + " ") < 0 and line[..c].lower() != "content-type":
-                    out.headers += line + "\r\n"
-            return out
-        Err(m):
-            return http.status(502, f"ternts serve: {p.target} didn't answer ({m})")
 
 # ---------------------------------------------------------------- index.html
 

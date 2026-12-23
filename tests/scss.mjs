@@ -12,7 +12,8 @@ const norm = (s) => s.replace(/@charset "UTF-8";|\uFEFF/g, '').replace(/\/\*[\s\
   .replace(/'/g, '"').replace(/\s+/g, ' ').replace(/ ?([{};:,>()+~/]) ?/g, '$1').replace(/;+}/g, '}').replace(/url\("([^"]*)"\)/g, 'url($1)').replace(/(^|[^\d])0\./g, '$1.')
   .replace(/=("?)([\w-]+)\1\]/g, '=$2]').replace(/,calc\(([^()]*)\)/g, ',$1')
   .replace(/\\([0-9a-fA-F]{2,6}) ?/g, (_, h) => String.fromCodePoint(parseInt(h, 16)))
-  .replace(/}/g, '}\n').replace(/;(?=@|\.)/g, ';\n').trim();
+  .replace(/}/g, '}\n').replace(/;(?=@|\.)/g, ';\n').trim()
+  .replace(/(^|[{}\n])([^{}@\n]+)(?=\{)/g, (_, h, sel) => h + sel.split(/,(?![^(]*\))/).sort().join());   // (a selector list's order says nothing)
 let bad = 0;
 for (const f of args) {
   let want, got;

@@ -1,6 +1,6 @@
 # SCSS to CSS: variables, nesting, &, mixins with @content, @use / @forward / @import, @if / @each /
 # @for / @while, @function, @at-root, maps, lists, arithmetic and colors (scss_value.tn).
-# What it doesn't know (@extend, the indented syntax) is an error, never silently wrong CSS.
+# What it doesn't know (the indented syntax) is an error, never silently wrong CSS.
 import fs
 import os
 import tsconfig
@@ -46,6 +46,10 @@ struct Sass:
     err: str
     depth: int
     res: Resolver
+    media: str              # the @media / @supports around the open rule
+    rules: [RuleSel]
+    rule: int               # the open one's place in `rules` (-1: not there yet)
+    extends: [Extend]
 
 struct Buf:
     out: str
@@ -63,11 +67,12 @@ struct SassOut:
     err: str
 
 fn compile_scss(path: str, src: str, res: Resolver) SassOut:
-    s = Sass({}, path, path, tsconfig.dir_of(path), [], [], no_content(), "", false, [], "", 0, res)
+    s = Sass({}, path, path, tsconfig.dir_of(path), [], [], no_content(), "", false, [], "", 0, res, "", [], -1, [])
     s.mods[path] = new_module()
     b = Buf("", "")
     run_file(&s, &b, path, src)
-    return SassOut(b.out, s.files, s.err)
+    css = finish_extends(&s, b.out)
+    return SassOut(css, s.files, s.err)
 
 fn print_css(path: str):
     f = real(path)
@@ -236,7 +241,7 @@ fn flush(s: mut Sass, b: mut Buf):
     if len(s.sel) == 0:
         b.out += b.decls
     else:
-        b.out += ",".join(s.sel) + "{" + b.decls + "}\n"
+        b.out += mark_rule(&s) + "{" + b.decls + "}\n\x03"
     b.decls = ""
 
 fn run_nodes(s: mut Sass, b: mut Buf, nodes: [Node]):
@@ -289,11 +294,14 @@ fn rule(s: mut Sass, b: mut Buf, sel: str, body: [Node], at_root: bool):
     flush(&s, &b)
     was = s.sel
     s.sel = selectors(sel, was, at_root)
+    outer = s.rule
+    s.rule = -1
     s.scopes.push({})
     run_nodes(&s, &b, body)
     flush(&s, &b)
     s.scopes.pop()
     s.sel = was
+    s.rule = outer
 
 fn selectors(sel: str, parents: [str], at_root: bool) [str]:
     out: [str] = []
@@ -592,7 +600,7 @@ fn at(s: mut Sass, b: mut Buf, n: Node, name: str, rest: str):
         else:
             rule(&s, &b, interpolate(&s, rest), n.body, true)
     elif name == "extend":
-        sass_fail(&s, "@extend isn't supported yet")
+        add_extend(&s, rest)
     elif name == "error":
         sass_fail(&s, unquote(eval(&s, rest)))
     elif name == "warn" or name == "debug" or name == "charset":
@@ -620,11 +628,15 @@ fn css_at(s: mut Sass, b: mut Buf, n: Node, name: str, rest: str):
     if name.ends_with("keyframes") or name == "font-face" or name == "page" or name == "property" or name == "counter-style":
         s.sel = []
     inner = Buf("", "")
+    outside = s.media
+    if name == "media" or name == "supports" or name == "container":
+        s.media += head
     s.scopes.push({})
     run_nodes(&s, &inner, n.body)
     flush(&s, &inner)
     s.scopes.pop()
     s.sel = was
+    s.media = outside
     if inner.out != "" or name == "layer":
         b.out += head + "{" + inner.out + "}\n"
 

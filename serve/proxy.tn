@@ -1,0 +1,274 @@
+# server.proxy: requests, streamed answers (server-sent events) and WebSockets, over http and https.
+import http
+import net
+import re
+import task
+import time
+
+fn proxy_for(s: Settings, path: str) int:
+    for k in 0..len(s.proxies):
+        p = s.proxies[k].pre
+        if p.starts_with("^"):
+            if re.compile(p) is Ok(r):
+                if r.test(path):
+                    return k
+        elif path.starts_with(p):
+            return k
+    return -1
+
+const HOP = " connection keep-alive proxy-connection transfer-encoding upgrade te trailer content-length host accept-encoding "
+
+# A request to a proxied path as the target should see it: its path, and its headers.
+fn onward(s: Settings, k: int, req: http.Request) (str, str, str):
+    p = s.proxies[k]
+    path = req.path + ("?" + req.raw_query if req.raw_query != "" else "")
+    if p.rewrite is VFn(id):
+        e = s.eval
+        e.steps = 0
+        if invoke(&e, id, [V.VStr(path)]) is VStr(t):
+            path = t
+        else:
+            return "", "", f"ternts serve: can't work out server.proxy {p.pre}'s rewrite"
+    heads = p.heads
+    for name, v in req.headers():
+        if HOP.find(" " + name + " ") < 0 and not name.starts_with("sec-websocket-"):
+            heads += http.header_line(name, v)
+    return path, heads, ""
+
+struct Target:
+    tls: bool
+    name: str               # the host as the Host header has it
+    host: str
+    port: int
+    path: str               # what goes before the request's own
+
+fn target_of(url: str) Target:
+    t = Target(url.starts_with("https:") or url.starts_with("wss:"), "", "", 80, "")
+    k = url.find("://")
+    rest = url[k + 3..] if k >= 0 else url
+    slash = rest.find("/")
+    if slash >= 0:
+        t.path = rest[slash..]
+        rest = rest[..slash]
+    t.name = rest
+    t.host = rest
+    t.port = 443 if t.tls else 80
+    at = rest.find("]") if rest.starts_with("[") else 0      # ([::1]:3000)
+    colon = rest.find_from(":", max(at, 0))
+    if colon >= 0:
+        t.host = rest[..colon]
+        t.port = rest[colon + 1..].to_int(t.port)
+    if t.host.starts_with("[") and t.host.ends_with("]"):
+        t.host = t.host[1..len(t.host) - 1]
+    return t
+
+# An answer that's still coming: http's handler for the stream gets it by the request's connection.
+struct Coming:
+    c: net.Conn
+    chunked: bool
+
+struct Streams:
+    by: {int: Coming}
+
+fn new_streams() Streams:
+    return Streams({})
+
+fn proxied(s: Settings, k: int, req: http.Request, streams: shared[Streams]) http.Response:
+    p = s.proxies[k]
+    if req.header("upgrade").lower() == "websocket":
+        if not p.ws and not p.target.starts_with("ws"):
+            return http.status(400, f"ternts serve: server.proxy {p.pre} has no `ws: true`")
+        r = http.ws_upgrade(req)
+        first = req.header("sec-websocket-protocol").split(",")[0].trim()
+        if r.status == 101 and first != "":
+            r.headers += http.header_line("Sec-WebSocket-Protocol", first)
+        return r
+    path, heads, err = onward(s, k, req)
+    if err != "":
+        return http.status(500, err)
+    t = target_of(p.target)
+    c = net.connect_within(t.host, t.port, 10000)
+    if not c.ok():
+        return http.status(502, f"ternts serve: {p.target} didn't answer ({net.error()})")
+    if t.tls and not c.starttls_within(t.host, not p.insecure, 10000):
+        why = net.error()
+        c.close()
+        return http.status(502, f"ternts serve: {p.target} didn't answer ({why})")
+    host = t.name if p.host else req.header("host")
+    text = f"{req.method} {t.path + path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n{heads}"
+    if req.body != "" or req.method == "POST" or req.method == "PUT" or req.method == "PATCH":
+        text += f"Content-Length: {len(req.body)}\r\n"
+    c.write(text + "\r\n" + req.body)
+    status = 100
+    lines: [str] = []
+    while status >= 100 and status < 200:        # (103 Early Hints and such come before the answer)
+        lines = []
+        first = c.read_line_within(120000)
+        cut = first.find(" ")
+        if not first.starts_with("HTTP/") or cut < 0:
+            c.close()
+            return http.status(502, f"ternts serve: {p.target} didn't answer (it closed the connection, or took over 2 minutes)")
+        status = first[cut + 1..min(cut + 4, len(first))].to_int(502)
+        while true:
+            line = c.read_line().trim()
+            if line == "":
+                break
+            lines.push(line)
+    out = http.status(status, "")
+    out.content_type = ""
+    size = -1
+    chunked = false
+    for line in lines:
+        k2 = line.find(":")
+        if k2 < 1:
+            continue
+        name = line[..k2].lower()
+        v = line[k2 + 1..].trim()
+        if name == "content-type":
+            out.content_type = v
+        elif name == "content-length":
+            size = v.to_int(-1)
+        elif name == "transfer-encoding":
+            chunked = v.lower().find("chunked") >= 0
+        elif HOP.find(" " + name + " ") < 0:
+            out.headers += line + "\r\n"
+    if out.content_type.lower().starts_with("text/event-stream") and status == 200 and req.method != "HEAD":
+        open = http.sse_open(req)
+        for line in out.headers.split("\r\n"):
+            if line != "" and not line.lower().starts_with("cache-control:"):
+                open.headers += line + "\r\n"
+        conn = req.conn
+        streams.update(fn(m) hold(&m, conn, Coming(c, chunked)))
+        return open
+    if req.method != "HEAD" and status != 204 and status != 304:
+        if chunked:
+            parts: [str] = []
+            while true:
+                part = next_chunk(c)
+                if part == "":
+                    break
+                parts.push(part)
+            out.body = "".join(parts)
+        elif size >= 0:
+            out.body = c.read_exact(size) if size > 0 else ""
+        else:
+            parts: [str] = []
+            while true:
+                part = c.read(65536)
+                if part == "":
+                    break
+                parts.push(part)
+            out.body = "".join(parts)
+    c.close()
+    return out
+
+fn hold(m: mut Streams, conn: int, x: Coming):
+    m.by[conn] = x
+
+fn taken(m: mut Streams, conn: int) [Coming]:
+    if not (conn in m.by):
+        return []
+    x = m.by[conn]
+    m.by.remove(conn)
+    return [x]
+
+fn next_chunk(c: net.Conn) str:
+    line = c.read_line()
+    k = line.find(";")
+    n = hex_int((line if k < 0 else line[..k]).trim())
+    if n <= 0:
+        return ""
+    data = c.read_exact(n)
+    c.read_line()
+    return data
+
+fn hex_int(s: str) int:
+    n = 0
+    for k in 0..len(s):
+        c = s.byte(k)
+        d = c - 48 if c >= 48 and c <= 57 else (c | 32) - 87 if (c | 32) >= 97 and (c | 32) <= 102 else -1
+        if d < 0 or n > 1 << 40:
+            return -1
+        n = n * 16 + d
+    return n if s != "" else -1
+
+# Passes events on as they come, until either side goes.
+fn pass_events(streams: shared[Streams], req: http.Request, out: http.Stream):
+    conn = req.conn
+    got = streams.update(fn(m) taken(&m, conn))
+    if len(got) == 0:
+        return
+    c = got[0].c
+    text = ""
+    name = ""
+    data: [str] = []
+    some = false
+    open = true
+    quiet = 0
+    while open:
+        if not c.wait_read(1000):
+            quiet += 1
+            if quiet % 15 == 0 and not out.comment(""):   # (is the page still there?)
+                break
+            continue
+        quiet = 0
+        part = next_chunk(c) if got[0].chunked else c.read(65536)
+        if part == "":
+            break
+        text += part.replace("\r\n", "\n")
+        at = 0
+        while true:
+            e = text.find_from("\n", at)
+            if e < 0:
+                break
+            line = text[at..e]
+            at = e + 1
+            if line == "":
+                if some:
+                    open = out.event(name, "\n".join(data)) if name != "" else out.send("\n".join(data))
+                name = ""
+                data = []
+                some = false
+                if not open:
+                    break
+            elif line.starts_with("data:"):
+                v = line[5..]
+                data.push(v[1..] if v.starts_with(" ") else v)
+                some = true
+            elif line.starts_with("event:"):
+                name = line[6..].trim()
+        text = text[at..]
+    c.close()
+
+# Passes messages on both ways, until either side goes.
+fn pass_socket(s: Settings, req: http.Request, ws: http.Socket):
+    k = proxy_for(s, req.path)
+    if k < 0:
+        ws.close()
+        return
+    path, heads, err = onward(s, k, req)
+    if err != "":
+        ws.close()
+        return
+    proto = req.header("sec-websocket-protocol").split(",")[0].trim()
+    if proto != "":
+        heads += http.header_line("Sec-WebSocket-Protocol", proto)
+    t = target_of(s.proxies[k].target)
+    up = http.ws_connect_with(("wss://" if t.tls else "ws://") + t.name + t.path + path, heads)
+    if not up.ok():
+        print(f"  server.proxy {s.proxies[k].pre}: {s.proxies[k].target} didn't take the WebSocket ({http.error()})")
+        ws.close()
+        return
+    back = task.spawn(fn() pump(up, ws))
+    pump(ws, up)
+    back.join()
+
+fn pump(a: http.Socket, b: http.Socket):
+    msg = ""
+    while a.next(&msg):
+        ok = b.send_binary(msg) if a.is_binary() else b.send(msg)
+        if not ok:
+            break
+    a.close()
+    b.close()
+

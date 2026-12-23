@@ -8,6 +8,7 @@ import json
 import os
 import task
 import time
+import tls
 import ts
 import tsconfig
 
@@ -83,7 +84,10 @@ fn run(opt: Options):
     none: [int] = []
     asked = task.shared(none)
     srv = routes(site, state, clients, asked)
-    srv.listen(site.host, site.port, fn(req) guard(site, req, fn(q) other(site, state.get(), q)))
+    streams = task.shared(new_streams())
+    # (a route, not only the fallback: what's proxied may be a WebSocket or a stream)
+    srv.add_route("*", "/{*rest}", fn(req) guard(site, req, fn(q) other(site, state.get(), q, streams)), fn(req, ws) pass_socket(site.set, req, ws), fn(req, out) pass_events(streams, req, out), false)
+    srv.listen(site.host, site.port, fn(req) guard(site, req, fn(q) other(site, state.get(), q, streams)))
     print(f"  ternts serve  {n} modules in {(time.mono_ns() - t0) / 1000000} ms\n  http://localhost:{srv.port}{set.base}")
     for n in set.notes:
         print("  note: " + n)
@@ -389,10 +393,10 @@ fn send_file(path: str) http.Response:
     r.set_header("Cache-Control", "no-cache")
     return r
 
-fn other(s: Site, l: Live, asked: http.Request) http.Response:
+fn other(s: Site, l: Live, asked: http.Request, streams: shared[Streams]) http.Response:
     via = proxy_for(s.set, asked.path)
     if via >= 0 and not asked.path.starts_with("/@"):
-        return proxied(s.set, via, asked)
+        return proxied(s.set, via, asked, streams)
     req = asked
     if s.set.base != "/":
         if req.path.starts_with(s.set.base):

@@ -1,0 +1,687 @@
+# SCSS @extend: the rules that name a selector get the extending ones too, and placeholders (%x) go.
+# A rule is printed with a mark for its selectors, filled in at the end. The steps are dart-sass's own
+# (extension_store.dart, functions.dart), as what it leaves out of a list depends on their order.
+
+struct RuleSel:
+    sels: [str]
+    media: str              # the @media / @supports around it
+
+struct Extend:
+    rule: int               # whose selectors extend
+    at: int                 # how many rules came before it
+    target: str             # one simple selector
+    media: str
+    optional: bool
+
+# One compound of a selector: "a.b:hover >" is Part(">", ["a", ".b", ":hover"]).
+struct Part:
+    comb: str               # what's after it: "" (a descendant, or the end), ">", "+" or "~"
+    simples: [str]
+
+struct Link:                # one selector that extends one simple selector
+    target: str
+    by: [Part]
+    media: str
+
+struct Store:
+    links: [Link]
+    seen: {str: bool}
+    weights: {str: int}     # a simple selector's extender's specificity
+    own: {str: bool}        # the selectors that rules were written with
+    err: str
+
+fn open_rule(s: mut Sass) int:
+    if s.rule >= 0 and s.rules[s.rule].media == s.media and s.rules[s.rule].sels == s.sel:
+        return s.rule
+    s.rules.push(RuleSel(s.sel, s.media))
+    s.rule = len(s.rules) - 1
+    return s.rule
+
+fn mark_rule(s: mut Sass) str:
+    return f"\x01{open_rule(&s)}\x02"
+
+fn add_extend(s: mut Sass, given: str):
+    t = collapse(interpolate(&s, given))
+    optional = t.ends_with("!optional")
+    if optional:
+        t = t[..len(t) - 9].trim()
+    if len(s.sel) == 0:
+        sass_fail(&s, "@extend is only for use inside a rule")
+        return
+    for target in split_top(t, 44):
+        parts = parts_of(target.trim())
+        if len(parts) != 1 or parts[0].comb != "" or len(parts[0].simples) != 1:
+            sass_fail(&s, f"@extend {target}: only one simple selector (.a, %a, a) can be extended")
+            return
+        r = open_rule(&s)
+        s.extends.push(Extend(r, len(s.rules), parts[0].simples[0], s.media, optional))
+
+fn finish_extends(s: mut Sass, css: str) str:
+    if s.err != "":
+        return css
+    lists: [[[Part]]] = []
+    if len(s.extends) > 0:
+        lists = extend_all(&s)
+    texts: [str] = []
+    rules = s.rules
+    for i, r in rules:
+        sels = r.sels
+        if len(s.extends) > 0:
+            sels = []
+            for x in lists[i]:
+                t = join_parts(x)
+                if not (t in sels):
+                    sels.push(t)
+        texts.push(",".join(sels.filter(fn(x) not has_placeholder(x))))
+    out: [str] = []
+    at = 0
+    while true:
+        k = css.find_from("\x01", at)
+        if k < 0:
+            out.push(css[at..])
+            break
+        out.push(css[at..k])
+        m = css.find_from("\x02", k)
+        e = css.find_from("\x03", m)
+        sel = texts[css[k + 1..m].to_int(0)]
+        if sel != "":
+            out.push(sel + css[m + 1..e])
+        at = e + 1
+    return "".join(out)
+
+fn extend_all(s: mut Sass) [[[Part]]]:
+    st = Store([], {}, {}, {}, "")
+    lists: [[[Part]]] = []
+    given = s.extends
+    next = 0
+    for i in 0..len(s.rules):
+        r = s.rules[i]
+        list: [[Part]] = []
+        for x in r.sels:
+            p = parts_of(x)
+            list.push(p)
+            if not has_placeholder(x):
+                st.own[join_parts(p)] = true
+            for e in given:
+                if inside(p, e.target):
+                    sass_fail(&s, f"@extend {e.target}: it's inside a pseudo-class in `{x}`, which isn't supported")
+        links = st.links
+        lists.push(extend_list(&st, list, links, r.media))
+        while next < len(s.extends) and s.extends[next].at == i + 1 and st.err == "":
+            e = s.extends[next]
+            next += 1
+            fresh = add_links(&st, lists[e.rule], e)
+            for j in 0..len(lists):
+                now = lists[j]
+                lists[j] = extend_list(&st, now, fresh, s.rules[j].media)
+    if st.err != "":
+        sass_fail(&s, st.err)
+    all = s.extends
+    for e in all:
+        hit = e.optional
+        for j in 0..len(s.rules):
+            sels = s.rules[j].sels
+            for x in sels:
+                if not hit and names(parts_of(x), e.target):
+                    hit = true
+        if not hit:
+            sass_fail(&s, f"the target selector was not found: @extend {e.target} (add !optional to allow that)")
+    return lists
+
+# Records what extends e.target, and what that means for the extends before it whose own selectors
+# have the target. Gives the new ones.
+fn add_links(st: mut Store, by: [[Part]], e: Extend) [Link]:
+    before = st.links
+    had = false
+    for b in before:
+        had = had or names(b.by, e.target)
+    fresh: [Link] = []
+    for x in by:
+        l = Link(e.target, x, e.media)
+        if not add_link(&st, l):
+            continue
+        for p in x:
+            for y in p.simples:
+                if not (y in st.weights):
+                    st.weights[y] = weight_of(x)
+        fresh.push(l)
+    if not had:
+        return fresh
+    more: [Link] = []
+    known = st.links
+    for b in known:
+        if not names(b.by, e.target):
+            continue
+        for x in extend_one(&st, b.by, fresh, b.media):
+            l = Link(b.target, x, b.media)
+            if add_link(&st, l):
+                more.push(l)
+    for l in more:
+        fresh.push(l)
+    return fresh
+
+fn add_link(st: mut Store, l: Link) bool:
+    key = l.target + "\x01" + join_parts(l.by)
+    if key in st.seen:
+        return false
+    st.seen[key] = true
+    st.links.push(l)
+    if len(st.links) > 5000:
+        st.err = f"@extend {l.target}: too many selectors extend each other"
+    return true
+
+fn extend_list(st: mut Store, list: [[Part]], links: [Link], media: str) [[Part]]:
+    out: [[Part]] = []
+    changed = false
+    for x in list:
+        got = extend_one(&st, x, links, media)
+        if len(got) == 0:
+            out.push(x)
+        else:
+            changed = true
+            for g in got:
+                out.push(g)
+    return trimmed(st, out, "") if changed else list
+
+# Every selector `x` turns into ([]: nothing here extends it).
+fn extend_one(st: mut Store, x: [Part], links: [Link], media: str) [[Part]]:
+    none: [[Part]] = []
+    use: [Link] = []
+    for l in links:
+        if names(x, l.target):
+            if l.media != "" and l.media != media:
+                st.err = f"@extend {l.target} inside a @media can't extend a rule outside it"
+                return none
+            use.push(l)
+    if len(use) == 0:
+        return none
+    own = join_parts(x) in st.own
+    sofar: [[Part]] = []
+    for i, p in x:
+        next: [[Part]] = []
+        opts = extend_compound(st, p, use, own)
+        for o in opts:
+            if i == 0:
+                next.push(o)
+            else:
+                for m in sofar:
+                    for w in weave(m, o):
+                        next.push(w)
+        if len(next) > 5000:
+            st.err = f"@extend: `{join_parts(x)}` turns into too many selectors"
+            return none
+        sofar = next
+    if own and len(sofar) > 0:
+        st.own[join_parts(sofar[0])] = true
+    return sofar
+
+fn extend_compound(st: Store, p: Part, links: [Link], own: bool) [[Part]]:
+    any = false
+    nil: [str] = []
+    paths: [Way] = [Way(nil, [])]                # (the simples that stay, what replaces the others)
+    for x in p.simples:
+        next: [Way] = []
+        for w in paths:
+            next.push(Way(added_text(w.kept, x), w.by))
+        for l in links:
+            if l.target == x:
+                any = true
+                for w in paths:
+                    by = w.by
+                    by.push(l.by)
+                    next.push(Way(w.kept, by))
+        paths = next
+    if not any:
+        return [[p]]
+    out: [[Part]] = [[p]]
+    for w in paths[1..]:
+        for u in unify_all(w):
+            full = u
+            full[len(full) - 1].comb = p.comb
+            out.push(full)
+    return trimmed(st, out, join_parts([p]) if own else "\x01")
+
+struct Way:
+    kept: [str]
+    by: [[Part]]
+
+fn added_text(a: [str], x: str) [str]:
+    out = a
+    out.push(x)
+    return out
+
+fn unify_all(w: Way) [[Part]]:
+    none: [[Part]] = []
+    all: [[Part]] = []
+    if len(w.kept) > 0:
+        all.push([Part("", w.kept)])
+    for b in w.by:
+        all.push(b)
+    if len(all) == 1:
+        return all
+    base: [str] = []
+    for x in all:
+        one, ok = unify(base, x[len(x) - 1].simples)
+        if not ok:
+            return none
+        base = one
+    heads: [[Part]] = []
+    for x in all:
+        if len(x) > 1:
+            heads.push(x[..len(x) - 1])
+    end = Part("", base)
+    if len(heads) == 0:
+        return [[end]]
+    # (as Sass: the ancestors of each, in order, before the one last compound)
+    sofar = [heads[0]]
+    for i in 1..len(heads):
+        next: [[Part]] = []
+        last = i == len(heads) - 1
+        h = heads[i]
+        if last:
+            h.push(end)
+        for m in sofar:
+            for x in weave(m, h):
+                next.push(x)
+        sofar = next
+    if len(heads) == 1:
+        return [added(heads[0], [end])]
+    return sofar
+
+# Drops what another selector of the list covers, unless a rule was written with it or it would count
+# for less. own: "" any rule's, else the one that is.
+fn trimmed(st: Store, list: [[Part]], own: str) [[Part]]:
+    if len(list) > 100:
+        return list
+    texts: [str] = []
+    for x in list:
+        texts.push(join_parts(x))
+    out: [[Part]] = []                           # (last first)
+    names_: [str] = []
+    for i2 in 0..len(list):
+        i = len(list) - 1 - i2
+        x = list[i]
+        if (texts[i] in st.own) if own == "" else (texts[i] == own and i == 0):
+            if texts[i] in texts[..i] and own == "":
+                continue
+            out.push(x)
+            names_.push(texts[i])
+            continue
+        need = 0
+        for p in x:
+            for y in p.simples:
+                need = max(need, st.weights.get(y, 0))
+        drop = false
+        for o in out:
+            if not drop and weight_of(o) >= need and covers(o, x):
+                drop = true
+        for j in 0..i:
+            if not drop and weight_of(list[j]) >= need and covers(list[j], x):
+                drop = true
+        if not drop:
+            out.push(x)
+            names_.push(texts[i])
+    return out.reversed()
+
+# ---------------------------------------------------------------- weaving ancestors
+
+# `b` after `a`, with the ancestors of both in every order that can matter.
+fn weave(a: [Part], b: [Part]) [[Part]]:
+    if len(b) == 1:
+        return [added(a, b)]
+    out: [[Part]] = []
+    for h in woven(a, b[..len(b) - 1]):
+        out.push(added(h, b[len(b) - 1..]))
+    return out
+
+fn added(a: [Part], b: [Part]) [Part]:
+    out = a
+    for p in b:
+        out.push(p)
+    return out
+
+fn woven(a: [Part], b: [Part]) [[Part]]:
+    none: [[Part]] = []
+    x = a
+    y = b
+    ends: [[[Part]]] = []                        # (last first) what holds on to the end: the ways it can
+    while true:
+        cx = x[len(x) - 1].comb if len(x) > 0 else ""
+        cy = y[len(y) - 1].comb if len(y) > 0 else ""
+        if cx == "" and cy == "":
+            break
+        if cx != "" and cy != "":
+            p = x[len(x) - 1]
+            q = y[len(y) - 1]
+            both, ok = unify(p.simples, q.simples)
+            if cx == "~" and cy == "~":
+                x.pop()
+                y.pop()
+                if covers_one(p, q):
+                    ends.push([[q]])
+                elif covers_one(q, p):
+                    ends.push([[p]])
+                elif ok:
+                    ends.push([[p, q], [q, p], [Part("~", both)]])
+                else:
+                    ends.push([[p, q], [q, p]])
+            elif cx == "~" and cy == "+" or cx == "+" and cy == "~":
+                x.pop()
+                y.pop()
+                next = q if cy == "+" else p
+                follow = p if cy == "+" else q
+                if covers_one(follow, next):
+                    ends.push([[next]])
+                elif ok:
+                    ends.push([[follow, next], [Part("+", both)]])
+                else:
+                    ends.push([[follow, next]])
+            elif cx == cy:
+                if not ok:
+                    return none
+                x.pop()
+                y.pop()
+                ends.push([[Part(cx, both)]])
+            elif cx == ">":
+                y.pop()
+                ends.push([[q]])
+            else:
+                x.pop()
+                ends.push([[p]])
+        elif cx != "":
+            p = x[len(x) - 1]
+            x.pop()
+            if cx == ">" and len(y) > 0 and covers_one(y[len(y) - 1], p):
+                y.pop()
+            ends.push([[p]])
+        else:
+            q = y[len(y) - 1]
+            y.pop()
+            if cy == ">" and len(x) > 0 and covers_one(x[len(x) - 1], q):
+                x.pop()
+            ends.push([[q]])
+    outs: [[Part]] = [[]]
+    for ways in both_orders(groups_of(x), groups_of(y)):
+        outs = each_way(outs, ways)
+    for k in 0..len(ends):
+        outs = each_way(outs, ends[len(ends) - 1 - k])
+    return outs
+
+fn each_way(sofar: [[Part]], ways: [[Part]]) [[Part]]:
+    out: [[Part]] = []
+    for w in ways:
+        for o in sofar:
+            out.push(added(o, w))
+    return out
+
+# Descendants only: what the two share stays once and in order, the rest goes both ways round.
+fn both_orders(ga: [[Part]], gb: [[Part]]) [[[Part]]]:
+    n = len(ga)
+    m = len(gb)
+    best: [[int]] = []
+    for i in 0..n + 1:
+        row: [int] = []
+        for j in 0..m + 1:
+            row.push(0)
+        best.push(row)
+    for i in 0..n:
+        for j in 0..m:
+            best[i + 1][j + 1] = best[i][j] + 1 if len(shared_group(ga[i], gb[j])) > 0 else max(best[i + 1][j], best[i][j + 1])
+    common: [[Part]] = []
+    i = n
+    j = m
+    while i > 0 and j > 0:
+        g = shared_group(ga[i - 1], gb[j - 1])
+        if len(g) > 0:
+            common.push(g)
+            i -= 1
+            j -= 1
+        elif best[i][j - 1] > best[i - 1][j]:
+            j -= 1
+        else:
+            i -= 1
+    out: [[[Part]]] = []
+    i = 0
+    j = 0
+    for k in 0..len(common) + 1:
+        end = k == len(common)
+        g: [Part] = []
+        if not end:
+            g = common[len(common) - 1 - k]
+        xs: [Part] = []
+        ys: [Part] = []
+        while i < n and (end or not covers_parent(ga[i], g)):
+            xs = added(xs, ga[i])
+            i += 1
+        while j < m and (end or not covers_parent(gb[j], g)):
+            ys = added(ys, gb[j])
+            j += 1
+        if len(xs) > 0 and len(ys) > 0:
+            out.push([added(xs, ys), added(ys, xs)])
+        elif len(xs) + len(ys) > 0:
+            out.push([added(xs, ys)])
+        if not end:
+            out.push([g])
+            i += 1
+            j += 1
+    return out
+
+# Compounds held together by > + ~.
+fn groups_of(a: [Part]) [[Part]]:
+    out: [[Part]] = []
+    joined = false
+    for p in a:
+        if joined:
+            out[len(out) - 1].push(p)
+        else:
+            out.push([p])
+        joined = p.comb != ""
+    return out
+
+# One group for both: the narrower when one covers the other, or both in one when they share an id.
+fn shared_group(a: [Part], b: [Part]) [Part]:
+    none: [Part] = []
+    if join_parts(a) == join_parts(b):
+        return a
+    if covers_parent(a, b):
+        return b
+    if covers_parent(b, a):
+        return a
+    must = false
+    for p in a:
+        for x in p.simples:
+            if x.starts_with("#") or is_element(x):
+                for q in b:
+                    must = must or x in q.simples
+    if not must:
+        return none
+    both, ok = unify(a[len(a) - 1].simples, b[len(b) - 1].simples)
+    if not ok:
+        return none
+    if len(a) == 1 and len(b) == 1:
+        return [Part("", both)]
+    if len(a) == 1 or len(b) == 1:
+        return added(a[..len(a) - 1] if len(b) == 1 else b[..len(b) - 1], [Part("", both)])
+    ways = woven(a[..len(a) - 1], b[..len(b) - 1])
+    return added(ways[0], [Part("", both)]) if len(ways) == 1 else none
+
+# "%x", but not a keyframe's "50%".
+fn has_placeholder(sel: str) bool:
+    k = 0
+    while k < len(sel):
+        c = sel.byte(k)
+        if c == 34 or c == 39:
+            k = css_string_end(sel, k)
+            continue
+        if c == 37 and k + 1 < len(sel) and (is_word(sel.byte(k + 1)) or sel.byte(k + 1) == 92):
+            return true
+        k += 1
+    return false
+
+fn names(parts: [Part], target: str) bool:
+    for p in parts:
+        if target in p.simples:
+            return true
+    return false
+
+# Is the target an argument of :not(), :is() ...?
+fn inside(parts: [Part], target: str) bool:
+    for p in parts:
+        for x in p.simples:
+            k = x.find("(")
+            if k < 0 or not x.starts_with(":") or x.starts_with(":nth") or x.starts_with(":lang"):
+                continue
+            for a in split_top(x[k + 1..len(x) - 1], 44):
+                q = parts_of(a.trim())
+                if names(q, target) or inside(q, target):
+                    return true
+    return false
+
+# Both compounds in one: false when nothing can match it (two elements, two ids).
+fn unify(rest: [str], more: [str]) ([str], bool):
+    none: [str] = []
+    tag = ""
+    plain: [str] = []
+    pseudo: [str] = []
+    for list in [rest, more]:
+        for x in list:
+            if is_tag(x):
+                if tag == "" or tag == "*":
+                    tag = x
+                elif x != "*" and x != tag:
+                    return none, false
+            elif x.starts_with(":"):
+                if not (x in pseudo):
+                    for p in pseudo:
+                        if is_element(p) and is_element(x):
+                            return none, false
+                    pseudo.push(x)
+            elif not (x in plain):
+                if x.starts_with("#"):
+                    for p in plain:
+                        if p.starts_with("#"):
+                            return none, false
+                plain.push(x)
+    out: [str] = []
+    if tag != "" and (tag != "*" or len(plain) + len(pseudo) == 0 or "*" in rest and "*" in more):
+        out.push(tag)
+    for x in plain:
+        out.push(x)
+    for x in pseudo:
+        if not is_element(x):
+            out.push(x)
+    for x in pseudo:
+        if is_element(x):
+            out.push(x)
+    return out, true
+
+fn is_tag(x: str) bool:
+    c = x.byte(0)
+    return c != 46 and c != 35 and c != 91 and c != 58 and c != 37
+
+fn is_element(x: str) bool:
+    return x.starts_with("::") or x == ":before" or x == ":after" or x == ":first-line" or x == ":first-letter"
+
+# Does everything `b` matches match `a` too?
+fn covers(a: [Part], b: [Part]) bool:
+    if len(a) == 0 or len(b) < len(a):
+        return false
+    if a[len(a) - 1].comb != "" or b[len(b) - 1].comb != "":
+        return false
+    if not covers_one(a[len(a) - 1], b[len(b) - 1]):
+        return false
+    return covers_heads(a[..len(a) - 1], b[..len(b) - 1])
+
+# The same for ancestors of one element.
+fn covers_parent(a: [Part], b: [Part]) bool:
+    return len(a) <= len(b) and covers_heads(a, b)
+
+fn covers_heads(a: [Part], b: [Part]) bool:
+    if len(a) == 0:
+        return true
+    if len(b) == 0:
+        return false
+    last = a[len(a) - 1]
+    j = len(b) - 1
+    if last.comb != "":                          # (a "~" covers a "+")
+        while true:
+            if b[j].comb != last.comb and not (last.comb == "~" and b[j].comb == "+"):
+                return false
+            if covers_one(last, b[j]) and covers_heads(a[..len(a) - 1], b[..j]):
+                return true
+            if last.comb != "~" or j == 0:
+                return false
+            j -= 1
+    while j >= 0:                                # any ancestor: past siblings
+        if (b[j].comb == "" or b[j].comb == ">") and covers_one(last, b[j]) and covers_heads(a[..len(a) - 1], b[..j]):
+            return true
+        j -= 1
+    return false
+
+fn covers_one(a: Part, b: Part) bool:
+    for x in a.simples:
+        if x != "*" and not (x in b.simples):
+            return false
+    for x in b.simples:
+        if is_element(x) and not (x in a.simples):
+            return false
+    return true
+
+fn weight_of(parts: [Part]) int:
+    w = 0
+    for p in parts:
+        for x in p.simples:
+            if x == "*":
+                continue
+            w += 1000000 if x.starts_with("#") else 1 if is_tag(x) or is_element(x) else 1000
+    return w
+
+fn join_parts(parts: [Part]) str:
+    o = ""
+    for i, p in parts:
+        o += (" " if i > 0 else "") + "".join(p.simples)
+        if p.comb != "":
+            o += " " + p.comb
+    return o
+
+fn parts_of(sel: str) [Part]:
+    out: [Part] = []
+    cur: [str] = []
+    k = 0
+    n = len(sel)
+    while k < n:
+        c = sel.byte(k)
+        if c == 32 or c == 62 or c == 43 or c == 126:
+            if len(cur) > 0:
+                out.push(Part("", cur))
+                cur = []
+            if c != 32 and len(out) > 0:
+                out[len(out) - 1].comb = sel[k..k + 1]
+            k += 1
+            continue
+        e = k + 1
+        if c == 58 and e < n and sel.byte(e) == 58:
+            e += 1
+        while e < n:
+            d = sel.byte(e)
+            if d == 92:
+                e += 2
+                continue
+            if d == 40 and c == 58 or c == 91:
+                e = (close_at(sel, e) if d == 40 else bracket_end(sel, e)) + 1
+                break
+            if d == 32 or d == 62 or d == 43 or d == 126 or d == 46 or d == 35 or d == 91 or d == 58 or d == 37 and c != 48:
+                break
+            e += 1
+        e = min(e, n)
+        cur.push(sel[k..e])
+        k = e
+    if len(cur) > 0:
+        out.push(Part("", cur))
+    return out
+
+fn bracket_end(s: str, i: int) int:
+    k = i
+    while k < len(s) and s.byte(k) != 93:
+        k = css_string_end(s, k) if s.byte(k) == 34 or s.byte(k) == 39 else k + 1
+    return k

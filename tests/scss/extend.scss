@@ -1,0 +1,27 @@
+%box { padding: 1px; .in & { margin: 2px; } &:hover { color: red; } }
+%unused { color: blue; }
+.a { color: red; }
+.a .x, .a > .y { top: 1px; }
+.b { @extend .a; @extend %box; left: 1px; }
+.c { @extend .b; }
+.p .foo { color: green; }
+.q .bar { @extend .foo; }
+.p .baz { @extend .foo; }
+.r > .foo:hover::before { right: 1px; }
+a.t { top: 2px; }
+.u, .v { @extend .t; }
+#i .w { @extend .t; }
+.none { @extend .missing !optional; }
+@media (min-width: 5px) { %m { width: 1px; } .n { @extend %m; } .foo { width: 2px; } }
+.btn { &-big { @extend .btn; font: x; } &:not(.off) { left: 0; } }
+@mixin e($x) { @extend #{$x}; }
+.mix { @include e(".btn"); }
+@keyframes k { 50% { top: 0; } }
+.s + .foo { top: 9px; }
+.s ~ .foo .z { top: 8px; }
+.h { .foo { color: h; } }
+.deep { .er { @extend .z; } }
+h1, h2 { margin: 0; }
+.h1 { @extend h1; }
+.one.two { top: 1px; }
+.three { @extend .one; @extend .two; }

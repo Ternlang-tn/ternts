@@ -1,6 +1,6 @@
 {
   "name": "@ternlang/ternts",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "TypeScript to JavaScript as tsc emits it, 6-45x faster, and a dev server for React + TypeScript with Tailwind built in: one native binary.",
   "keywords": ["typescript", "transpiler", "compiler", "nestjs", "decorators", "emitDecoratorMetadata", "jsx", "tsc", "swc", "esbuild", "dev-server", "react", "vite", "hmr", "fast-refresh", "tailwindcss"],
   "license": "MIT OR Apache-2.0",
