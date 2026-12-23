@@ -32,7 +32,21 @@ https://ternlang.dev/ts/
   process.exit(0);
 }
 const bin = process.env.TERNTS_CLI === 'wasm' ? null : findBin(undefined, true);
-if (!bin) process.exit(runWasm(args));
+if (!bin) {
+  if (args[0] === 'serve' || args[0] === 'dev' || args.includes('--watch')) {
+    const here = `${process.platform}-${process.arch}`;
+    process.stderr.write(['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64'].includes(here)
+      ? `ternts: ${args[0]} needs the native binary, and @ternlang/ternts-${here} isn't installed (npm leaves out an optional package it couldn't fetch): remove node_modules and the lock file, then install again.\n`
+      : `ternts: ${args[0]} needs a native binary, and there's none for ${here}.\n`);
+    process.exit(1);
+  }
+  process.exit(runWasm(args));
+}
+// Becomes the binary where Node can (23.11, 22.15 and later), so no Node process waits beside it.
+if (process.execve && process.platform !== 'win32') {
+  process.emitWarning = () => {};        // (it's marked experimental)
+  try { process.execve(bin, [bin, ...args], process.env); } catch {}
+}
 const r = spawnSync(bin, args, { stdio: 'inherit' });
 if (r.error) {
   process.stderr.write(`ternts: can't run ${bin}: ${r.error.message}\n`);

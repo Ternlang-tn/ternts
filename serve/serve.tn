@@ -1,6 +1,7 @@
 # `ternts serve [DIR]`: a development server for browser apps. It bundles index.html's modules
 # (TypeScript, JSX, npm packages, CSS) on request, with no Node process, and replaces changed
 # modules in the page. See graph.tn for what's in the bundle and js/serve/client.js for the page.
+import events
 import fs
 import http
 import json
@@ -387,13 +388,60 @@ fn broadcast(clients: shared[Clients], msg: str):
     for c in clients.get().all:
         c.out.send(msg)
 
-# Polls the app's own files; npm's don't change under a running server.
+# The directory all the app's own files are below ("" when that's no closer than the home directory).
+fn common_dir(l: Live, root: str) str:
+    d = root
+    for m in l.g.mods:
+        if m.user:
+            while d != "" and not m.path.starts_with(d + "/"):
+                d = tsconfig.dir_of(d) if d.find("/") >= 0 and d != "/" else ""
+                if d == "/":
+                    d = ""
+    return "" if d == "" or (os.env("HOME", "") + "/").starts_with(d + "/") else d
+
+fn new_dirs(e: mut events.Events, l: Live, seen: mut {str: bool}):
+    for m in l.g.mods:
+        if m.user:
+            d = tsconfig.dir_of(m.path)
+            if not (d in seen):
+                seen[d] = true
+                events.add(&e, d)
+
+# Waits for an event, at most SLOW_LOOK. It sleeps between asking: waiting in the system would hold
+# up the tasks that share this thread (sending a page its update).
+fn heard(e: mut events.Events) bool:
+    for i in 0..SLOW_LOOK / 10:
+        if events.wait(&e, 0):
+            return true
+        if not e.on:
+            return false
+        time.sleep(10)
+    return false
+
+const SLOW_LOOK = 1000           # ms: for files the system says nothing about (linked from elsewhere)
+
+# Looks at the app's own files when the system says something below their directory changed, or by
+# polling where it doesn't say. npm's files don't change under a running server.
 fn watch(s: Site, state: shared[Live], clients: shared[Clients]):
     set_at = fs.stat(s.set.file).modified
     page_at = fs.stat(s.cfg.root + "/index.html").modified
     every = 50
+    top = common_dir(state.get(), s.cfg.root)
+    ev = events.open(top if top != "" else s.cfg.root)
+    if top == "":
+        events.close(&ev)
+    dirs: {str: bool} = {}
+    dirs[s.cfg.root] = true
+    events.add(&ev, s.cfg.root)
+    idle = false                 # an event came and nothing of the app's had changed
     while true:
-        time.sleep(every)
+        if ev.on:
+            new_dirs(&ev, state.get(), &dirs)
+            if idle:
+                time.sleep(min(every, 100))      # (something else is busy there: a build, git)
+            idle = heard(&ev)
+        else:
+            time.sleep(every)
         t0 = time.mono_ns()
         l = state.get()
         changed: [int] = []
@@ -418,6 +466,7 @@ fn watch(s: Site, state: shared[Live], clients: shared[Clients]):
             os.flush()
         if len(changed) == 0:
             continue
+        idle = false
         time.sleep(5)                            # (an editor may still be writing)
         t1 = time.mono_ns()
         cfg = s.cfg
