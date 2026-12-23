@@ -53,8 +53,42 @@
   const virtual = (spec) => (spec.startsWith('virtual:pwa-register') ? pwa : nothing);
 
   // ---- modules
-  self.__def = (id, name, deps, fn, nodeEsm) => { defs.set(id, { name, deps, fn, nodeEsm }); };
+  let waits = false;             // some module has a top-level await
+  self.__def = (id, name, deps, fn, nodeEsm) => { waits ||= nodeEsm > 2; defs.set(id, { name, deps, fn, nodeEsm: nodeEsm & 3, waits: nodeEsm > 2 }); };
 
+  // What a module imports as it starts, in order.
+  function* needs(d) {
+    for (const k in d.deps) {
+      const to = d.deps[k];
+      if (/^(import|url) /.test(k)) continue;
+      if (typeof to === 'number' && to >= 0) yield to;
+      else if (typeof to === 'object') for (const n in to) yield to[n][0];
+    }
+  }
+  function mustWait(id, seen = new Set()) {      // does it or anything it imports have a top-level await?
+    if (!waits || mods.get(id)?.done || seen.has(id)) return false;
+    seen.add(id);
+    const d = defs.get(id);
+    if (!d) return false;
+    if (d.waits) return true;
+    for (const to of needs(d)) if (mustWait(to, seen)) return true;
+    return false;
+  }
+  // load(), for those: what they import first, each one waited for.
+  const waiting = new Map();
+  async function loadWaiting(id, parent, path = new Set()) {
+    if (mods.get(id)?.done || path.has(id)) return;
+    if (waiting.has(id)) return waiting.get(id);
+    const run = async () => {
+      const d = defs.get(id), below = new Set(path).add(id);
+      if (d) for (const to of needs(d)) if (!below.has(to)) { if (mustWait(to)) await loadWaiting(to, id, below); else load(to, id); }
+      load(id, parent);
+      await mods.get(id).running;
+    };
+    const p = run().finally(() => waiting.delete(id));
+    waiting.set(id, p);
+    return p;
+  }
   function load(id, parent) {
     let m = mods.get(id);
     if (m) { if (parent !== undefined) m.parents.add(parent); return m.exports; }
@@ -78,26 +112,30 @@
       if (to === -2) return Promise.resolve(virtual(spec));
       if (to === undefined) return import(/* @vite-ignore */ spec);
       if (to === -1) return Promise.reject(new Error(`Can't find "${spec}", imported by ${d.name}`));
-      return (defs.has(to) ? Promise.resolve() : chunk(to)).then(() => star(load(to, id), needsNode(d, to)));
+      return (defs.has(to) ? Promise.resolve() : chunk(to)).then(() => mustWait(to) ? loadWaiting(to, id) : 0).then(() => star(load(to, id), needsNode(d, to)));
     };
-    const node = (x) => d.nodeEsm && x && x.__esModule && byExports.get(x) && !isEsm(byExports.get(x).id);
+    const node = (x) => d.nodeEsm === 2 && x && x.__esModule && byExports.get(x) && !isEsm(byExports.get(x).id);
     const meta = { env, url: new URL('/' + d.name, self.location.href).href, hot: hot(m) };
     const refresh = (n, type, key, hooks) => {
       if (!RT || !type || (typeof type !== 'function' && typeof type !== 'object')) return;
       if (/^[A-Z]/.test(n) && RT.isLikelyComponentType(type)) RT.register(type, `${id} ${n}`);
       if (key && (typeof type === 'function' || type.$$typeof)) RT.setSignature(type, key, false, hooks);
     };
+    const end = () => {
+      m.done = true;
+      if (m.exports !== null && (typeof m.exports === 'object' || typeof m.exports === 'function')) byExports.set(m.exports, m);
+      for (const f of m.stars) f();
+      if (RT && !worker && !/node_modules/.test(d.name)) registerExports(m);
+    };
     try {
-      d.fn.call(m.exports, m, m.exports, need, imp, meta, (spec) => d.deps['url ' + spec], refresh,
+      const r = d.fn.call(m.exports, m, m.exports, need, imp, meta, (spec) => d.deps['url ' + spec], refresh,
         (x) => (x && x.__esModule && !node(x) ? x : { default: x }), (x) => star(x, node(x)), exportStar);
+      if (d.waits) { m.running = r.then(end, (e) => { mods.delete(id); throw e; }); return m.exports; }
     } catch (e) {
       mods.delete(id);
       throw e;
     }
-    m.done = true;
-    if (m.exports !== null && (typeof m.exports === 'object' || typeof m.exports === 'function')) byExports.set(m.exports, m);
-    for (const f of m.stars) f();
-    if (RT && !worker && !/node_modules/.test(d.name)) registerExports(m);
+    end();
     return m.exports;
   }
   // Names imported from a package's index, each from the module that defines it.
@@ -113,7 +151,16 @@
   }
   const isEsm = (id) => defs.get(id).nodeEsm !== 0;  // (0: CommonJS source, 1: ES module, 2: Node's rules)
   const needsNode = (d, to) => d.nodeEsm === 2 && defs.get(to) && !isEsm(to);
-  self.__start = (ids) => { try { for (const id of ids) load(id); } catch (e) { overlay(e); throw e; } };
+  self.__start = (ids) => {
+    try {
+      let after;                 // (once one waits, the ones after it do)
+      for (const id of ids) {
+        if (!after && !mustWait(id)) load(id);
+        else after = (after || Promise.resolve()).then(() => loadWaiting(id)).then(() => load(id));
+      }
+      after?.catch((e) => { overlay(e); throw e; });
+    } catch (e) { overlay(e); throw e; }
+  };
 
   const chunks = new Map();
   function chunk(id) {
@@ -187,6 +234,7 @@
       if (!parents.length) return self.location.reload();
       todo.push(...parents);
     }
+    for (const id of out) if (defs.get(id).waits) return self.location.reload();
     const old = new Map();
     for (const id of out) {
       const m = mods.get(id);

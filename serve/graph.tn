@@ -19,11 +19,13 @@ const K_WORKER = 7          # "x.ts?worker": a class that starts it
 const NONE = -1             # an import that names no file
 const NOTHING = -2          # an import of an empty module
 
+const ASYNC = 4              # it has a top-level await
+
 struct Mod:
     path: str
     kind: int
     user: bool              # not in node_modules: watched, and gets Fast Refresh
-    node: int               # 0 CommonJS source, 1 ES module, 2 ES module under Node's rules
+    node: int               # 0 CommonJS source, 1 ES module, 2 ES module under Node's rules; + ASYNC
     deps: [ts.Dep]
     to: [int]               # each dep's module, NONE or NOTHING
     size: int
@@ -148,8 +150,6 @@ fn compile(c: Config, path: str, kind: int, classes: [str]) Text:
         u = ts.scan(src, false, false).open_at          # (its place in the source, when it's there too)
         at = f":{len(src[..u].split("\n"))}" if u >= 0 else ""
         return Text("", s.deps, 1, f"{name_of(c, path)}{at}: a bracket here is never closed", [])
-    if s.await_at >= 0:
-        return Text("", s.deps, 1, f"{name_of(c, path)}: top-level await isn't supported yet", [])
     dirs: [str] = []
     code = s.code
     for k in 0..len(s.globs):
@@ -157,8 +157,10 @@ fn compile(c: Config, path: str, kind: int, classes: [str]) Text:
     for m in s.comps:
         hooks = ",".join(m.hooks)
         code += f"\n__refresh({json.encode(m.name)},{m.name},{json.encode(m.key)},()=>[{hooks}]);"
-    if node_esm(c.res, path):
+    if not user and node_esm(c.res, path):       # (as in Vite, not for the app's own files)
         node = 2
+    if s.await_at >= 0:
+        node += ASYNC
     return Text(code, s.deps, node, "", dirs)
 
 # What import.meta.glob(...) gives: {"./a.ts": () => import("./a.ts")}. The directories it looks in
@@ -479,7 +481,8 @@ fn define(g: Graph, c: Config, id: int) str:
     if t.err != "":
         code = "throw new SyntaxError(" + json.encode(t.err) + ");"
     map = ",".join(deps)
-    return f"__def({id},{json.encode(name_of(c, key_of(m)))},{{{map}}},function({PARAMS}){{" + code + f"\n}},{t.node});\n"
+    asyncly = "async " if t.node >= ASYNC else ""
+    return f"__def({id},{json.encode(name_of(c, key_of(m)))},{{{map}}},{asyncly}function({PARAMS}){{" + code + f"\n}},{t.node});\n"
 
 const PARAMS = "module,exports,require,__import,__meta,__url,__refresh,__importDefault,__importStar,__exportStar"
 

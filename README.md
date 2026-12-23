@@ -69,7 +69,7 @@ and plugins: `tailwindcss-animate`, Tailwind's own four (typography, forms, aspe
 container-queries) and those an app writes itself. It's checked against 3.4.17 the same way
 (`tests/tailwind3.mjs`). A plugin it can't read is named when the server starts.
 
-Still missing: source maps, top-level await, SCSS `@extend`, WebSockets through the proxy
+Still missing: source maps, SCSS `@extend`, WebSockets through the proxy
 and production builds.
 
 Excalidraw's app, from starting the server to its canvas in a fresh Chrome tab, and the server's

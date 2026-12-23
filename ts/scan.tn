@@ -183,7 +183,7 @@ fn scan(src: str, want_comps: bool, want_names: bool) Scan:
             if b >= a and b >= 0:
                 dead_a = a
                 dead_b = b
-        elif kw == K_AWAIT and t.depth[i] == 0:
+        elif kw == K_AWAIT and r.await_at < 0 and not in_function(t, i):
             r.await_at = t.a[i]
         elif kw == K_REQUIRE and not (i >= dead_a and i <= dead_b) and not t_op(t, i - 1, 46):
             if t_op(t, i + 1, 40) and i + 3 < n and t.kind[i + 2] == T_STR and t_op(t, i + 3, 41):
@@ -337,3 +337,23 @@ fn find_comps(src: str, t: Toks, out: mut [Comp]):
                     s -= 2
                 c.hooks.push(src[t.a[s]..t.b[k]])
         out.push(c)
+
+# Is a token in a function's body (or an arrow's)? For an `await` outside any.
+fn in_function(t: Toks, i: int) bool:
+    k = i - 1
+    while k >= 0:
+        if t_op(t, k, 41) or t_op(t, k, 93) or t_op(t, k, 125):
+            k = t.mate[k] - 1 if t.mate[k] >= 0 and t.mate[k] < k else k - 1
+            continue
+        if t_op(t, k, O_ARROW):
+            return true
+        if t_op(t, k, 123):
+            if t_op(t, k - 1, O_ARROW):
+                return true
+            if t_op(t, k - 1, 41):
+                w = t.mate[k - 1] - 1            # if (...) {, for await (...) {, catch (e) {: not a function
+                kw = t.kw[w] if w >= 0 and t.kind[w] == T_NAME else -1
+                if not (kw == K_IF or kw == K_FOR or kw == K_WHILE or kw == K_SWITCH or kw == K_CATCH or kw == K_WITH or kw == K_AWAIT):
+                    return true
+        k -= 1
+    return false
