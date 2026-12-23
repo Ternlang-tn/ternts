@@ -51,7 +51,9 @@ struct Host:
     now_: {str: str}                 # what was looked at already in this run
     heads: {str: str}                # the headers of the request being answered
     made: {str: [str]}               # for the server: the modules that aren't files, as they are until something changes
+    said: {str: str}                 # what commands said, looked at again
     unsteady: int                    # answers that came out different when asked again
+    woken: bool                      # it was a kept one (snap.tn)
     started: int                     # ms the engine took to start, if it did
     hits, runs, replays: int
     err: str                         # why the plugins couldn't start
@@ -108,7 +110,7 @@ fn checkout_of(root: str) str:
 
 fn new_host(root: str, mode: str, command: str, skip: str, hot: str, dir: str) Host:
     r = fs.realpath(root)
-    h = Host(r, checkout_of(r), [mode, command, skip, hot], "automatic react React.createElement React.Fragment", dir, [], "", false, "", false, false, false, false, false, "", "", {}, [], [], {}, {}, [], {}, 0, false, {}, false, {}, {}, {}, 0, -1, 0, 0, 0, "")
+    h = Host(r, checkout_of(r), [mode, command, skip, hot], "automatic react React.createElement React.Fragment", dir, [], "", false, "", false, false, false, false, false, "", "", {}, [], [], {}, {}, [], {}, 0, false, {}, false, {}, {}, {}, {}, 0, false, -1, 0, 0, 0, "")
     if dir != "":
         t = unpack(fs.read(files_at(h)))
         for i in 0..len(t) / 4:
@@ -162,6 +164,7 @@ fn is_now(h: mut Host, key: str) str:            # what looking again would give
             a = p.split("\0")
             r = run_in(a[2], a[3..], a[1], a[0])
             v = short_hash(str(r.status) + r.out)
+            h.said[key] = r.out
     h.now_[key] = v
     return v
 
@@ -213,7 +216,13 @@ fn start(h: mut Host):
         return
     t0 = time.now()
     os.chdir(h.root)
-    h.vm.push(base_vm(false))
+    known = h.session != ""
+    h.woken = wake_engine(&h)
+    if h.woken:
+        h.vm[0].random = hash_int(str(time.now()) + str(os.getpid())) | 1
+        h.started = int((time.now() - t0) * 1000.0)
+        return
+    h.vm = [base_vm(false)]
     h.vm[0].tracing = true
     h.vm[0].random = hash_int(str(time.now()) + str(os.getpid())) | 1
     r = ask(&h, "open", [h.root, h.how[0], h.how[1], h.how[2], h.how[3]])
@@ -232,6 +241,8 @@ fn start(h: mut Host):
         h.session = id
         put_file(h.dir + "/open/" + h.first + "/" + id, pack([s, pack(r[1..].map(fn(x) hide_root(h, x)))]))
         read_session(&h)
+    if known and h.session == id:
+        keep_engine(&h, s)
 
 fn make_dirs(d: str):
     if d == "" or fs.exists(d):
@@ -640,7 +651,7 @@ fn drive_project():
     if h.err != "":
         os.eprint("plugins: " + h.err)
         os.exit(1)
-    os.eprint(f"{h.hits} from the cache, {h.runs} run ({h.replays} again), engine " + (f"started in {h.started} ms" if h.started >= 0 else "not started") + f", {int((time.now() - t0) * 1000.0)} ms in all")
+    os.eprint(f"{h.hits} from the cache, {h.runs} run ({h.replays} again), engine " + (f"{"woken" if h.woken else "started"} in {h.started} ms" if h.started >= 0 else "not started") + f", {int((time.now() - t0) * 1000.0)} ms in all")
     if os.env("JS_SEEN", "") != "":
         for f in fs.list(h.dir + "/open/" + h.first):
             t = unpack(unpack(fs.read(h.dir + "/open/" + h.first + "/" + f))[0])

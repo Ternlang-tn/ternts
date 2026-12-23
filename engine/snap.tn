@@ -1,0 +1,247 @@
+# A started engine on disk: the config and its plugins loaded, nothing asked of them yet. The next start that
+# needs them (the first save, mostly) reads that instead of running it all again. It belongs to one session
+# (host.tn), so it is only as old as the config, the plugins and all they looked at.
+#
+# What they read may be secret, so it is sealed with a key made from just that: the environment's values, what
+# commands said and the .env files. Who can open it knew those already, and nobody can once they're gone.
+import binary
+import compress
+import crypto
+import fs
+import json
+import math
+import os
+import time
+
+const SNAPSHOTS = 6                              # projects whose engine is kept
+
+const PIECE = 131072                             # words sealed at a time: unpacking one needs no more memory than that
+
+struct Ice:                                      # what is written, or read
+    w: binary.Writer
+    s: str
+    at: int
+    key: str
+    bad: bool
+
+fn put_piece(o: mut Ice, s: str):
+    x = crypto.seal(o.key, compress.zstd(s, 1))
+    o.w.put_u64le(len(x))
+    o.w.put_bytes(x)
+
+fn put_ints(o: mut Ice, xs: [int], n: int):
+    o.w.put_u64le(n)
+    a = 0
+    while a < n:
+        b = min(n, a + PIECE)
+        w = binary.writer()
+        for i in a..b:
+            w.put_u64le(xs[i])
+        put_piece(&o, w.bytes())
+        a = b
+
+fn put_text(o: mut Ice, s: str):
+    o.w.put_u64le(len(s))
+    a = 0
+    while a < len(s):
+        b = min(len(s), a + PIECE * 8)
+        put_piece(&o, s[a..b])
+        a = b
+
+fn next_int(o: mut Ice) int:
+    if o.at + 8 > len(o.s):
+        o.bad = true
+        return 0
+    o.at += 8
+    return binary.u64le(o.s, o.at - 8)
+
+fn take_piece(o: mut Ice, size: int) str:        # which must be so long
+    n = next_int(&o)
+    if o.bad or n < 0 or o.at + n > len(o.s):
+        o.bad = true
+        return ""
+    o.at += n
+    match compress.unzstd(crypto.unseal(o.key, o.s[o.at - n..o.at])):
+        Ok(x):
+            o.bad = len(x) != size
+            return x
+        Err(e):
+            o.bad = true
+            return ""
+
+fn take_ints(o: mut Ice, xs: mut [int]):         # over the start of xs, or all of it
+    n = next_int(&o)
+    if n > 1 << 27:
+        o.bad = true
+    if not o.bad and len(xs) < n:
+        xs = [0] * n
+    a = 0
+    while a < n and not o.bad:
+        b = min(n, a + PIECE)
+        x = take_piece(&o, (b - a) * 8)
+        if not o.bad:
+            for i in a..b:
+                xs[i] = binary.u64le(x, (i - a) * 8)
+        a = b
+
+fn take_bytes(o: mut Ice, xs: mut [byte]):
+    n = next_int(&o)
+    if n > 1 << 30:
+        o.bad = true
+    a = 0
+    while a < n and not o.bad:
+        b = min(n, a + PIECE * 8)
+        x = take_piece(&o, b - a)
+        if not o.bad:
+            for i in a..b:
+                xs[i] = byte(x.byte(i - a))
+        a = b
+
+fn take_text(o: mut Ice) str:
+    n = next_int(&o)
+    out = ""
+    a = 0
+    while a < n and not o.bad:
+        b = min(n, a + PIECE * 8)
+        out += take_piece(&o, b - a)
+        a = b
+    return out
+
+fn skip_part(o: mut Ice, word: int):             # to what comes after some numbers (8) or a text (1)
+    n = next_int(&o)
+    a = 0
+    while a < n and not o.bad:
+        k = next_int(&o)
+        if k < 0 or o.at + k > len(o.s):
+            o.bad = true
+        o.at += k
+        a += PIECE * 8 / word
+
+fn frozen(v: Vm, key: str) str:
+    o = Ice(binary.writer(), "", 0, key, false)
+    put_text(&o, v.chars[..v.ctop].to_str())
+    put_ints(&o, v.heap, v.top)
+    for xs in [v.code, v.lines, v.toks, v.tpos, v.ic, v.wide_ic, v.atom_val, v.atom_idx, v.atom_tab, v.finfo]:
+        put_ints(&o, xs, len(xs))
+    put_text(&o, v.src)
+    put_ints(&o, v.nums.map(fn(x) math.bits(x)), len(v.nums))
+    r = v
+    r.heap = []
+    r.chars = []
+    r.stack = []
+    r.frames = []
+    r.code = []
+    r.lines = []
+    r.toks = []
+    r.tpos = []
+    r.ic = []
+    r.wide_ic = []
+    r.atom_val = []
+    r.atom_idx = []
+    r.atom_tab = []
+    r.finfo = []
+    r.src = ""
+    r.nums = []
+    r.out = ""
+    r.seen = {}
+    r.clock = []
+    r.mono += float(time.mono_ns()) / 1000000.0  # (its clock goes on from here)
+    put_text(&o, json.encode(r))
+    return o.w.bytes()
+
+fn thawed(s: str, key: str) [Vm]:                # [] when it isn't one, or not for this key
+    o = Ice(binary.writer(), s, 0, key, false)
+    n = new_vm()
+    heap = n.heap
+    n.heap = []
+    chars = n.chars
+    n.chars = []
+    stack = n.stack
+    frames = n.frames
+    take_bytes(&o, &chars)
+    take_ints(&o, &heap)
+    from_: [Ice] = []
+    for i in 0..10:
+        from_.push(o)
+        skip_part(&o, 8)
+    parts: [[int]] = [[]] * 10
+    fine = [false] * 10
+    parallel for i in 0..10:
+        x = from_[i]
+        xs: [int] = []
+        take_ints(&x, &xs)
+        parts[i] = xs
+        fine[i] = not x.bad
+    for f in fine:
+        o.bad = o.bad or not f
+    src = take_text(&o)
+    bits: [int] = []
+    take_ints(&o, &bits)
+    if o.bad or not json.decode(take_text(&o), &n) or o.bad:
+        return []
+    n.heap = heap
+    n.chars = chars
+    n.stack = stack
+    n.frames = frames
+    n.code = parts[0]
+    n.lines = parts[1]
+    n.toks = parts[2]
+    n.tpos = parts[3]
+    n.ic = parts[4]
+    n.wide_ic = parts[5]
+    n.atom_val = parts[6]
+    n.atom_idx = parts[7]
+    n.atom_tab = parts[8]
+    n.finfo = parts[9]
+    n.src = src
+    n.nums = bits.map(fn(x) math.from_bits(x))
+    n.mono -= float(time.mono_ns()) / 1000000.0
+    return [n]
+
+# The key: every value that isn't on disk as it is, or shouldn't stay there once it's gone.
+fn snap_key(h: mut Host, seen: str) str:
+    t = unpack(seen)
+    all = [h.session, "engine"]
+    for i in 0..len(t) / 2:
+        k = show_root(h, t[i * 2])
+        if k.starts_with("E "):
+            all.push(os.env(k[2..], "\x01"))
+        elif k.starts_with("C "):
+            _ = is_now(&h, k)
+            all.push(h.said[k] if k in h.said else "")
+        elif k.starts_with("R ") and k.contains("/.env"):
+            all.push(fs.read(k[2..]))
+    return crypto.sha256(pack(all))
+
+fn snap_file(h: Host) str:                       # (the engine holds full paths: each checkout has its own)
+    return h.dir + "/engines/" + short_hash(h.root + "\0" + h.first)
+
+# Written the first time a later start needs the engine, not at a project's first: that one shouldn't pay for it.
+fn keep_engine(h: mut Host, seen: str):
+    collect(&h.vm[0])
+    key = snap_key(&h, seen)
+    put_file(snap_file(h), h.session + frozen(h.vm[0], key))
+    d = h.dir + "/engines"
+    names = fs.list(d)
+    while len(names) > SNAPSHOTS:                # the oldest goes
+        b = 0
+        for i in 0..len(names):
+            if fs.stat(d + "/" + names[i]).modified < fs.stat(d + "/" + names[b]).modified:
+                b = i
+        fs.remove(d + "/" + names[b])
+        drop(&names, b)
+
+fn wake_engine(h: mut Host) bool:                # the one kept for this session, if all it saw is still so
+    if h.dir == "" or h.session == "":
+        return false
+    s = fs.read(snap_file(h))
+    n = len(h.session)
+    if len(s) < n or s[..n] != h.session:
+        return false
+    t = unpack(fs.read(h.dir + "/open/" + h.first + "/" + h.session))
+    h.now_ = {}
+    if len(t) != 2 or not holds(&h, t[0]):
+        return false
+    key = snap_key(&h, t[0])
+    h.vm = thawed(s[n..], key)
+    return len(h.vm) > 0

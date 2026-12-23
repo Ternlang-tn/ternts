@@ -1856,7 +1856,7 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
                 vm.clock.push(int(time.now() * 1000.0))
             return num_v(math.floor(time.now() * 1000.0))
         N_MONO:  # $.mono 0
-            return num_v(float(time.mono_ns()) / 1000000.0)
+            return num_v(float(time.mono_ns()) / 1000000.0 + vm.mono)
         N_EXIT:  # $.exit 1
             os.exit(iarg(&vm, at, n, 0, 0))
             return UNDEF

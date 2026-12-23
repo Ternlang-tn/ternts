@@ -625,7 +625,9 @@ fn watch(s: Site, state: shared[Live], clients: shared[Clients]):
         names: [str] = []
         err = ""
         for id in changed:
-            names.push(name_of(s.cfg, l.g.mods[id].path))
+            f = name_of(s.cfg, l.g.mods[id].path).split("?")[0]      # (App.vue?type=style is App.vue)
+            if not (f in names):
+                names.push(f)
             report_one(l.g, s.cfg, id)
             if l.g.mods[id].err != "":
                 err = l.g.mods[id].err
