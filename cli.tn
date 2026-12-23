@@ -341,57 +341,101 @@ fn build(src: str, out: str, opt: ts.Opts, no_spec: bool, force: bool) Built:
                     if_new[k] = true
                 else:
                     todo[k] = false
-    errs = [""] * len(files)
-    done = [false] * len(files)
-    parallel for k in 0..len(files):
+    jobs: [Job] = []
+    ids: [int] = []
+    for k in 0..len(files):
         if todo[k]:
-            done[k] = compile(srcs[k], files[k], outs[k], opt, pr, keys[k], maps, nst, if_new[k], &errs[k])
-    written = 0
-    for d in done:
-        if d:
-            written += 1
+            ids.push(k)
+            jobs.push(Job(srcs[k], files[k], outs[k], keys[k], if_new[k]))
+    errs = [""] * len(jobs)
+    written = compile_all(jobs, opt, pr, maps, nst, &errs)
     state.save_state(out, now)
     nest.copy_assets(nst, src, out)
     t4 = time.mono_ns()
     if timing:
         os.eprint(f"walk {(t1 - t0) / 1000}us  mkdir {(t2 - t1) / 1000}us  read+scan {(t3 - t2) / 1000}us  packages {(t3b - t3) / 1000}us  transpile+write {(t4 - t3b) / 1000}us  ({written} written)")
     bad: {int: str} = {}
-    for k, e in errs:
+    for i, e in errs:
         if e != "":
-            bad[k] = e
+            bad[ids[i]] = e
             os.eprint(e)
     if len(bad) > 0 and not watching(opt):
         os.exit(1)
     return Built(written + removed, files, outs, keys, infos, pr, seen_spec, now, bad)
 
-# Writes one file's output; false when it doesn't compile (err says why) or, with only_new,
-# when the output is already that.
-fn compile(src: str, file: str, out: str, opt: ts.Opts, pr: ts.Project, key: str, maps: bool, nst: nest.Nest, only_new: bool, err: mut str) bool:
+struct Job:
+    src: str                # ("": read it)
+    file: str
+    out: str
+    key: str
+    only_new: bool          # leave an output alone that's already right
+
+struct Made:                # one file's output, to be written
+    write: bool
+    code: str
+    link: str
+    map: str
+    err: str
+
+# How many files are written at a time. Compiling uses every core, but creating files goes
+# through one lock in the system: with every core at it, ten builds at once took 30 s, not 9.
+const WRITERS = 2
+const BATCH = 512
+
+# Compiles and writes the jobs' files; how many were written. errs says what didn't compile.
+fn compile_all(jobs: [Job], opt: ts.Opts, pr: ts.Project, maps: bool, nst: nest.Nest, errs: mut [str]) int:
+    n = 0
+    at = 0
+    while at < len(jobs):
+        end = min(len(jobs), at + BATCH)
+        made = [Made(false, "", "", "", "")] * (end - at)
+        parallel for i in 0..end - at:
+            made[i] = compile(jobs[at + i], opt, pr, maps, nst)
+        parallel for w in 0..WRITERS:
+            i = w
+            while i < end - at:
+                if made[i].write:
+                    write_parts(jobs[at + i].out, made[i].code, made[i].link)
+                    if maps:
+                        fs.write(jobs[at + i].out + ".map", made[i].map)
+                i += WRITERS
+        for i in 0..end - at:
+            if made[i].write:
+                n += 1
+            errs[at + i] = made[i].err
+        at = end
+    return n
+
+# One file's output; write: false when it doesn't compile (err says why) or needn't be written.
+fn compile(j: Job, opt: ts.Opts, pr: ts.Project, maps: bool, nst: nest.Nest) Made:
+    file = j.file
+    out = j.out
+    key = j.key
+    src = j.src if j.src != "" else fs.read(file)
+    none = Made(false, "", "", "", "")
     fo = for_file(opt, file)
     text = src
     if swagger.takes(nst.swagger, file):
         text = swagger.apply(nst.swagger, src, file, key, pr, fo.strict, fo.esm)
     r = ts.transpile_with(text, fo, pr, key)
     if r.err != "":
-        err = file + ":" + r.err
-        return false
+        none.err = file + ":" + r.err
+        return none
     plain = r.code                           # (what the source map is made from)
     if nst.on:
         r.code = nest.relative_imports(r.code, pr, key, fo.esm or fo.per_file_module)
     link = ""
     if maps:
         link = "\n//# sourceMappingURL=" + base_name(out) + ".map"
-    if only_new and fs.read(out) == r.head + r.code + link:
-        return false
+    code = r.head + r.code
+    if j.only_new and fs.read(out) == code + link:
+        return none
+    m = ""
     if maps:
         if len(text) != len(src):
             plain = swagger.blanked(plain)
         m = ts.source_map_from(src, r.head + plain, len(r.head), base_name(out), rel_path(dir_of(out), file))
-        write_parts(out, r.head + r.code, link)
-        fs.write(out + ".map", m)
-    else:
-        write_out(out, r)
-    return true
+    return Made(true, code, link, m, "")
 
 fn find_byte(s: str, at: int, b: int) int:
     for k in at..len(s):

@@ -122,16 +122,13 @@ fn update(s: mut Session, changed: [str], added: [str], removed: [str]) int:
             if swagger.takes(nst.swagger, s.b.files[k]) and not (k in seen) and not (k in todo):
                 todo.push(k)
     errs = [""] * len(todo)
-    done = [false] * len(todo)
     b = s.b
     o = s.o
-    own = len(ids)
-    parallel for i in 0..len(todo):
-        k = todo[i]
-        done[i] = cli.compile(fs.read(b.files[k]), b.files[k], b.outs[k], o, b.pr, b.keys[k], maps, nst, i >= own, &errs[i])
+    jobs: [cli.Job] = []
     for i, k in todo:
-        if done[i]:
-            n += 1
+        jobs.push(cli.Job("", b.files[k], b.outs[k], b.keys[k], i >= len(ids)))
+    n += cli.compile_all(jobs, o, b.pr, maps, nst, &errs)
+    for i, k in todo:
         if errs[i] != "":
             s.b.errs[k] = errs[i]
         elif k in s.b.errs:
