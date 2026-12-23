@@ -14,6 +14,7 @@ struct Mark:
     top, ctop, code, cases, ic, atoms, fns, scopes, nums, consts, toks, srcs, src, regs, epoch, places: int
 
 fn mark(vm: mut Vm):
+    vm.gen = false
     vm.mark = vm.top
     vm.cmark = vm.ctop
     vm.log = []

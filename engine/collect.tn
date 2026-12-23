@@ -9,6 +9,10 @@
 #
 # Weak maps let go of keys nothing else holds; shapes nobody has any more go, and the property caches with them.
 # Arrays, objects and generators give back the room they had to grow.
+#
+# Mostly only what was made since the last collection is looked at and moved: most of it is garbage, and most of
+# what is older is not (Babel itself, for one). What is old stays where it is, and leads to new things only where
+# something was written into it since: `put` keeps a list of those words, `touch` of things that got a new part.
 import math
 import os
 
@@ -26,7 +30,9 @@ const E_MAP = 6
 const E_BOUND = 7
 
 struct Live:
-    bits: [int]                      # of the heap's words, from FIRST
+    base: int                        # what is below is old, and stays
+    cbase: int                       # the same for text
+    bits: [int]                      # of the heap's words, from base
     rank: [int]
     cbits: [int]                     # of the text's 8-byte pieces
     crank: [int]
@@ -45,29 +51,34 @@ fn set_bits(bits: mut [int], at: int, count: int):
         n -= k
 
 fn lives(g: Live, p: int) bool:
-    return p < FIRST or (g.bits[(p - FIRST) >> 6] >>> ((p - FIRST) & 63)) & 1 == 1
+    return p < g.base or (g.bits[(p - g.base) >> 6] >>> ((p - g.base) & 63)) & 1 == 1
 
 fn claim(g: mut Live, p: int, n: int) bool:      # false: seen already
     if lives(g, p):
         return false
-    set_bits(&g.bits, p - FIRST, n)
+    set_bits(&g.bits, p - g.base, n)
     return true
 
 fn hold(g: mut Live, p: int, n: int):
-    set_bits(&g.bits, p - FIRST, n)
+    if p >= g.base:
+        set_bits(&g.bits, p - g.base, n)
 
 fn hold_text(g: mut Live, off: int, n: int):
-    set_bits(&g.cbits, off >> 3, ((off + n + 7) >> 3) - (off >> 3))
+    if off >= g.cbase:
+        q = off - g.cbase
+        set_bits(&g.cbits, q >> 3, ((q + n + 7) >> 3) - (q >> 3))
 
 fn slid(g: Live, p: int) int:
-    if p < FIRST:
+    if p < g.base:
         return p
-    q = p - FIRST
-    return FIRST + g.rank[q >> 6] + math.popcount(g.bits[q >> 6] & ((1 << (q & 63)) - 1))
+    q = p - g.base
+    return g.base + g.rank[q >> 6] + math.popcount(g.bits[q >> 6] & ((1 << (q & 63)) - 1))
 
 fn text_of(g: Live, off: int) int:
-    q = off >> 3
-    return ((g.crank[q >> 6] + math.popcount(g.cbits[q >> 6] & ((1 << (q & 63)) - 1))) << 3) | (off & 7)
+    if off < g.cbase:
+        return off
+    q = (off - g.cbase) >> 3
+    return g.cbase + (((g.crank[q >> 6] + math.popcount(g.cbits[q >> 6] & ((1 << (q & 63)) - 1))) << 3) | (off & 7))
 
 fn is_cell(vm: Vm, v: int) bool:                 # a register or variable may hold a scope's address
     return v > FIRST and v < vm.top and vm.heap[v - 1] >> 48 == CELL
@@ -114,9 +125,12 @@ fn slot_attrs(vm: Vm, s: int, slot: int) int:
 fn see_table(vm: Vm, g: mut Live, t: int) bool:  # a map's
     if not claim(&g, t, 6):
         return false
+    hold_table(vm, &g, t)
+    return true
+
+fn hold_table(vm: Vm, g: mut Live, t: int):
     hold(&g, vm.heap[t + 3], vm.heap[t] + 1)
     hold(&g, vm.heap[t + 4], vm.heap[t + 5] * 4)
-    return true
 
 fn see_object(vm: mut Vm, g: mut Live, o: int):
     s = vm.heap[o]
@@ -126,7 +140,8 @@ fn see_object(vm: mut Vm, g: mut Live, o: int):
     if n == 0:
         p = o + O_WORDS
         vm.heap[o + O_SLOTS] = p
-    vm.heap[o + O_META] = (vm.heap[o + O_META] & LOW32) | (n << 32)
+    if p >= g.base or n == 0:
+        vm.heap[o + O_META] = (vm.heap[o + O_META] & LOW32) | (n << 32)
     hold(&g, p, n)
     for i in 0..n:
         v = vm.heap[p + i]
@@ -141,7 +156,8 @@ fn see_object(vm: mut Vm, g: mut Live, o: int):
     match vm.heap[o + O_META] & 0xFF:
         C_ARRAY:
             if d != 0:
-                vm.heap[d - 1] = x
+                if d > g.base:
+                    vm.heap[d - 1] = x
                 hold(&g, d - 1, x + 1)
                 for i in 0..x:
                     v = vm.heap[d + i]
@@ -324,29 +340,83 @@ fn move_inside(vm: mut Vm, g: Live, kind: int, p: int):
                 vm.heap[p + i] = shifted(vm, g, vm.heap[p + i])
 
 fn wants_collect(vm: Vm) bool:
-    return vm.mark == 0 and (vm.top > vm.limit or vm.ctop > vm.climit)
-
-fn must_collect(vm: Vm) bool:                    # the same while a script runs: later, as more is alive then
-    return vm.mark == 0 and (vm.top > vm.limit + (0 if vm.poison else LEAST) or vm.ctop > vm.climit * 2)
+    return (vm.gen or vm.mark == 0) and (vm.top > vm.limit or vm.ctop > vm.climit)
 
 # Everything the engine itself holds.
 fn roots(vm: Vm) [int]:
     return [vm.p_object, vm.p_function, vm.p_array, vm.p_string, vm.p_number, vm.p_boolean, vm.p_symbol, vm.p_error, vm.p_regexp, vm.p_map, vm.p_set, vm.p_weakmap, vm.p_weakset, vm.p_promise, vm.p_date, vm.p_gen, vm.p_iter, vm.p_bytes, vm.p_bigint, vm.p_asyncgen, vm.global, vm.dollar]
 
-fn collect(vm: mut Vm):
-    collect_from(&vm, 0)
+const NURSERY = 1048576              # words made between two small collections
 
-# The same while scripts run, at a call: `used` slots of the stack are theirs. Then nothing but the stack and the
-# frames may hold an address: no built-in that called back into a script and still has one in hand (vm.busy).
-# What a register held before counts too; it was moved along, so it is at worst something kept too long.
-fn collect_from(vm: mut Vm, used: int):
+fn collect(vm: mut Vm):                          # all of it
+    collect_from(&vm, 0, FIRST, 0)
+
+# When it's time: what is new, or everything once enough has become old to be worth it. `used`: see collect_from.
+fn tidy(vm: mut Vm, used: int):
+    if vm.gen and vm.mark <= vm.major and not (vm.poison and vm.minors & 7 == 7):
+        if vm.poison:
+            prove(&vm, used)
+        base = vm.mark
+        cbase = vm.cold
+        collect_from(&vm, used, base, cbase)
+        vm.minors += 1
+    else:
+        collect_from(&vm, used, FIRST, 0)
+
+# Everything there is now is old.
+fn grow_old(vm: mut Vm):
+    n = (vm.top - FIRST) / 64 + 1
+    for i in 0..len(vm.log):
+        q = vm.log[i] - FIRST
+        vm.slot_bits[q >> 6] = 0
+    for i in 0..len(vm.touched):
+        q = (vm.touched[i] >> 3) - FIRST
+        vm.thing_bits[q >> 6] = 0
+    vm.slot_bits.reserve(n)
+    vm.thing_bits.reserve(n)
+    while len(vm.slot_bits) < n:
+        vm.slot_bits.push(0)
+        vm.thing_bits.push(0)
+    vm.log = []
+    vm.touched = []
+    vm.trans_new = []
+    vm.ctop = (vm.ctop + 7) & ~7
+    vm.gen = true
+    vm.mark = vm.top
+    vm.cold = vm.ctop
+    vm.limit = vm.top + NURSERY
+    vm.climit = vm.ctop + NURSERY * 8
+    if vm.poison:                                # tests: far more often than it pays
+        vm.limit = vm.top + max(1000, os.env("JS_POISON", "").to_int(0))
+
+# Tests: does looking only at what is new miss anything a look at everything finds?
+fn prove(vm: mut Vm, used: int):
     words = (vm.top - FIRST) / 64 + 1
     pieces = vm.ctop / 512 + 1
-    g = Live([0] * words, [0] * words, [0] * pieces, [0] * pieces, [], [], [])
-    for i in used..len(vm.stack):                # nothing is there, but what was could be taken for something
-        vm.stack[i] = UNDEF
-    if used == 0:
-        vm.error = UNDEF
+    all = Live(FIRST, 0, [0] * words, [0] * words, [0] * pieces, [0] * pieces, [], [], [])
+    find_live(&vm, &all, used)
+    g = Live(vm.mark, vm.cold, [0] * words, [0] * words, [0] * pieces, [0] * pieces, [], [], [])
+    find_live(&vm, &g, used)
+    for p in vm.mark..vm.top:
+        if lives(all, p) and not lives(g, p):
+            os.eprint(f"collect: {p} is alive, and nothing old that leads to it was noted")
+            for w in 16..vm.top:
+                v = vm.heap[w]
+                if (w < vm.places or w >= FIRST) and v & LOW48 >= p and v & LOW48 <= p + 1 and (v >> 48 == 0 or v >> 48 == G_OBJ or v >> 48 == G_STR):
+                    o = 0
+                    for x in all.things:
+                        if x >> 3 <= w and x >> 3 > o >> 3:
+                            o = x
+                    os.eprint(f"  from {w} (old {w < vm.mark}, alive {lives(all, w)}): tag {v >> 48}, in or after a thing of kind {o & 7} at {o >> 3} = +{w - (o >> 3)}, class {vm.heap[(o >> 3) + O_META] & 0xFF if o & 7 == E_OBJ else -1}")
+            os.exit(70)
+    for q in vm.cold / 8..vm.ctop / 8:
+        k = q - vm.cold / 8
+        if (all.cbits[q >> 6] >>> (q & 63)) & 1 == 1 and (g.cbits[k >> 6] >>> (k & 63)) & 1 == 0:
+            os.eprint(f"collect: the text at {q * 8} is alive, and nothing old that leads to it was noted")
+            os.exit(70)
+
+# Finds all that lives: from what the engine and the running scripts hold, and what was written into old things.
+fn find_live(vm: mut Vm, g: mut Live, used: int):
     see(vm, &g, vm.error)
     for i in 0..used:
         see(vm, &g, vm.stack[i])
@@ -376,12 +446,24 @@ fn collect_from(vm: mut Vm, used: int):
     if see_table(vm, &g, vm.empty_table):
         g.things.push(vm.empty_table << 3 | E_MAP)
     names: [int] = []                            # symbols' descriptions
-    for k, p in vm.trans:
-        if (k >> 61) & 3 == 3:
-            names.push(p)
+    if g.base > FIRST:
+        for k in vm.trans_new:
+            if (k >> 61) & 3 == 3:
+                names.push(vm.trans[k])
+    else:
+        for k, p in vm.trans:
+            if (k >> 61) & 3 == 3:
+                names.push(p)
     for p in names:
         if claim(&g, p, 1):
             see(vm, &g, vm.heap[p])
+    if g.base > FIRST:
+        for p in vm.log:
+            see(vm, &g, vm.heap[p])
+        for x in vm.touched:
+            g.things.push(x)
+            if x & 7 == E_MAP:
+                hold_table(vm, &g, x >> 3)
     at = see_all(&vm, &g, 0)
     more = true
     while more:                                  # a weak map's value lives if its key does
@@ -397,6 +479,20 @@ fn collect_from(vm: mut Vm, used: int):
             z += 1
         more = at < len(g.things)
         at = see_all(&vm, &g, at)
+
+# Collects what is not below `base`. While scripts run, at a call, `used` slots of the stack are theirs. Then nothing but the stack and the
+# frames may hold an address: no built-in that called back into a script and still has one in hand (vm.busy).
+# What a register held before counts too; it was moved along, so it is at worst something kept too long.
+fn collect_from(vm: mut Vm, used: int, base: int, cbase: int):
+    words = (vm.top - base) / 64 + 1
+    pieces = (vm.ctop - cbase) / 512 + 1
+    g = Live(base, cbase, [0] * words, [0] * words, [0] * pieces, [0] * pieces, [], [], [])
+    for i in used..len(vm.stack):                # nothing is there, but what was could be taken for something
+        vm.stack[i] = UNDEF
+    if used == 0:
+        vm.error = UNDEF
+    find_live(&vm, &g, used)
+    frames = vm.sp if used > 0 else 0
     for z in 0..len(g.weak):
         t = g.weak[z]
         e = vm.heap[t + 4]
@@ -412,12 +508,30 @@ fn collect_from(vm: mut Vm, used: int):
     live = counts(g.bits, &g.rank)
     ctext = counts(g.cbits, &g.crank)
     # shapes by how they are reached, and the caches
-    trans: {int: int} = {}
     again: [int] = []
-    for k, p in vm.trans:
-        if lives(g, p):
-            again.push(k)
-            again.push(p)
+    if base > FIRST:
+        for k in vm.trans_new:
+            p = vm.trans[k]
+            if lives(g, p):
+                again.push(k)
+                again.push(p)
+        for i in 0..len(vm.trans_new):
+            k = vm.trans_new[i]
+            vm.trans.remove(k)
+    else:
+        for k, p in vm.trans:
+            if lives(g, p):
+                again.push(k)
+                again.push(p)
+        vm.trans = {}
+    # words in old things: what they will hold, found before anything changes
+    slots: [int] = []
+    if base > FIRST:
+        for p in vm.log:
+            v = shifted(vm, g, vm.heap[p])
+            if v != vm.heap[p]:
+                slots.push(p)
+                slots.push(v)
     for x in g.things:
         kind = x & 7
         if kind != E_SHAPE:
@@ -434,8 +548,9 @@ fn collect_from(vm: mut Vm, used: int):
             k = (1 << 62) | (vm.heap[p + H_PROTO] & 0xFFFFFFFFFFFFF)
         else:
             k = (slid(g, k >> 28) << 28) | (k & 0xFFFFFFF)
-        trans[k] = slid(g, p)
-    vm.trans = trans
+        vm.trans[k] = slid(g, p)
+    for i in 0..len(slots) / 2:
+        vm.heap[slots[i * 2]] = slots[i * 2 + 1]
     for p in g.pairs:
         vm.heap[p] = slid(g, vm.heap[p])
     i = 0
@@ -452,8 +567,11 @@ fn collect_from(vm: mut Vm, used: int):
             if y > 0:
                 vm.ic[i + 1] = slid(g, y)
         i += 4
-    for i in 0..len(vm.wide_ic):
-        vm.wide_ic[i] = 0
+    i = 0
+    while i < len(vm.wide_ic):
+        if vm.wide_ic[i] & 0xFFFFFFF >= base or vm.wide_ic[i + 1] >= base:
+            vm.wide_ic[i] = 0
+        i += 4
     vm.const_of = {}
     move_list(&vm, g)
     vm.error = shifted(vm, g, vm.error)
@@ -463,10 +581,10 @@ fn collect_from(vm: mut Vm, used: int):
         x = vm.frames[i * FR + 5]
         vm.frames[i * FR + 5] = shifted(vm, g, x) if vm.frames[i * FR + 4] & FL_GEN == 0 else slid(g, x)
     # slide it all down
-    to = FIRST
+    to = base
     for w in 0..words:
         m = g.bits[w]
-        from_ = FIRST + w * 64
+        from_ = base + w * 64
         if m == -1:
             if to != from_:
                 for i in 0..64:
@@ -478,10 +596,10 @@ fn collect_from(vm: mut Vm, used: int):
             vm.heap[to] = vm.heap[from_ + z]
             to += 1
             m = m & (m - 1)
-    to = 0
+    to = cbase
     for w in 0..pieces:
         m = g.cbits[w]
-        from_ = w * 512
+        from_ = cbase + w * 512
         if m == -1:
             if to != from_:
                 for i in 0..512:
@@ -496,18 +614,17 @@ fn collect_from(vm: mut Vm, used: int):
             m = m & (m - 1)
     if vm.poison:
         end = vm.top
-        for q in FIRST + live..end:
+        for q in base + live..end:
             vm.heap[q] = 0x7123456789
         end = vm.ctop
-        for q in ctext * 8..end:
+        for q in cbase + ctext * 8..end:
             vm.chars[q] = 0xEE
     vm.peak = max(vm.peak, vm.top)
-    vm.top = FIRST + live
-    vm.ctop = ctext * 8
-    vm.limit = vm.top + max(LEAST, live * 3 / 4)
-    vm.climit = vm.ctop + max(LEAST * 8, vm.ctop * 3 / 4)
-    if vm.poison:                                # tests: far more often than it pays
-        vm.limit = vm.top + max(1000, os.env("JS_POISON", "").to_int(0))
+    vm.top = base + live
+    vm.ctop = cbase + ctext * 8
+    if base == FIRST:
+        vm.major = vm.top + max(LEAST, live * 3 / 4)
+    grow_old(&vm)
     vm.collected += 1
 
 fn move_list(vm: mut Vm, g: Live):               # what roots() and collect() began from

@@ -80,7 +80,7 @@ fn place_of(vm: mut Vm, tok: int) str:
 fn new_native(vm: mut Vm, id: int, name: str, n: int) int:
     proto = vm.p_function
     f = new_of(&vm, proto, C_NATIVE)
-    put(&vm, addr(f) + O_DATA, id)
+    put_raw(&vm, addr(f) + O_DATA, id)
     define(&vm, addr(f), K_LENGTH, small(n), A_CONFIG)
     v = str_v(&vm, name)
     define(&vm, addr(f), K_NAME, v, A_CONFIG)
@@ -99,7 +99,7 @@ fn make_props(vm: mut Vm, o: int):               # a function's length, name and
     m = vm.heap[o + O_META]
     if m & F_LAZY == 0:
         return
-    put(&vm, o + O_META, m & ~F_LAZY)
+    put_raw(&vm, o + O_META, m & ~F_LAZY)
     id = vm.heap[o + O_DATA]
     n = vm.fns[id].length
     define(&vm, o, K_LENGTH, small(n), A_CONFIG)

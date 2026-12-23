@@ -177,14 +177,14 @@ fn start_gen(vm: mut Vm, base: int, argc: int) int:
         if is_obj(q):
             p = q
     o = new_of(&vm, p, C_GEN)
-    put(&vm, addr(o) + O_DATA, g)
+    put_raw(&vm, addr(o) + O_DATA, g)
     if kind & F_PARAMS != 0:                     # its defaults and patterns run now, and may throw
         vm.free = max(vm.free, base + 2 + n)
         resume(&vm, o, 0, UNDEF)
         if vm.throwing:
             return UNDEF
-        put(&vm, g + 1, GS_START)
-        put(&vm, g + 5, -1)
+        put_raw(&vm, g + 1, GS_START)
+        put_raw(&vm, g + 5, -1)
     if kind & F_ASYNC == 0:
         return o
     a = atom(&vm, "%async" if kind & F_GEN == 0 else "%asyncgen")
@@ -203,7 +203,7 @@ fn resume(vm: mut Vm, o: int, mode: int, v: int) (bool, int):
         type_error(&vm, "Generator is already running")
         return true, UNDEF
     if state == GS_DONE or (state == GS_START and mode != 0):
-        put(&vm, g + 1, GS_DONE)
+        put_raw(&vm, g + 1, GS_DONE)
         if mode == 1:
             vm.error = v
             vm.throwing = true
@@ -232,7 +232,7 @@ fn resume(vm: mut Vm, o: int, mode: int, v: int) (bool, int):
             vm.tries.push(vm.heap[t + 1 + i * 2])
             vm.tries.push(base + 2)
             vm.tries.push(vm.heap[t + 2 + i * 2])
-    put(&vm, g + 1, GS_RUNNING)
+    put_raw(&vm, g + 1, GS_RUNNING)
     pc = vm.heap[g]
     dst = vm.heap[g + 5]
     if dst >= 0:
@@ -263,7 +263,7 @@ fn resume(vm: mut Vm, o: int, mode: int, v: int) (bool, int):
     if vm.yielded:
         vm.yielded = false
         return false, r
-    put(&vm, g + 1, GS_DONE)
+    put_raw(&vm, g + 1, GS_DONE)
     return true, vm.heap[g + 6] if left and not vm.throwing else r
 
 fn pause(vm: mut Vm, pc: int, fp: int, dst: int):        # keeps a running generator's registers
@@ -273,9 +273,9 @@ fn pause(vm: mut Vm, pc: int, fp: int, dst: int):        # keeps a running gener
     for i in 0..n + 2:
         v = vm.stack[fp - 2 + i]
         put(&vm, g + GN_REGS + i, v)
-    put(&vm, g, pc)
-    put(&vm, g + 1, GS_PAUSED)
-    put(&vm, g + 5, dst)
+    put_raw(&vm, g, pc)
+    put_raw(&vm, g + 1, GS_PAUSED)
+    put_raw(&vm, g + 5, dst)
     k = 0
     while len(vm.tries) > k * 4 and vm.tries[len(vm.tries) - 4 - k * 4] == vm.sp:
         k += 1
@@ -289,7 +289,7 @@ fn pause(vm: mut Vm, pc: int, fp: int, dst: int):        # keeps a running gener
             vm.heap[t + 2 + i * 2] = vm.tries[j + 3]
         for i in 0..k * 4:
             vm.tries.pop()
-    put(&vm, g + 4, t)
+    link(&vm, g + 4, t, g, E_GEN)
     vm.sp -= 1
     vm.yielded = true
 
@@ -679,7 +679,7 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                             put(&vm, p, x)
                             continue
                         if vm.ic[at + 3] == vm.epoch and slot < vm.heap[o + O_META] >> 32 and vm.heap[o + O_META] & (F_FROZEN | F_PROTO) == 0:
-                            put(&vm, o, t)
+                            link(&vm, o, t, o, E_OBJ)
                             p = vm.heap[o + O_SLOTS] + slot
                             put(&vm, p, x)
                             continue
@@ -697,7 +697,7 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                 if vm.heap[o] == vm.ic[at] and vm.ic[at + 2] < vm.heap[o + O_META] >> 32:
                     t = vm.ic[at + 1]
                     p = vm.heap[o + O_SLOTS] + vm.ic[at + 2]
-                    put(&vm, o, t)
+                    link(&vm, o, t, o, E_OBJ)
                     put(&vm, p, x)
                     continue
                 key = k & LOW32
@@ -769,8 +769,8 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                             vm.pc = pc
                             if push_frame(&vm, pc, fp, a, b, c, fl, t):
                                 fp = b + 2
-                                if vm.busy == 0 and must_collect(vm):
-                                    collect_from(&vm, max(fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1], fp + c))
+                                if vm.busy == 0 and wants_collect(vm):
+                                    tidy(&vm, max(fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1], fp + c))
                                     pc = vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8]
                                     continue
                                 pc = vm.finfo[vm.heap[o + O_DATA] * 8]

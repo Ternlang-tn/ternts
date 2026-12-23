@@ -96,7 +96,7 @@ fn new_map(vm: mut Vm, proto: int, class_: int) int:
     vm.heap[t + 3] = b
     vm.heap[t + 4] = e
     vm.heap[t + 5] = 8
-    put(&vm, addr(o) + O_DATA, t)
+    put_raw(&vm, addr(o) + O_DATA, t)
     return o
 
 fn hash_v(k: int) int:
@@ -118,6 +118,7 @@ fn map_put(vm: mut Vm, t: int, k: int, v: int):
     if e != 0:
         put(&vm, e + 2, v)
         return
+    touch(&vm, t, E_MAP)                         # (all of its entries are looked at then)
     n = vm.heap[t + 1]
     if n == vm.heap[t + 5]:
         # twice the room; places stay as they are, since iterators count them
@@ -138,21 +139,21 @@ fn map_put(vm: mut Vm, t: int, k: int, v: int):
                 h = b + (hash_v(vm.heap[x + 1]) & (size - 1))
                 vm.heap[y + 3] = vm.heap[h]
                 vm.heap[h] = y
-        put(&vm, t, size - 1)
-        put(&vm, t + 3, b)
-        put(&vm, t + 4, es)
-        put(&vm, t + 5, room)
+        put_raw(&vm, t, size - 1)
+        put_raw(&vm, t + 3, b)
+        put_raw(&vm, t + 4, es)
+        put_raw(&vm, t + 5, room)
     e = vm.heap[t + 4] + n * 4
     h = vm.heap[t + 3] + (hash_v(nk) & vm.heap[t])
-    put(&vm, e, k if nk != small(0) else nk)
-    put(&vm, e + 1, nk)
-    put(&vm, e + 2, v)
+    put_raw(&vm, e, k if nk != small(0) else nk)
+    put_raw(&vm, e + 1, nk)
+    put_raw(&vm, e + 2, v)
     next_ = vm.heap[h]
-    put(&vm, e + 3, next_)
-    put(&vm, h, e)
-    put(&vm, t + 1, n + 1)
+    put_raw(&vm, e + 3, next_)
+    put_raw(&vm, h, e)
+    put_raw(&vm, t + 1, n + 1)
     live = vm.heap[t + 2] + 1
-    put(&vm, t + 2, live)
+    put_raw(&vm, t + 2, live)
 
 fn map_drop(vm: mut Vm, t: int, k: int) bool:
     nk = norm(&vm, k)
@@ -161,12 +162,12 @@ fn map_drop(vm: mut Vm, t: int, k: int) bool:
         e = vm.heap[h]
         if vm.heap[e + 1] == nk:
             next_ = vm.heap[e + 3]
-            put(&vm, h, next_)
-            put(&vm, e, HOLE)
-            put(&vm, e + 1, HOLE)
-            put(&vm, e + 2, UNDEF)
+            put_raw(&vm, h, next_)
+            put_raw(&vm, e, HOLE)
+            put_raw(&vm, e + 1, HOLE)
+            put_raw(&vm, e + 2, UNDEF)
             live = vm.heap[t + 2] - 1
-            put(&vm, t + 2, live)
+            put_raw(&vm, t + 2, live)
             return true
         h = e + 3
     return false
@@ -186,7 +187,7 @@ fn new_iter(vm: mut Vm, over: int, kind: int) int:
     p = vm.p_iter
     o = new_of(&vm, p, C_ITER)
     put(&vm, addr(o) + O_DATA, over)
-    put(&vm, addr(o) + O_EXTRA, kind << 40)
+    put_raw(&vm, addr(o) + O_EXTRA, kind << 40)
     return o
 
 fn iter_next(vm: mut Vm, it: int) (bool, int):
@@ -202,7 +203,7 @@ fn iter_next(vm: mut Vm, it: int) (bool, int):
         while i < vm.heap[t + 1] and vm.heap[vm.heap[t + 4] + i * 4] == HOLE:
             i += 1
         if i < vm.heap[t + 1]:
-            put(&vm, o + O_EXTRA, (i + 1) | (kind << 40))
+            put_raw(&vm, o + O_EXTRA, (i + 1) | (kind << 40))
             e = vm.heap[t + 4] + i * 4
             k = vm.heap[e]
             v = vm.heap[e + 2]
@@ -216,7 +217,7 @@ fn iter_next(vm: mut Vm, it: int) (bool, int):
             c = unit(vm, p, i)
             if c >= 0xD800 and c < 0xDC00 and i + 1 < str_len(vm, over) and unit(vm, p, i + 1) >= 0xDC00:
                 w = 2
-            put(&vm, o + O_EXTRA, (i + w) | (kind << 40))
+            put_raw(&vm, o + O_EXTRA, (i + w) | (kind << 40))
             return false, sub_str(&vm, over, i, i + w)
     else:
         n = vm.heap[addr(over) + O_EXTRA]
@@ -224,7 +225,7 @@ fn iter_next(vm: mut Vm, it: int) (bool, int):
             l = get(&vm, over, K_LENGTH)
             n = int(to_num(&vm, l))
         if i < n:
-            put(&vm, o + O_EXTRA, (i + 1) | (kind << 40))
+            put_raw(&vm, o + O_EXTRA, (i + 1) | (kind << 40))
             if kind == I_KEYS:
                 return false, small(i)
             v = get_item(&vm, over, small(i))
@@ -376,7 +377,7 @@ fn freeze(vm: mut Vm, o: int, how: int):         # 0: no new keys, 1: sealed, 2:
         make_props(&vm, p)
     s = fresh_dict(&vm, p)
     m = vm.heap[p + O_META] | F_FROZEN | (F_NOWRITE if how == 2 else 0)
-    put(&vm, p + O_META, m)
+    put_raw(&vm, p + O_META, m)
     if how == 0:
         return
     t = vm.heap[s + H_TABLE]
@@ -393,7 +394,7 @@ fn freeze(vm: mut Vm, o: int, how: int):         # 0: no new keys, 1: sealed, 2:
             if how == 2:
                 a = a & ~A_WRITE
             table_put(&vm, t2, e - 1, (x & LOW32) | (a << 32))
-    put(&vm, s + H_TABLE, t2)
+    link(&vm, s + H_TABLE, t2, s, E_SHAPE)
 
 fn is_frozen(vm: mut Vm, o: int, how: int) bool:
     if not is_obj(o):
@@ -748,8 +749,8 @@ fn new_bytes(vm: mut Vm, n: int) int:
     start = vm.ctop
     for i in 0..n:                               # (it may have been used before)
         vm.chars[start + i] = 0
-    put(&vm, addr(o) + O_DATA, start)
-    put(&vm, addr(o) + O_EXTRA, n)
+    put_raw(&vm, addr(o) + O_DATA, start)
+    put_raw(&vm, addr(o) + O_EXTRA, n)
     vm.ctop += n
     return o
 
@@ -968,7 +969,7 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             vm.heap[d] = this
             vm.heap[d + 1] = a0
             vm.heap[d + 2] = rest
-            put(&vm, addr(o) + O_DATA, d)
+            put_raw(&vm, addr(o) + O_DATA, d)
             nm = get(&vm, this, K_NAME)
             s = "bound " + to_text(&vm, nm)
             v = str_v(&vm, s)
@@ -1084,7 +1085,7 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             if k == 0:
                 return UNDEF
             x = vm.heap[vm.heap[o + O_DATA] + k - 1]
-            put(&vm, o + O_EXTRA, k - 1)
+            put_raw(&vm, o + O_EXTRA, k - 1)
             return x if x != HOLE else UNDEF
         N_SHIFT:  # Array.prototype.shift 0
             o = addr(this)
@@ -1094,9 +1095,9 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             e = vm.heap[o + O_DATA]
             x = vm.heap[e]
             room = vm.heap[e - 1]                # nothing moves: the array starts one later
-            put(&vm, e, room - 1)
-            put(&vm, o + O_DATA, e + 1)
-            put(&vm, o + O_EXTRA, k - 1)
+            put_raw(&vm, e, room - 1)
+            link(&vm, o + O_DATA, e + 1, o, E_OBJ)
+            put_raw(&vm, o + O_EXTRA, k - 1)
             return x if x != HOLE else UNDEF
         N_UNSHIFT:  # Array.prototype.unshift 1
             o = addr(this)
@@ -1111,7 +1112,7 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             for j in 0..n:
                 y = vm.stack[at + j]
                 put(&vm, e + j, y)
-            put(&vm, o + O_EXTRA, k + n)
+            put_raw(&vm, o + O_EXTRA, k + n)
             return int_v(k + n)
         N_SLICE:  # Array.prototype.slice 2
             if not is_obj(this) or class_of(vm, this) != C_ARRAY:
@@ -1153,7 +1154,7 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             for j in 0..more:
                 y = vm.stack[at + 2 + j]
                 put(&vm, e + a + j, y)
-            put(&vm, o + O_EXTRA, k + more - drop)
+            put_raw(&vm, o + O_EXTRA, k + more - drop)
             return r
         N_CONCAT:  # Array.prototype.concat 1
             r = array_v(&vm, list_like(&vm, this))
@@ -1714,15 +1715,15 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             k = iarg(&vm, at, n, 4, 0)
             o = new_of(&vm, a1, C_BYTES)
             m = vm.heap[addr(o) + O_META] | (kind << E_SHIFT)
-            put(&vm, addr(o) + O_META, m)
+            put_raw(&vm, addr(o) + O_META, m)
             d = 0
             if is_obj(a2):
                 d = vm.heap[addr(a2) + O_DATA] + from_
             else:
                 x = new_bytes(&vm, k * elem_size(kind))
                 d = vm.heap[addr(x) + O_DATA]
-            put(&vm, addr(o) + O_DATA, d)
-            put(&vm, addr(o) + O_EXTRA, k)
+            put_raw(&vm, addr(o) + O_DATA, d)
+            put_raw(&vm, addr(o) + O_EXTRA, k)
             return o
         N_COPYIN:  # $.copy_in 3
             xs = list_like(&vm, a1)
@@ -1744,9 +1745,9 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             o = new_of(&vm, p, C_BYTES)
             d = vm.heap[addr(a0) + O_DATA] + a * elem_size(kind)
             m = vm.heap[addr(o) + O_META] | (kind << E_SHIFT)
-            put(&vm, addr(o) + O_META, m)
-            put(&vm, addr(o) + O_DATA, d)
-            put(&vm, addr(o) + O_EXTRA, max(b - a, 0))
+            put_raw(&vm, addr(o) + O_META, m)
+            put_raw(&vm, addr(o) + O_DATA, d)
+            put_raw(&vm, addr(o) + O_EXTRA, max(b - a, 0))
             return o
         # ------------------------------------------------ the system
         N_PRINT:  # $.print 2

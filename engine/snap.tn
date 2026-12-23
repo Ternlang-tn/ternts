@@ -146,6 +146,8 @@ fn frozen(v: Vm, key: str) str:
     r.out = ""
     r.seen = {}
     r.clock = []
+    r.slot_bits = []
+    r.thing_bits = []
     r.mono += float(time.mono_ns()) / 1000000.0  # (its clock goes on from here)
     put_text(&o, json.encode(r))
     return o.w.bytes()
@@ -216,6 +218,7 @@ fn thawed(s: str, key: str) [Vm]:                # [] when it isn't one, or not 
     n.src = text
     n.nums = nums.xs.map(fn(x) math.from_bits(x))
     n.mono -= float(time.mono_ns()) / 1000000.0
+    grow_old(&n)                                   # (it was collected just before: all of it is alive)
     return [n]
 
 # The key: every value that isn't on disk as it is, or shouldn't stay there once it's gone.

@@ -905,7 +905,7 @@ fn new_regexp(vm: mut Vm, src: int, flags: int) int:
 fn regexp_of(vm: mut Vm, id: int, src: int) int:
     proto = vm.p_regexp
     o = new_of(&vm, proto, C_REGEXP)
-    put(&vm, addr(o) + O_DATA, id)
+    put_raw(&vm, addr(o) + O_DATA, id)
     put(&vm, addr(o) + O_EXTRA, src)
     k = vm.a_last
     define(&vm, addr(o), k, small(0), A_WRITE)

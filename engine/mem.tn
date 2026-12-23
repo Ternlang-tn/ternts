@@ -170,6 +170,12 @@ struct Vm:
     keep: [int]                      # what the host holds
     busy: int                        # built-ins halfway through a callback, which may hold addresses: nothing can move
     clean: bool                      # the call about to be made is from one that holds none
+    gen: bool                        # what is below the mark was alive at the last collection (collect.tn); nothing to undo
+    touched: [int]                   # address << 3 | kind of old things that got an address written into them
+    slot_bits, thing_bits: [int]     # which words are in log, and things in touched
+    cold: int                        # the mark for text, as `mark` is for the heap
+    major: int                       # when so much is old, all is collected
+    minors: int
     collected: int
     lits_new: [int]                  # regular expression literals whose program was made since the mark
     cwd: str
@@ -226,7 +232,7 @@ fn new_vm() Vm:
     return vm_with([0] * 268435456, [byte(0)] * 1073741824)
 
 fn vm_with(heap: [int], chars: [byte]) Vm:       # (such big arrays are free only while nothing of their size was given back)
-    return Vm(heap, FIRST, 0, [], 0, [], Mark(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), [], false, [], [], [], 0, 0, false, false, chars, 0, [UNDEF] * 1048576, [0] * 262144, 0, [], [], [], [0] * 32768, [], 1, [], [], [-1] * 65536, 0, [], {}, [], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, UNDEF, [], [], [], "", [], [], [], [], [], [], [], 0, false, false, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, [], 0, [-1] * 4096, 0, 0, 0, 0, 0, "", 88172645463325252, [], {}, {}, {}, 0, {}, false, 0, 16, FIRST + LEAST * 2, LEAST * 16, [], 0, false, 0, [], os.cwd(), false, [], {}, [], false, 0.0, 0.0, 0.0)
+    return Vm(heap, FIRST, 0, [], 0, [], Mark(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), [], false, [], [], [], 0, 0, false, false, chars, 0, [UNDEF] * 1048576, [0] * 262144, 0, [], [], [], [0] * 32768, [], 1, [], [], [-1] * 65536, 0, [], {}, [], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, UNDEF, [], [], [], "", [], [], [], [], [], [], [], 0, false, false, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, [], 0, [-1] * 4096, 0, 0, 0, 0, 0, "", 88172645463325252, [], {}, {}, {}, 0, {}, false, 0, 16, FIRST + LEAST * 2, LEAST * 16, [], 0, false, false, [], [], [], 0, 0, 0, 0, [], os.cwd(), false, [], {}, [], false, 0.0, 0.0, 0.0)
 
 # ---------------------------------------------------------------- values
 
@@ -277,11 +283,40 @@ fn alloc(vm: mut Vm, n: int) int:
     vm.top = p + n
     return p
 
-fn put(vm: mut Vm, p: int, v: int):              # every write to memory that may be older than the mark
+# Every write to memory that may be older than the mark goes through these. `put` writes a value; `put_raw` a
+# number, or an address that `link` (or `touch`) tells the collector of: see collect.tn.
+fn put(vm: mut Vm, p: int, v: int):
     if p < vm.mark:
+        older(&vm, p, v)
+    vm.heap[p] = v
+
+fn older(vm: mut Vm, p: int, v: int):
+    if not vm.gen:
+        vm.log.push(p)
+        vm.log.push(vm.heap[p])
+    elif v & LOW48 >= vm.mark and p >= FIRST:    # (modules' variables are all looked at anyway)
+        q = p - FIRST
+        if (vm.slot_bits[q >> 6] >>> (q & 63)) & 1 == 0:
+            vm.slot_bits[q >> 6] = vm.slot_bits[q >> 6] | (1 << (q & 63))
+            vm.log.push(p)
+
+fn put_raw(vm: mut Vm, p: int, v: int):
+    if p < vm.mark and not vm.gen:
         vm.log.push(p)
         vm.log.push(vm.heap[p])
     vm.heap[p] = v
+
+fn link(vm: mut Vm, p: int, v: int, o: int, kind: int):     # the address v, in the thing at o
+    put_raw(&vm, p, v)
+    if v >= vm.mark:
+        touch(&vm, o, kind)
+
+fn touch(vm: mut Vm, o: int, kind: int):         # an old thing that may lead to something new now
+    if o < vm.mark and vm.gen:
+        q = o - FIRST
+        if (vm.thing_bits[q >> 6] >>> (q & 63)) & 1 == 0:
+            vm.thing_bits[q >> 6] = vm.thing_bits[q >> 6] | (1 << (q & 63))
+            vm.touched.push(o << 3 | kind)
 
 fn poke(vm: mut Vm, p: int, v: int):             # the same for a byte array's bytes
     if p < vm.cmark:
@@ -345,9 +380,10 @@ fn flatten(vm: mut Vm, p: int):
             to = e - m
             for i in 0..m:
                 vm.chars[to + i] = vm.chars[from_ + i]
-    put(&vm, p, S_TWO if two else S_ONE)
-    put(&vm, p + 2, off)
-    put(&vm, p + 3, 0)
+    put_raw(&vm, p, S_TWO if two else S_ONE)
+    put_raw(&vm, p + 2, off)
+    put_raw(&vm, p + 3, 0)
+    touch(&vm, p, E_STR)
 
 fn unit(vm: Vm, p: int, i: int) int:             # a flat string's i-th code unit
     if vm.heap[p] == S_ONE:
@@ -561,7 +597,7 @@ fn atom_of(vm: mut Vm, v: int) int:              # a string value's atom
             id = e & LOW32
             q = vm.atom_val[id] & LOW48
             if vm.heap[q + 1] == n and same_units(vm, p, q, n):
-                put(&vm, p + 3, id + 1)
+                put_raw(&vm, p + 3, id + 1)
                 return id
         k = (k + 1) & (size - 1)
     id = len(vm.atom_val)
@@ -570,7 +606,7 @@ fn atom_of(vm: mut Vm, v: int) int:              # a string value's atom
     vm.tab_new.push(k)
     vm.atom_val.push(cell)
     vm.atom_idx.push(index_in(vm, p, n))
-    put(&vm, p + 3, id + 1)
+    put_raw(&vm, p + 3, id + 1)
     if len(vm.atom_val) * 2 > size:
         grow_atoms(&vm)
     return id
@@ -659,7 +695,7 @@ fn root_shape(vm: mut Vm, proto: int) int:       # no keys, inheriting from prot
     if proto >> 48 == G_OBJ:
         m = (proto & LOW48) + O_META
         v = vm.heap[m] | F_PROTO
-        put(&vm, m, v)
+        put_raw(&vm, m, v)
     return s
 
 fn next_shape(vm: mut Vm, s: int, key: int, attrs: int) int:
@@ -695,7 +731,7 @@ fn find_key(vm: mut Vm, shape: int, key: int) int:
             table_put(&vm, t, at, slot)
             s = vm.heap[s]
             n -= 1
-        put(&vm, shape + H_TABLE, t)
+        link(&vm, shape + H_TABLE, t, shape, E_SHAPE)
     return table_get(vm, t, key)
 
 fn new_table(vm: mut Vm, least: int) int:        # [mask, used, (key + 1, slot | attributes << 32)...]
@@ -725,10 +761,10 @@ fn table_get(vm: Vm, t: int, key: int) int:
 fn table_put(vm: mut Vm, t: int, key: int, slot: int):
     p = table_at(vm, t, key)
     if vm.heap[p] == 0:
-        put(&vm, p, key + 1)
+        put_raw(&vm, p, key + 1)
         n = vm.heap[t + 1] + 1
-        put(&vm, t + 1, n)
-    put(&vm, p + 1, slot)
+        put_raw(&vm, t + 1, n)
+    put_raw(&vm, p + 1, slot)
 
 # Gives an object a shape of its own, whose table changes in place.
 fn to_dict(vm: mut Vm, o: int) int:
@@ -754,7 +790,7 @@ fn to_dict(vm: mut Vm, o: int) int:
     vm.heap[d + H_TABLE] = t
     vm.heap[d + H_DICT] = 1
     vm.heap[d + H_KEYS] = ks
-    put(&vm, o, d)
+    link(&vm, o, d, o, E_OBJ)
     return d
 
 fn fresh_dict(vm: mut Vm, o: int) int:           # the same keys, but caches made for the old shape miss
@@ -762,7 +798,7 @@ fn fresh_dict(vm: mut Vm, o: int) int:           # the same keys, but caches mad
     d = alloc(&vm, H_WORDS)
     for i in 0..H_WORDS:
         vm.heap[d + i] = vm.heap[s + i]
-    put(&vm, o, d)
+    link(&vm, o, d, o, E_OBJ)
     return d
 
 # ---------------------------------------------------------------- objects
@@ -796,7 +832,7 @@ fn set_proto(vm: mut Vm, o: int, proto: int):
         return
     if vm.heap[vm.heap[o] + H_COUNT] == 0 and vm.heap[vm.heap[o] + H_DICT] == 0:
         s = root_shape(&vm, proto)
-        put(&vm, o, s)
+        link(&vm, o, s, o, E_OBJ)
     else:
         root_shape(&vm, proto)                   # (marks it as inherited from)
         d = fresh_dict(&vm, o)
@@ -821,7 +857,7 @@ fn add_key(vm: mut Vm, o: int, key: int, v: int, attrs: int):
                 if e != 0 and vm.heap[t + 3 + i * 2] != -1:
                     slot = vm.heap[t + 3 + i * 2]
                     table_put(&vm, t2, e - 1, slot)
-            put(&vm, s + H_TABLE, t2)
+            link(&vm, s + H_TABLE, t2, s, E_SHAPE)
             t = t2
         ks = vm.heap[s + H_KEYS]
         if n >= vm.heap[ks]:
@@ -830,19 +866,25 @@ fn add_key(vm: mut Vm, o: int, key: int, v: int, attrs: int):
             vm.heap[k2] = cap
             for i in 1..n + 1:
                 vm.heap[k2 + i] = vm.heap[ks + i]
-            put(&vm, s + H_KEYS, k2)
+            link(&vm, s + H_KEYS, k2, s, E_SHAPE)
             ks = k2
-        put(&vm, ks + n + 1, key)
+        put_raw(&vm, ks + n + 1, key)
         table_put(&vm, t, key, n | (attrs << 32))
-        put(&vm, s + H_COUNT, n + 1)
+        put_raw(&vm, s + H_COUNT, n + 1)
     else:
         s = next_shape(&vm, s, key, attrs)
-        put(&vm, o, s)
+        link(&vm, o, s, o, E_OBJ)
     cap = meta >> 32
     if n >= cap:
         grow_slots(&vm, o, n, cap)
     p = vm.heap[o + O_SLOTS] + n
-    put(&vm, p, v)
+    put_slot(&vm, o, p, v, attrs)
+
+fn put_slot(vm: mut Vm, o: int, p: int, v: int, attrs: int):
+    if attrs & A_GETSET != 0:                    # (a pair's address)
+        link(&vm, p, v, o, E_OBJ)
+    else:
+        put(&vm, p, v)
 
 fn grow_slots(vm: mut Vm, o: int, n: int, cap: int):
     c2 = max(cap * 2, 4)
@@ -850,9 +892,9 @@ fn grow_slots(vm: mut Vm, o: int, n: int, cap: int):
     p = vm.heap[o + O_SLOTS]
     for i in 0..n:
         vm.heap[q + i] = vm.heap[p + i]
-    put(&vm, o + O_SLOTS, q)
+    link(&vm, o + O_SLOTS, q, o, E_OBJ)
     m = (vm.heap[o + O_META] & LOW32) | (c2 << 32)
-    put(&vm, o + O_META, m)
+    put_raw(&vm, o + O_META, m)
 
 fn set_attrs(vm: mut Vm, o: int, key: int, attrs: int):
     s = fresh_dict(&vm, o)
@@ -869,7 +911,7 @@ fn drop_key(vm: mut Vm, o: int, key: int):
     table_put(&vm, t, key, -1)
     p = vm.heap[o + O_SLOTS] + slot
     put(&vm, p, UNDEF)
-    put(&vm, vm.heap[s + H_KEYS] + slot + 1, -1)
+    put_raw(&vm, vm.heap[s + H_KEYS] + slot + 1, -1)
     if vm.heap[o + O_META] & F_PROTO != 0:
         vm.epoch += 1
 
@@ -896,7 +938,7 @@ fn define(vm: mut Vm, o: int, key: int, v: int, attrs: int):
     if at >> 32 != attrs:
         set_attrs(&vm, o, key, attrs)
     p = vm.heap[o + O_SLOTS] + (at & LOW32)
-    put(&vm, p, v)
+    put_slot(&vm, o, p, v, attrs)
 
 fn define_s(vm: mut Vm, o: int, name: str, v: int):
     k = atom(&vm, name)
@@ -932,7 +974,7 @@ fn array_room(vm: mut Vm, o: int, n: int):       # room for n elements
     vm.heap[q] = c2
     for i in 0..vm.heap[o + O_EXTRA]:
         vm.heap[q + 1 + i] = vm.heap[e + i]
-    put(&vm, o + O_DATA, q + 1)
+    link(&vm, o + O_DATA, q + 1, o, E_OBJ)
 
 fn array_push(vm: mut Vm, a: int, v: int):
     o = a & LOW48
@@ -940,7 +982,7 @@ fn array_push(vm: mut Vm, a: int, v: int):
     array_room(&vm, o, n + 1)
     p = vm.heap[o + O_DATA] + n
     put(&vm, p, v)
-    put(&vm, o + O_EXTRA, n + 1)
+    put_raw(&vm, o + O_EXTRA, n + 1)
 
 fn array_set(vm: mut Vm, o: int, i: int, v: int):
     n = vm.heap[o + O_EXTRA]
@@ -949,7 +991,7 @@ fn array_set(vm: mut Vm, o: int, i: int, v: int):
         e = vm.heap[o + O_DATA]
         for k in n..i:
             put(&vm, e + k, HOLE)
-        put(&vm, o + O_EXTRA, i + 1)
+        put_raw(&vm, o + O_EXTRA, i + 1)
     p = vm.heap[o + O_DATA] + i
     put(&vm, p, v)
 
@@ -960,7 +1002,7 @@ fn array_len(vm: mut Vm, o: int, n: int):
         e = vm.heap[o + O_DATA]
         for k in old..n:
             put(&vm, e + k, HOLE)
-    put(&vm, o + O_EXTRA, n)
+    put_raw(&vm, o + O_EXTRA, n)
 
 fn items_of(vm: Vm, a: int) [int]:               # an array's elements, copied
     o = a & LOW48

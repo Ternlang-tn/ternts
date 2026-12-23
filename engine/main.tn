@@ -22,7 +22,7 @@ fn base_vm(raw: bool) Vm:
     vm.atom_val.push(e)
     vm.atom_idx.push(-1)
     vm.atom_tab[(5381 ^ (5381 >> 13)) & (len(vm.atom_tab) - 1)] = 5381 << 32
-    put(&vm, addr(e) + 3, 1)
+    put_raw(&vm, addr(e) + 3, 1)
     for w in KEYWORDS.split(" "):
         atom(&vm, w)
     for w in ["string", "function", "object", "undefined", "boolean", "number", "symbol", "bigint"]:
@@ -157,7 +157,7 @@ fn drain(vm: mut Vm) bool:                       # promise callbacks, then timer
             if wants_collect(vm):
                 vm.jobs = vm.jobs[i..]
                 i = 0
-                collect(&vm)
+                tidy(&vm, 0)
                 d = vm.dollar
         vm.jobs = []
         k = atom(&vm, "tick")
