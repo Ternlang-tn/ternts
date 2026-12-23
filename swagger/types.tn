@@ -1,0 +1,566 @@
+# Types as the @nestjs/swagger plugin needs them: read from the source's tokens, then followed
+# through aliases, imports and generics to what they are. There's no type checker behind it: a
+# type it can't work out is T_NONE, and swagger.tn then says nothing about it.
+import fs
+import path
+import ts
+
+const T_NONE = 0
+const T_PRIM = 1            # name: string number boolean bigint any unknown object void undefined null never symbol
+const T_STR = 2             # a literal; name: its text as written, with quotes
+const T_NUM = 3
+const T_BOOL = 4            # true / false
+const T_REF = 5             # name (dotted), kids: type arguments
+const T_ARRAY = 6
+const T_TUPLE = 7
+const T_UNION = 8
+const T_INTER = 9
+const T_LIT = 10            # { ... }: mem
+const T_FN = 11             # kids[0]: what it returns
+# only after resolve():
+const T_CLASS = 12          # name, key (its file), kids: type arguments
+const T_IFACE = 13
+const T_ENUM = 14
+const T_MEMBER = 15         # E.A
+const T_DATE = 16
+const T_PROMISE = 17        # Promise or Observable: kids[0]
+const T_RECORD = 18         # kids[0]: the values' type
+const T_INDEX = 21          # kids[0]["key"]: kids[1]
+const T_CTOR = 20           # a class itself (not an instance): kids[0]
+const T_OBJECT = 19         # something that's Object at run time (a generic alias, a mapped type...)
+
+struct Ty:
+    kind: int
+    name: str
+    kids: [Ty]
+    mem: [Mem]
+    key: str                # the file its names are looked up in
+
+struct Mem:                 # of a type literal
+    name: str
+    opt: bool
+    index: bool             # [k: string]: T
+    ty: [Ty]                # (none: no type written)
+    at: int                 # its first token
+
+struct Src:
+    key: str
+    text: str
+    t: ts.Toks
+
+struct World:
+    srcs: {str: Src}        # read so far
+    strict: bool            # strictNullChecks
+    busy: {str: bool}       # methods whose return type is being worked out
+
+struct Cur:
+    i: int
+    cut: int                # how many ">" of the token at i are used (">>" closes two)
+
+fn ty(kind: int, name: str) Ty:
+    return Ty(kind, name, [], [], "")
+
+fn tx(s: Src, i: int) str:
+    if i < 0 or i >= len(s.t.kind):
+        return ""
+    return s.text[s.t.a[i]..s.t.b[i]]
+
+fn is_name(s: Src, i: int) bool:
+    return i >= 0 and i < len(s.t.kind) and s.t.kind[i] == ts.T_NAME
+
+fn new_line(s: Src, i: int) bool:           # before token i
+    return i > 0 and i < len(s.t.kind) and s.text[s.t.b[i - 1]..s.t.a[i]].contains("\n")
+
+fn after(s: Src, i: int) int:               # past the group that opens at i
+    return max(s.t.mate[i], i) + 1
+
+fn source(w: mut World, key: str) Src:
+    if key in w.srcs:
+        return w.srcs[key]
+    text = ""
+    for ext in [".ts", ".tsx", ".d.ts", ".mts", ".cts", ".d.mts", ".d.cts"]:
+        if fs.exists(key + ext):
+            text = fs.read(key + ext)
+            break
+    s = Src(key, text, ts.toks(text))
+    w.srcs[key] = s
+    return s
+
+# ---------------------------------------------------------------- reading
+
+fn close_angle(s: Src, c: mut Cur) bool:
+    x = tx(s, c.i)
+    if not x.starts_with(">"):
+        return false
+    c.cut += 1
+    if c.cut >= len(x):
+        c.i += 1
+        c.cut = 0
+    return true
+
+fn type_args(s: Src, c: mut Cur) [Ty]:      # at "<"
+    out: [Ty] = []
+    c.i += 1
+    while c.i < len(s.t.kind) and not tx(s, c.i).starts_with(">"):
+        at = c.i
+        out.push(read_type(s, &c))
+        if tx(s, c.i) == ",":
+            c.i += 1
+        elif c.i == at:
+            break
+    close_angle(s, &c)
+    return out
+
+fn read_type(s: Src, c: mut Cur) Ty:
+    if tx(s, c.i) == "|" or tx(s, c.i) == "&":
+        c.i += 1
+    parts = [read_inter(s, &c)]
+    while tx(s, c.i) == "|":
+        c.i += 1
+        parts.push(read_inter(s, &c))
+    r = parts[0]
+    if len(parts) > 1:
+        r = Ty(T_UNION, "", parts, [], s.key)
+    if tx(s, c.i) == "extends" and not new_line(s, c.i):       # T extends U ? A : B
+        c.i += 1
+        read_inter(s, &c)
+        if tx(s, c.i) == "?":
+            c.i += 1
+            read_type(s, &c)
+            c.i += 1
+            read_type(s, &c)
+        return ty(T_NONE, "")
+    return r
+
+fn read_inter(s: Src, c: mut Cur) Ty:
+    parts = [read_postfix(s, &c)]
+    while tx(s, c.i) == "&":
+        c.i += 1
+        parts.push(read_postfix(s, &c))
+    if len(parts) == 1:
+        return parts[0]
+    return Ty(T_INTER, "", parts, [], s.key)
+
+fn read_postfix(s: Src, c: mut Cur) Ty:
+    r = read_primary(s, &c)
+    while tx(s, c.i) == "[" and not new_line(s, c.i):
+        if s.t.mate[c.i] == c.i + 1:
+            r = Ty(T_ARRAY, "", [r], [], s.key)
+        else:
+            k = Cur(c.i + 1, 0)                                # T["key"]
+            r = Ty(T_INDEX, "", [r, read_type(s, &k)], [], s.key)
+        c.i = after(s, c.i)
+    return r
+
+fn read_primary(s: Src, c: mut Cur) Ty:
+    x = tx(s, c.i)
+    if x == "":
+        return ty(T_NONE, "")
+    if x == "(":
+        e = after(s, c.i)
+        if tx(s, e) == "=>":
+            c.i = e + 1
+            return Ty(T_FN, "", [read_type(s, &c)], [], s.key)
+        c.i += 1
+        r = read_type(s, &c)
+        c.i = e
+        return r
+    if x == "<":                                               # <T>(x: T) => U
+        type_args(s, &c)
+        return read_primary(s, &c)
+    if x == "{":
+        return read_literal(s, &c)
+    if x == "[":
+        e = after(s, c.i)
+        c.i += 1
+        kids: [Ty] = []
+        while c.i < e - 1:
+            at = c.i
+            if tx(s, c.i) == "..." or (is_name(s, c.i) and (tx(s, c.i + 1) == ":" or (tx(s, c.i + 1) == "?" and tx(s, c.i + 2) == ":"))):
+                kids.push(ty(T_NONE, ""))
+                break
+            kids.push(read_type(s, &c))
+            if tx(s, c.i) == "," or c.i == at:
+                c.i += 1
+        c.i = e
+        return Ty(T_TUPLE, "", kids, [], s.key)
+    if s.t.kind[c.i] == ts.T_STR:
+        c.i += 1
+        return ty(T_STR, x)
+    if s.t.kind[c.i] == ts.T_NUM:
+        c.i += 1
+        return ty(T_NUM, x)
+    if x == "-":
+        c.i += 2
+        return ty(T_NUM, "-" + tx(s, c.i - 1))
+    if s.t.kind[c.i] == ts.T_TPL_HEAD or s.t.kind[c.i] == ts.T_TPL:
+        c.i = after(s, c.i)
+        return ty(T_PRIM, "string")
+    if not is_name(s, c.i):
+        c.i += 1
+        return ty(T_NONE, "")
+    if x == "readonly":
+        c.i += 1
+        r = read_postfix(s, &c)
+        if r.kind == T_ARRAY or r.kind == T_TUPLE:
+            r.name = "readonly"
+        return r
+    if x == "keyof" or x == "unique" or x == "infer":
+        c.i += 1
+        read_postfix(s, &c)
+        return ty(T_NONE, "")
+    if x == "import" and tx(s, c.i + 1) == "(" and s.t.kind[c.i + 2] == ts.T_STR and tx(s, c.i + 4) == ".":
+        spec = ts.t_str(s.text, s.t, c.i + 2)                  # import("./a").T
+        c.i += 4
+        full = ""
+        while tx(s, c.i) == ".":
+            full += tx(s, c.i) + tx(s, c.i + 1)
+            c.i += 2
+        r = Ty(T_REF, full[1..] + "\x01" + spec, [], [], s.key)
+        if tx(s, c.i) == "<":
+            r.kids = type_args(s, &c)
+        return r
+    if x == "typeof" or x == "import":
+        c.i += 1
+        if tx(s, c.i) == "(":
+            c.i = after(s, c.i)
+        elif x == "typeof":
+            c.i += 1
+        while tx(s, c.i) == ".":
+            c.i += 2
+        if tx(s, c.i) == "<":
+            type_args(s, &c)
+        return ty(T_NONE, "")
+    if x == "new" or x == "abstract":
+        c.i += 1
+        return read_primary(s, &c)
+    if x == "asserts" and is_name(s, c.i + 1) and not new_line(s, c.i + 1):
+        c.i += 1
+        read_primary(s, &c)
+        return ty(T_PRIM, "void")
+    if x == "true" or x == "false":
+        c.i += 1
+        return ty(T_BOOL, x)
+    for p in ["string", "number", "boolean", "bigint", "any", "unknown", "object", "void", "undefined", "null", "never", "symbol"]:
+        if x == p:
+            c.i += 1
+            return ty(T_PRIM, p)
+    name = x
+    c.i += 1
+    while tx(s, c.i) == "." and is_name(s, c.i + 1):
+        name += "." + tx(s, c.i + 1)
+        c.i += 2
+    if tx(s, c.i) == "is" and not new_line(s, c.i):            # x is T
+        c.i += 1
+        read_type(s, &c)
+        return ty(T_PRIM, "boolean")
+    r = Ty(T_REF, name, [], [], s.key)
+    if tx(s, c.i) == "<" and not new_line(s, c.i):
+        r.kids = type_args(s, &c)
+    return r
+
+fn read_literal(s: Src, c: mut Cur) Ty:     # at "{"
+    e = after(s, c.i) - 1
+    r = Ty(T_LIT, "", [], [], s.key)
+    c.i += 1
+    while c.i < e:
+        x = tx(s, c.i)
+        if x == ";" or x == ",":
+            c.i += 1
+            continue
+        m = Mem("", false, false, [], c.i)
+        if x == "readonly" and tx(s, c.i + 1) != ":" and tx(s, c.i + 1) != "?":
+            c.i += 1
+        if tx(s, c.i) == "[":
+            if tx(s, c.i + 2) != ":":                          # a mapped type, or a computed name
+                c.i = e + 1
+                return Ty(T_OBJECT, "", [], [], s.key)
+            m.index = true
+            c.i = after(s, c.i)
+        elif tx(s, c.i) == "(" or tx(s, c.i) == "<" or tx(s, c.i) == "+" or tx(s, c.i) == "-":
+            c.i = e + 1                                        # a call signature: a function
+            return ty(T_FN, "")
+        else:
+            m.name = tx(s, c.i)
+            c.i += 1
+        if tx(s, c.i) == "?":
+            m.opt = true
+            c.i += 1
+        if tx(s, c.i) == "<":
+            type_args(s, &c)
+        if tx(s, c.i) == "(":                                  # a method
+            c.i = after(s, c.i)
+            m.ty = [ty(T_FN, "")]
+            if tx(s, c.i) == ":":
+                c.i += 1
+                m.ty = [Ty(T_FN, "", [read_type(s, &c)], [], s.key)]
+        elif tx(s, c.i) == ":":
+            c.i += 1
+            m.ty = [read_type(s, &c)]
+        r.mem.push(m)
+        while c.i < e and tx(s, c.i) != ";" and tx(s, c.i) != "," and not new_line(s, c.i):
+            c.i = after(s, c.i)                                # (something it couldn't read)
+    c.i = e + 1
+    return r
+
+# ---------------------------------------------------------------- declarations
+
+struct Found:
+    kind: int               # T_CLASS, T_IFACE, T_ENUM, T_REF (an alias), T_NONE
+    key: str
+    name: str               # as declared there
+    at: int                 # the token of its name
+
+fn nowhere() Found:
+    return Found(T_NONE, "", "", 0)
+
+# The declaration of `name` in the file `key` itself.
+fn declared(w: mut World, key: str, name: str) Found:
+    s = source(&w, key)
+    for i in 1..len(s.t.kind):
+        if s.t.kind[i] != ts.T_NAME or not ts.t_is(s.text, s.t, i, name):
+            continue
+        k = tx(s, i - 1)
+        if k == "class":
+            return Found(T_CLASS, key, name, i)
+        if k == "interface":
+            return Found(T_IFACE, key, name, i)
+        if k == "enum":
+            return Found(T_ENUM, key, name, i)
+        if k == "function" or (k == "*" and tx(s, i - 2) == "function"):
+            return Found(T_FN, key, name, i)
+        if k == "type" and (tx(s, i + 1) == "=" or tx(s, i + 1) == "<"):
+            return Found(T_REF, key, name, i)
+    return nowhere()
+
+# What `name` means in the file `key`: declared there, imported, or re-exported.
+fn find(w: mut World, pr: ts.Project, key: str, name: str, depth: int) Found:
+    if depth > 12:
+        return nowhere()
+    if not (key in pr.files):
+        d = declared(&w, key, name)
+        return d if d.kind != T_NONE else find_star(&w, pr, key, name, depth)
+    ex = pr.files[key]
+    local = ex.xlocal.get(name, name)
+    d = declared(&w, key, local)
+    if d.kind != T_NONE:
+        return d
+    if name == "default":
+        s = source(&w, key)
+        for i in 1..len(s.t.kind):
+            if tx(s, i) == "default" and tx(s, i - 1) == "export":
+                n = i + 1
+                if tx(s, n) == "abstract":
+                    n += 1
+                if tx(s, n) == "class" or tx(s, n) == "interface":
+                    n += 1
+                if is_name(s, n):
+                    d = declared(&w, key, tx(s, n))
+                    if d.kind != T_NONE:
+                        return d
+    v = ex.xfrom.get(name, ex.imp.get(local, ""))
+    cut = v.find("\x01")
+    if cut >= 0 and v[cut + 1..] != "*":
+        t = file_of(&w, pr, key, v[..cut])
+        if t != "":
+            return find(&w, pr, t, v[cut + 1..], depth + 1)
+    if cut < 0:
+        for r in ex.reexports:
+            for i in 0..len(r.names):
+                if r.names[i] == name or r.names[i] == "*":
+                    t = file_of(&w, pr, key, r.spec)
+                    if t != "":
+                        d = find(&w, pr, t, name if r.names[i] == "*" else r.remotes[i], depth + 1)
+                        if d.kind != T_NONE:
+                            return d
+        return find_star(&w, pr, key, name, depth)
+    return nowhere()
+
+# ... through `export type * from`, which isn't among a file's exports (it has none at run time),
+# and `export * from` of a file that isn't read otherwise.
+fn find_star(w: mut World, pr: ts.Project, key: str, name: str, depth: int) Found:
+    s = source(&w, key)
+    for i in 2..len(s.t.kind) - 1:
+        if s.t.kind[i + 1] == ts.T_STR and tx(s, i) == "from" and tx(s, i - 1) == "*" and (tx(s, i - 2) == "type" or (tx(s, i - 2) == "export" and not (key in pr.files))):
+            t = file_of(&w, pr, key, ts.t_str(s.text, s.t, i + 1))
+            if t != "":
+                d = find(&w, pr, t, name, depth + 1)
+                if d.kind != T_NONE:
+                    return d
+    return nowhere()
+
+# The file import("spec") in `key` names ("": not found).
+fn file_of(w: mut World, pr: ts.Project, key: str, spec: str) str:
+    t = ts.target_of(pr, key, spec)
+    if t != "" or not spec.starts_with("."):
+        return t
+    t = path.join(path.dir(key), spec)
+    for end in [".js", ".mjs", ".cjs"]:
+        if t.ends_with(end):
+            t = t[..len(t) - len(end)]
+    return t if source(&w, t).text != "" else ""
+
+fn find_dotted(w: mut World, pr: ts.Project, key: str, name: str) Found:
+    at = name.find("\x01")
+    if at >= 0:
+        t = file_of(&w, pr, key, name[at + 1..])
+        if t == "":
+            return nowhere()
+        return find_dotted(&w, pr, t, name[..at])
+    dot = name.find(".")
+    if dot < 0:
+        return find(&w, pr, key, name, 0)
+    if key in pr.files:                                        # import * as ns
+        v = pr.files[key].imp.get(name[..dot], "")
+        if v.ends_with("\x01*"):
+            t = ts.target_of(pr, key, v[..len(v) - 2])
+            if t != "":
+                return find_dotted(&w, pr, t, name[dot + 1..])
+    d = find(&w, pr, key, name[..dot], 0)
+    if d.kind == T_ENUM:
+        return Found(T_MEMBER, d.key, d.name + name[dot..], d.at)
+    return nowhere()
+
+fn type_params(s: Src, at: int) [str]:      # of the declaration whose name is at `at`
+    out: [str] = []
+    if tx(s, at + 1) != "<":
+        return out
+    c = Cur(at + 2, 0)
+    while c.i < len(s.t.kind) and not tx(s, c.i).starts_with(">"):
+        while tx(s, c.i) == "const" or tx(s, c.i) == "in" or tx(s, c.i) == "out":
+            c.i += 1
+        out.push(tx(s, c.i))
+        c.i += 1
+        if tx(s, c.i) == "extends":
+            c.i += 1
+            read_type(s, &c)
+        if tx(s, c.i) == "=":
+            c.i += 1
+            read_type(s, &c)
+        if tx(s, c.i) != ",":
+            break
+        c.i += 1
+    return out
+
+# `t` with the type parameters `names` replaced by `args` (T_NONE for one left out).
+fn bind(t: Ty, names: [str], args: [Ty]) Ty:
+    if len(names) == 0:
+        return t
+    if t.kind == T_REF:
+        for i in 0..len(names):
+            if names[i] == t.name:
+                return args[i] if i < len(args) else ty(T_NONE, "")
+    r = t
+    for i in 0..len(t.kids):
+        r.kids[i] = bind(t.kids[i], names, args)
+    return r
+
+# ---------------------------------------------------------------- resolving
+
+fn flat(kind: int, parts: [Ty]) Ty:
+    out: [Ty] = []
+    for p in parts:
+        if p.kind == T_UNION:
+            for k in p.kids:
+                if not (k in out):
+                    out.push(k)
+        elif not (p in out):
+            out.push(p)
+    yes = ty(T_BOOL, "true")
+    no = ty(T_BOOL, "false")
+    if yes in out and no in out:                               # true | false is boolean
+        out = out.filter(fn(x) x.kind != T_BOOL)
+        out.push(ty(T_PRIM, "boolean"))
+    if len(out) == 1:
+        return out[0]
+    return Ty(kind, "", out, [], "")
+
+fn is_nullish(t: Ty) bool:
+    return t.kind == T_PRIM and (t.name == "null" or t.name == "undefined")
+
+# What the type is, its names looked up where they were written (t.key).
+fn resolve(w: mut World, pr: ts.Project, t: Ty, depth: int) Ty:
+    if depth > 16:
+        return ty(T_NONE, "")
+    if t.kind == T_UNION:
+        parts: [Ty] = []
+        for k in t.kids:
+            r = resolve(&w, pr, k, depth + 1)
+            if r.kind == T_NONE:
+                return r
+            if r.kind == T_PRIM and (r.name == "any" or r.name == "unknown"):
+                return r
+            if not (r.kind == T_PRIM and r.name == "never"):
+                parts.push(r)
+        if not w.strict and len(parts.filter(fn(x) not is_nullish(x))) > 0:
+            parts = parts.filter(fn(x) not is_nullish(x))
+        return flat(T_UNION, parts)
+    if t.kind == T_ARRAY or t.kind == T_TUPLE:
+        r = t
+        r.key = ""
+        for i in 0..len(t.kids):
+            r.kids[i] = resolve(&w, pr, t.kids[i], depth + 1)
+        return r
+    if t.kind == T_INDEX:
+        of = resolve(&w, pr, t.kids[0], depth + 1)
+        if of.kind == T_ARRAY and t.kids[1].kind == T_PRIM and t.kids[1].name == "number":
+            return of.kids[0]
+        if t.kids[1].kind != T_STR:
+            return ty(T_NONE, "")
+        return member(&w, pr, of, t.kids[1].name[1..len(t.kids[1].name) - 1], false, depth + 1)
+    if t.kind != T_REF:
+        return t
+    d = find_dotted(&w, pr, t.key, t.name)
+    if d.kind == T_CLASS or d.kind == T_IFACE:
+        if (t.name == "Observable" or t.name == "Promise") and len(t.kids) == 1:
+            return Ty(T_PROMISE, "", t.kids, [], "")
+        args: [Ty] = []
+        for a in t.kids:
+            args.push(resolve(&w, pr, a, depth + 1))
+        while len(args) < len(type_params(source(&w, d.key), d.at)):
+            args.push(ty(T_NONE, ""))
+        return Ty(d.kind, d.name, args, [], d.key)
+    if d.kind == T_ENUM or d.kind == T_MEMBER:
+        return Ty(d.kind, d.name, [], [], d.key)
+    if d.kind == T_REF:
+        s = source(&w, d.key)
+        names = type_params(s, d.at)
+        c = Cur(d.at + 1, 0)
+        if tx(s, c.i) == "<":
+            depth_angle = 0
+            while c.i < len(s.t.kind):
+                x = tx(s, c.i)
+                if x == "<":
+                    depth_angle += 1
+                elif x.starts_with(">") and x != ">=":
+                    depth_angle -= len(x)
+                c.i += 1
+                if depth_angle <= 0:
+                    break
+        if tx(s, c.i) != "=":
+            return ty(T_NONE, "")
+        c.i += 1
+        r = resolve(&w, pr, bind(read_type(s, &c), names, t.kids), depth + 1)
+        if r.kind == T_LIT or r.kind == T_FN:
+            if r.kind == T_LIT and len(r.mem) > 0 and len(r.mem.filter(fn(m) not m.index)) == 0:
+                return r
+            return ty(T_OBJECT, "")
+        return r
+    if len(t.kids) == 1 and (t.name == "Array" or t.name == "ReadonlyArray"):
+        return Ty(T_ARRAY, "" if t.name == "Array" else "readonly", [resolve(&w, pr, t.kids[0], depth + 1)], [], "")
+    if len(t.kids) == 1 and (t.name == "Promise" or t.name == "Observable" or t.name == "rxjs.Observable"):
+        return Ty(T_PROMISE, "", t.kids, [], "")
+    if t.name == "Date":
+        return ty(T_DATE, "")
+    if t.name == "Record" and len(t.kids) == 2:
+        return Ty(T_RECORD, "", [resolve(&w, pr, t.kids[1], depth + 1)], [], "")
+    if (t.name == "NonNullable" or t.name == "Awaited") and len(t.kids) == 1:
+        r = resolve(&w, pr, t.kids[0], depth + 1)
+        if r.kind == T_UNION:
+            return flat(T_UNION, r.kids.filter(fn(x) not is_nullish(x)))
+        return r
+    if t.name in ["Partial", "Required", "Readonly", "Pick", "Omit"]:
+        return ty(T_OBJECT, "")
+    if len(t.kids) > 0 or t.name.contains("\x01") or t.name in ["Buffer", "Map", "Set", "Uint8Array"]:
+        return ty(T_NONE, "")                                  # (the plugin has no name for a generic class)
+    return ty(T_OBJECT, "")                                    # a global interface, or unknown here

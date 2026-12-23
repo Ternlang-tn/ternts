@@ -1,8 +1,10 @@
 # In a NestJS project (nest-cli.json beside the tsconfig), what `nest build` does and tsc doesn't:
 # imports through tsconfig paths and baseUrl become relative ones, which Node can load, and the
-# assets nest-cli.json lists are copied. (Its compiler plugins aren't run: the build says so.)
+# assets nest-cli.json lists are copied. @nestjs/swagger's compiler plugin is swagger/; the build
+# says which others it doesn't run.
 import fs
 import json
+import swagger
 import ts
 import tsconfig
 
@@ -17,10 +19,14 @@ struct Nest:
     entry: str              # entryFile
     config: str             # the tsconfig it builds with ("": tsconfig.json)
     assets: [Asset]
-    plugins: [str]
+    plugins: [str]          # compiler plugins listed that ternts doesn't have
+    swagger: swagger.Options
+
+fn none() Nest:
+    return Nest(false, "", "main", "", [], [], swagger.off())
 
 fn load(dir: str) Nest:
-    n = Nest(false, "", "main", "", [], [])
+    n = none()
     f = dir + "/nest-cli.json"
     if not fs.exists(f):
         return n
@@ -45,7 +51,11 @@ fn load(dir: str) Nest:
                     exc = tsconfig.join_path(n.root, exc)
                 n.assets.push(Asset(pat, exc, a.field("outDir").str_or("")))
             for p in items(o.field("plugins")):
-                n.plugins.push(p.str_or(p.field("name").str_or("")))
+                name = p.str_or(p.field("name").str_or(""))
+                if name == "@nestjs/swagger" or name == "@nestjs/swagger/plugin":
+                    n.swagger = swagger.options(p.field("options"), tsconfig.absolute(dir))
+                else:
+                    n.plugins.push(name)
         Err(e):
             pass
     return n

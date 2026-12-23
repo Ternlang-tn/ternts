@@ -1,0 +1,904 @@
+# @nestjs/swagger's compiler plugin, for `ternts build` and `dev` in a NestJS project whose
+# nest-cli.json lists it. The plugin adds code to classes, so this adds the same code to the
+# TypeScript before it's compiled, all of it on lines that are there already:
+#   *.dto.ts, *.entity.ts   a static _OPENAPI_METADATA_FACTORY() with each property's type,
+#                           default, enum, and the limits its class-validator decorators set
+#   *.controller.ts         @openapi.ApiResponse({ status, type }) on each route
+# The rules are the installed plugin's (its files say which of the newer ones it has).
+# Types are followed by types.tn and classes.tn. A return type they can't work out is left out,
+# where the plugin, with TypeScript's checker, would have named it.
+import fs
+import json
+import ts
+
+struct Options:
+    on: bool
+    dto: [str]
+    controller: [str]
+    validator: bool         # classValidatorShim
+    transformer: str        # classTransformerShim: "", "true", "exclusive"
+    comments: bool          # introspectComments
+    dto_comment: str
+    route_comment: str
+    param_props: bool       # parameterProperties
+    skip_defaults: bool
+    skip_http_code: bool
+    enum_names: bool        # autoFillEnumName
+    esm: str                # esmCompatible: "", "true", "false"
+    # what the installed version does
+    literals: bool          # enum: [...] for unions of literals, records as additionalProperties
+    explicit: bool          # no response of its own where @ApiOkResponse() and such are
+    bounds: bool            # @IsPositive() as an exclusive minimum
+    params: bool            # @ApiQuery / @ApiParam
+    formats: bool           # more than Min, Max, MinLength and MaxLength
+    tags: bool              # @remarks and @throws
+    redirect: bool          # @Redirect() is a 302 without a type
+
+fn off() Options:
+    return Options(false, [], [], true, "", false, "description", "summary", false, false, false, false, "", false, false, false, false, false, false, false)
+
+fn options(v: json.Value, dir: str) Options:
+    o = off()
+    o.on = true
+    o.dto = names(v.field("dtoFileNameSuffix"), [".dto.ts", ".entity.ts"])
+    o.controller = names(v.field("controllerFileNameSuffix"), [".controller.ts"])
+    o.validator = v.field("classValidatorShim").bool_or(true)
+    if is_true(v, "classTransformerShim"):
+        o.transformer = "true"
+    elif v.field("classTransformerShim").str_or("") == "exclusive":
+        o.transformer = "exclusive"
+    o.comments = is_true(v, "introspectComments")
+    o.dto_comment = v.field("dtoKeyOfComment").str_or("description")
+    o.param_props = is_true(v, "parameterProperties")
+    o.skip_defaults = is_true(v, "skipDefaultValues")
+    o.skip_http_code = is_true(v, "skipAutoHttpCode")
+    o.enum_names = is_true(v, "autoFillEnumName")
+    if is_true(v, "esmCompatible"):
+        o.esm = "true"
+    elif not v.field("esmCompatible").bool_or(true):
+        o.esm = "false"
+    d = dir
+    while d != "/" and not fs.exists(d + "/node_modules/@nestjs/swagger/dist/plugin"):
+        k = len(d) - 1
+        while k > 0 and d.byte(k) != 47:
+            k -= 1
+        if k <= 0:
+            break
+        d = d[..k]
+    p = d + "/node_modules/@nestjs/swagger/dist/plugin/"
+    model = fs.read(p + "visitors/model-class.visitor.js")
+    route = fs.read(p + "visitors/controller-class.visitor.js")
+    key = "summary" if fs.read(p + "merge-options.js").contains("controllerKeyOfComment: 'summary'") or not fs.exists(p + "merge-options.js") else "description"
+    o.route_comment = v.field("controllerKeyOfComment").str_or(key)
+    o.literals = model.contains("getStringLiteralUnionValues")
+    o.bounds = model.contains("exclusiveMinimum")
+    o.explicit = route.contains("hasExplicitApiResponseDecorator")
+    o.formats = model.contains("decoratorsProperties")
+    o.tags = route.contains("remarks") or fs.read(p + "utils/ast-utils.js").contains("remarks")
+    o.redirect = route.contains("Redirect")
+    o.params = route.contains("createApiQueryDecorators")
+    return o
+
+fn is_true(v: json.Value, name: str) bool:
+    return v.field(name).bool_or(false)
+
+fn names(v: json.Value, otherwise: [str]) [str]:
+    out: [str] = []
+    match v:
+        json.Value.Str(x):
+            out.push(x)
+        json.Value.Arr(xs):
+            for x in xs:
+                out.push(x.str_or(""))
+        _:
+            pass
+    out = out.filter(fn(x) x != "" and x != ".ts")
+    return out if len(out) > 0 else otherwise
+
+fn is_dto(o: Options, file: str) bool:
+    return o.on and len(o.dto.filter(fn(x) file.contains(x))) > 0
+
+fn is_controller(o: Options, file: str) bool:
+    return o.on and not is_dto(o, file) and len(o.controller.filter(fn(x) file.contains(x))) > 0
+
+# Whether the plugin changes this file.
+fn takes(o: Options, file: str) bool:
+    return is_dto(o, file) or is_controller(o, file)
+
+struct Edit:
+    at: int
+    text: str
+
+struct Out:                 # one file's work
+    w: World
+    s: Src
+    o: Options
+    esm: bool
+    edits: [Edit]
+    imports: [str]          # ES modules: what openapi_import_1, 2... import
+
+fn apply(o: Options, src: str, file: str, key: str, pr: ts.Project, strict: bool, esm: bool) str:
+    s = Src(key, src, ts.toks(src))
+    es = esm if o.esm == "" else o.esm == "true"
+    x = Out(World({key: s}, strict, {}), s, o, es, [], [])
+    dto = is_dto(o, file)
+    for i in 1..len(s.t.kind):
+        if tx(s, i - 1) != "class" or not is_name(s, i) or not is_statement(s, i - 1):
+            continue
+        body = class_body(s, i)
+        if body < 0:
+            continue
+        if dto:
+            model(&x, pr, i, body)
+        else:
+            routes(&x, pr, i, body)
+    head = "import * as openapi from \"@nestjs/swagger\"; " if es else "import openapi = require(\"@nestjs/swagger\"); "
+    for i, spec in x.imports:
+        head += f"import * as openapi_import_{i + 1} from {json.encode(spec)}; "
+    out: [str] = [head]
+    at = 0
+    if src.starts_with("#!"):
+        at = max(0, src.find("\n") + 1)
+        out = [src[..at], head]
+    for e in x.edits.sort_by(fn(e) e.at):
+        out.push(src[at..e.at])
+        out.push(e.text)
+        at = e.at
+    out.push(src[at..])
+    return "".join(out)
+
+# The output for the source map to be made from: what apply() added, as spaces.
+fn blanked(code: str) str:
+    lines = code.split("\n")
+    for i in 0..len(lines):
+        l = lines[i]
+        if l.contains("_OPENAPI_METADATA_FACTORY()") or l.trim().starts_with("openapi.Api"):
+            lines[i] = " ".repeat(len(l))
+    return "\n".join(lines)
+
+fn is_statement(s: Src, i: int) bool:       # the `class` at i declares one (it isn't an expression)
+    p = tx(s, i - 1)
+    if p == "abstract":
+        p = tx(s, i - 2)
+    if p == "declare":
+        return false
+    return i == 0 or p == "" or p == "export" or p == "default" or p == ";" or p == "}" or p == "{" or p == ")" or s.t.kind[i - 1] != ts.T_OP
+
+# ---------------------------------------------------------------- naming types
+
+# How the class or enum t is written in this file ("": it can't be).
+fn reference(x: mut Out, pr: ts.Project, t: Ty) str:
+    if t.key == x.s.key:
+        return t.name
+    path = ""
+    name = t.name
+    if t.key.contains("node_modules/"):
+        path, name = from_package(&x, pr, t)
+        if path == "":
+            return ""
+    else:
+        path = between(x.s.key, t.key)
+        if x.esm:
+            path += ".js"
+        if t.key in pr.files:
+            for out, local in pr.files[t.key].xlocal:
+                if local == t.name:
+                    name = out
+        s = source(&x.w, t.key)
+        d = declared(&x.w, t.key, t.name.split(".")[0])
+        if tx(s, d.at - 2) == "default" or (tx(s, d.at - 2) == "abstract" and tx(s, d.at - 3) == "default"):
+            name = "default"
+    if not x.esm:
+        return f"require({json.encode(path)}).{name}"
+    n = -1
+    for i, p in x.imports:
+        if p == path:
+            n = i
+    if n < 0:
+        n = len(x.imports)
+        x.imports.push(path)
+    return f"openapi_import_{n + 1}.{name}"
+
+# A package's type, by the import this file has for it.
+fn from_package(x: mut Out, pr: ts.Project, t: Ty) (str, str):
+    if x.s.key in pr.files:
+        for local, v in pr.files[x.s.key].imp:
+            cut = v.find("\x01")
+            if v.starts_with(".") or v[cut + 1..] == "*":
+                continue
+            d = find(&x.w, pr, x.s.key, local, 0)
+            if d.key == t.key and d.name == t.name.split(".")[0]:
+                rest = t.name[len(d.name)..]
+                return v[..cut], v[cut + 1..] + rest
+    return "", ""
+
+# "./b" from "src/a" to "src/b"
+fn between(from_key: str, to_key: str) str:
+    a = from_key.split("/")
+    a.pop()
+    b = to_key.split("/")
+    i = 0
+    while i < len(a) and i < len(b) and a[i] == b[i]:
+        i += 1
+    parts: [str] = []
+    for j in i..len(a):
+        parts.push("..")
+    if len(parts) == 0:
+        parts.push(".")
+    for j in i..len(b):
+        parts.push(b[j])
+    return "/".join(parts)
+
+# The run-time value that stands for a type (String, [require("./a").A], Object...), or "".
+fn value_of(x: mut Out, pr: ts.Project, t: Ty, route: bool, depth: int) str:
+    if depth > 12:
+        return ""
+    k = t.kind
+    if k == T_ARRAY or k == T_TUPLE:
+        if not x.o.literals and (k == T_TUPLE or t.name == "readonly"):
+            return ""
+        of = t.kids[0] if len(t.kids) == 1 else flat(T_UNION, t.kids)
+        r = value_of(&x, pr, of, route, depth + 1)
+        return "[" + r + "]" if r != "" else ""
+    if k == T_PRIM:
+        if t.name == "string" or t.name == "number" or t.name == "boolean":
+            return t.name[..1].upper() + t.name[1..]
+        if t.name == "bigint":
+            return "BigInt"
+        if t.name == "any" or t.name == "unknown" or t.name == "object":
+            return "Object"
+        return ""
+    if k == T_STR:
+        return "String"
+    if k == T_BOOL:
+        return "Boolean"
+    if k == T_PROMISE:
+        return value_of(&x, pr, resolve(&x.w, pr, t.kids[0], 0), route, depth + 1)
+    if k == T_DATE:
+        return "Date"
+    if k == T_CLASS:
+        if len(t.kids) > 0 or (route and t.key.contains("node_modules/")):      # (none for a generic class: as the plugin)
+            return ""
+        return reference(&x, pr, t)
+    if k == T_UNION:
+        real = t.kids.filter(fn(y) not is_nullish(y))
+        if len(real) == 1 and (x.o.literals or not (ty(T_PRIM, "null") in t.kids)):
+            return value_of(&x, pr, real[0], route, depth + 1)
+        return "Object" if len(real) > 0 else ""
+    if k == T_INTER or k == T_IFACE or k == T_OBJECT or k == T_RECORD:
+        return "Object"
+    return ""
+
+# The literals of a union of only strings or only numbers ([] otherwise).
+fn literals(t: Ty) [str]:
+    kids = t.kids.filter(fn(y) not is_nullish(y)) if t.kind == T_UNION else [t]
+    out: [str] = []
+    for y in kids:
+        if (y.kind != T_STR and y.kind != T_NUM) or y.kind != kids[0].kind:
+            return []
+        out.push(y.name)
+    return out
+
+fn is_enum(t: Ty) bool:
+    if t.kind == T_UNION:
+        real = t.kids.filter(fn(y) not is_nullish(y))
+        for y in real:
+            if (y.kind != T_ENUM and y.kind != T_MEMBER) or y.key != real[0].key or y.name.split(".")[0] != real[0].name.split(".")[0]:
+                return false
+        return len(real) > 0
+    return t.kind == T_ENUM
+
+# "Number" or "String": what the enum member t (E.A) is.
+fn member_value(x: mut Out, t: Ty) str:
+    s = source(&x.w, t.key)
+    name = t.name.split(".")
+    d = declared(&x.w, t.key, name[0])
+    for a in split_args(s, d.at + 1):
+        if tx(s, a.0) == name[1] and tx(s, a.0 + 1) == "=" and (s.t.kind[a.0 + 2] == ts.T_STR or s.t.kind[a.0 + 2] == ts.T_TPL):
+            return "String"
+    return "Number"
+
+fn values_schema(t: Ty) str:                # additionalProperties: for a record's values
+    k = t.kind
+    if k == T_STR or (k == T_PRIM and t.name == "string"):
+        return "{ type: \"string\" }"
+    if k == T_PRIM and (t.name == "number" or t.name == "bigint"):
+        return "{ type: \"number\" }"
+    if k == T_BOOL or (k == T_PRIM and t.name == "boolean"):
+        return "{ type: \"boolean\" }"
+    if k == T_RECORD:
+        return "{ type: \"object\", additionalProperties: " + values_schema(t.kids[0]) + " }"
+    if k == T_ARRAY:
+        return "{ type: \"array\", items: " + values_schema(t.kids[0]) + " }"
+    return "true"
+
+# ---------------------------------------------------------------- models
+
+fn has_dec(m: Member, name: str) bool:
+    for d in m.decs:
+        if d.name == name:
+            return true
+    return false
+
+fn model(x: mut Out, pr: ts.Project, name_at: int, body: int):
+    tps = type_params(x.s, name_at)
+    props: [(str, str)] = []
+    validate = x.o.validator
+    for one in members(x.s, pr, body):
+        m = one
+        if len(m.ty) > 0:
+            m.ty = [bind(m.ty[0], tps, [])]
+        if m.name == "constructor" and x.o.param_props:
+            for a in split_args(x.s, m.params):
+                p = param_property(x.s, pr, a.0)
+                if p.name != "" and not hidden(x.o, p):
+                    set_prop(&props, p.name, prop_object(&x, pr, p, false))
+        if m.method or m.skip or m.is_static or hidden(x.o, m):
+            continue
+        set_prop(&props, m.name, prop_object(&x, pr, m, validate))
+    parts: [str] = []
+    for p in props:
+        parts.push(p.0 + ": " + p.1)
+    code = " static _OPENAPI_METADATA_FACTORY() { return {" + ("" if len(parts) == 0 else " " + ", ".join(parts) + " ") + "}; } "
+    end = x.s.t.mate[body]
+    if end - 1 > body and tx(x.s, end - 1) != ";" and tx(x.s, end - 1) != "}":
+        code = ";" + code                    # (after a property without a semicolon)
+    x.edits.push(Edit(x.s.t.b[end - 1], code))
+
+fn set_prop(props: mut [(str, str)], name: str, v: str):
+    for i in 0..len(props):
+        if props[i].0 == name:
+            props[i] = (name, v)
+            return
+    props.push((name, v))
+
+fn param_property(s: Src, pr: ts.Project, at: int) Member:
+    decs, i = read_decs(s, pr, at)
+    m = Member("", decs, false, false, false, false, [], -1, -1, -1, -1, at)
+    prop = false
+    while tx(s, i) == "private" or tx(s, i) == "public" or tx(s, i) == "protected" or tx(s, i) == "readonly":
+        prop = true
+        i += 1
+    if not prop:
+        return m
+    m.name = tx(s, i)
+    i += 1
+    if tx(s, i) == "?":
+        m.opt = true
+        i += 1
+    if tx(s, i) == ":":
+        c = Cur(i + 1, 0)
+        m.ty = [read_type(s, &c)]
+    return m
+
+fn hidden(o: Options, m: Member) bool:
+    hide = has_dec(m, "ApiHideProperty") or (o.transformer != "" and has_dec(m, "Exclude"))
+    show = has_dec(m, "ApiProperty") or (o.transformer != "" and has_dec(m, "Expose"))
+    return hide or (not show and o.transformer == "exclusive")
+
+fn text_of(s: Src, a: int, b: int) str:     # tokens [a, b), on one line
+    t = s.text[s.t.a[a]..s.t.b[b - 1]]
+    if not t.contains("\n"):
+        return t
+    out = ""
+    for k in a..b:
+        if k > a and s.t.b[k - 1] < s.t.a[k]:
+            out += " "
+        out += tx(s, k)
+    return out
+
+fn prop_object(x: mut Out, pr: ts.Project, m: Member, validate: bool) str:
+    parts = ["required: " + str(not m.opt)]
+    s = x.s
+    written = unknown()
+    if len(m.ty) > 0:
+        written = m.ty[0]
+        for p in type_parts(&x, pr, written):
+            parts.push(p)
+    else:
+        parts.push("type: () => Object")
+    full = unknown()
+    if len(m.ty) > 0:
+        full = resolve(&x.w, pr, written, 0)
+    elif m.init_a >= 0:
+        full = infer(&x.w, pr, s, m.init_a, m.init_b, Env(unknown(), {}), 0)
+        if tx(s, m.init_b - 1) != "const" or tx(s, m.init_b - 2) != "as":
+            full = widen(full)
+    if x.o.comments and m.first >= 0:
+        for p in comment_parts(x.o, read_doc(s, m.first, x.o.literals), full):
+            parts.push(p)
+    if m.init_a >= 0 and m.init_b > m.init_a and not x.o.skip_defaults:
+        e = m.init_a
+        while e < m.init_b and tx(s, e) != "as":
+            e = after(s, e)
+        parts.push("default: " + text_of(s, m.init_a, min(e, m.init_b)))
+    for p in enum_parts(&x, pr, full):
+        parts.push(p)
+    if validate:
+        validators(x.s, x.o, m.decs, &parts)
+    return "{ " + ", ".join(parts) + " }"
+
+fn type_parts(x: mut Out, pr: ts.Project, t: Ty) [str]:
+    if t.kind == T_ARRAY or (t.kind == T_REF and (t.name == "Array" or t.name == "ReadonlyArray") and len(t.kids) == 1):
+        if t.kids[0].kind == T_LIT:
+            return ["type: () => [(" + literal_object(&x, pr, t.kids[0]) + ")]"]
+    if t.kind == T_LIT:
+        if x.o.literals and len(t.mem) > 0 and len(t.mem.filter(fn(m) not m.index)) == 0 and len(t.mem[0].ty) > 0:
+            return ["type: \"object\"", "additionalProperties: " + values_schema(resolve(&x.w, pr, t.mem[0].ty[0], 0))]
+        return ["type: () => (" + literal_object(&x, pr, t) + ")"]
+    if t.kind == T_UNION and (x.o.literals or len(t.kids) == 2):
+        nullable = len(t.kids.filter(fn(k) k.kind == T_PRIM and k.name == "null")) > 0
+        rest = t.kids.filter(fn(k) not is_nullish(k))
+        if len(rest) == 1:
+            r = resolve(&x.w, pr, rest[0], 0)
+            of = r.kids[0] if r.kind == T_ARRAY else r
+            out: [str] = []
+            if not (is_enum(of) or of.kind == T_MEMBER or (x.o.literals and len(literals(of)) > 0)):
+                out = type_parts(&x, pr, rest[0])
+            if nullable:
+                out.push("nullable: true")
+            return out
+    r = resolve(&x.w, pr, t, 0)
+    if x.o.literals:
+        if len(literals(r)) > 0:
+            return ["nullable: true"] if r.kind == T_UNION and len(r.kids.filter(fn(k) k.kind == T_PRIM and k.name == "null")) > 0 else []
+        if r.kind == T_RECORD:
+            return ["type: \"object\"", "additionalProperties: " + values_schema(r.kids[0])]
+        if r.kind == T_LIT and len(r.mem) > 0 and len(r.mem[0].ty) > 0:     # an alias of { [k: string]: T }
+            return ["type: \"object\"", "additionalProperties: " + values_schema(resolve(&x.w, pr, r.mem[0].ty[0], 0))]
+    if r.kind == T_LIT:
+        return ["type: () => Object"]
+    if r.kind == T_MEMBER:
+        return ["type: () => " + member_value(&x, r)]
+    if is_enum(r):
+        return []
+    v = value_of(&x, pr, r, false, 0)
+    return ["type: () => " + v] if v != "" else []
+
+fn literal_object(x: mut Out, pr: ts.Project, t: Ty) str:
+    parts: [str] = []
+    for m in t.mem:
+        if m.index:
+            continue
+        p = Member(m.name, [], m.opt, false, false, false, m.ty, -1, -1, -1, -1, -1)
+        parts.push(m.name + ": " + prop_object(&x, pr, p, false))
+    return "{ " + ", ".join(parts) + " }"
+
+fn enum_parts(x: mut Out, pr: ts.Project, full: Ty) [str]:
+    t = full
+    if t.kind == T_UNION:
+        real = t.kids.filter(fn(y) not is_nullish(y))
+        if len(real) == 1:
+            t = real[0]
+    array = t.kind == T_ARRAY
+    if array:
+        t = t.kids[0]
+    out: [str] = []
+    values = literals(t) if x.o.literals else []
+    if len(values) > 0:
+        out.push("enum: [" + ", ".join(values) + "]")
+    elif is_enum(t):
+        e = t
+        if t.kind == T_UNION:
+            e = t.kids.filter(fn(y) not is_nullish(y))[0]
+            e = Ty(T_ENUM, e.name.split(".")[0], [], [], e.key)
+        r = reference(&x, pr, e)
+        if r == "":
+            return []
+        out.push("enum: " + r)
+        if array:
+            out.push("isArray: true")
+        if x.o.enum_names:
+            out.push("enumName: " + json.encode(e.name))
+        return out
+    elif t.kind == T_MEMBER:
+        r = reference(&x, pr, t)
+        if r == "":
+            return []
+        out.push("enum: [" + r + "]" if x.o.literals else "enum: " + r)
+    if array and len(out) > 0:
+        out.push("isArray: true")
+    return out
+
+# ---------------------------------------------------------------- class-validator
+
+fn dec_named(decs: [Dec], name: str) int:
+    for i, d in decs:
+        if d.name == name:
+            return i
+    return -1
+
+fn arg(s: Src, d: Dec, n: int) str:
+    if n >= len(d.args):
+        return ""
+    return text_of(s, d.args[n].0, d.args[n].1)
+
+fn validators(s: Src, o: Options, decs: [Dec], parts: mut [str]):
+    if len(decs) == 0:
+        return
+    first = len(parts)
+    i = dec_named(decs, "IsIn")
+    if i >= 0 and arg(s, decs[i], 0) != "":
+        parts.push("enum: " + arg(s, decs[i], 0))
+        each = arg(s, decs[i], 1).replace(" ", "")
+        if o.bounds and each.contains("each:true"):
+            parts.push("isArray: true")
+    hex = "\"^#?([0-9A-Fa-f]{3}|[0-9A-Fa-f]{4}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$\"" if o.bounds else "\"^#?([0-9A-F]{3}|[0-9A-F]{4}|[0-9A-F]{6}|[0-9A-F]{8})$\""
+    number = "\"^(0[xXhH])?[0-9A-Fa-f]+$\"" if o.bounds else "\"^(0x|0h)?[0-9A-F]+$\""
+    # (name, property, its value: "" is the decorator's argument)
+    for r in [("Min", "minimum", ""), ("Max", "maximum", ""), ("MinLength", "minLength", ""), ("MaxLength", "maxLength", ""),
+              ("ArrayNotEmpty", "minItems", "1"), ("IsPositive", "minimum", "1"), ("IsNegative", "maximum", "-1"), ("ArrayUnique", "uniqueItems", "true"),
+              ("IsBase64", "format", "\"base64\""), ("IsCreditCard", "format", "\"credit-card\""), ("IsCurrency", "format", "\"currency\""),
+              ("IsEmail", "format", "\"email\""), ("IsJSON", "format", "\"json\""), ("IsUrl", "format", "\"uri\""), ("IsUUID", "format", "\"uuid\""),
+              ("IsMobilePhone", "format", "\"mobile-phone\""), ("IsAscii", "pattern", "\"^[\\\\x00-\\\\x7F]+$\""), ("IsHexColor", "pattern", hex),
+              ("IsHexadecimal", "pattern", number), ("ArrayMinSize", "minItems", ""), ("ArrayMaxSize", "maxItems", ""), ("IsDivisibleBy", "multipleOf", "")]:
+        i = dec_named(decs, r.0)
+        if not o.formats and not (r.0 in ["Min", "Max", "MinLength", "MaxLength", "IsPositive", "IsNegative"]):
+            continue
+        if i < 0 or (o.bounds and (r.0 == "IsPositive" or r.0 == "IsNegative")):
+            continue
+        v = r.2 if r.2 != "" else arg(s, decs[i], 0)
+        if r.0 in ["ArrayMinSize", "ArrayMaxSize", "IsDivisibleBy"] and not o.bounds and (v == "" or s.t.kind[decs[i].args[0].0] != ts.T_NUM):
+            continue                         # (only a number written there)
+        if v != "":
+            parts.push(r.1 + ": " + v)
+    i = dec_named(decs, "Contains")
+    if i >= 0 and o.formats and arg(s, decs[i], 0) != "":
+        v = arg(s, decs[i], 0)
+        parts.push("pattern: " + (json.encode(escape_pattern(ts.t_str(s.text, s.t, decs[i].args[0].0))) if o.bounds and (v.starts_with("\"") or v.starts_with("'")) else v))
+    if o.bounds:
+        for r in [("IsPositive", "minimum", "exclusiveMinimum"), ("IsNegative", "maximum", "exclusiveMaximum")]:
+            if dec_named(decs, r.0) < 0 or declares(s, decs, r.1):
+                continue
+            have = false
+            for k in first..len(parts):
+                have = have or parts[k].starts_with(r.1 + ":")
+            if not have:
+                parts.push(r.1 + ": 0")
+                parts.push(r.2 + ": true")
+    i = dec_named(decs, "Length")
+    if i >= 0 and arg(s, decs[i], 0) != "":
+        parts.push("minLength: " + arg(s, decs[i], 0))
+        if arg(s, decs[i], 1) != "":
+            parts.push("maxLength: " + arg(s, decs[i], 1))
+    i = dec_named(decs, "Matches")
+    if i >= 0:
+        v = arg(s, decs[i], 0)
+        if v.starts_with("/") and not o.bounds:
+            parts.push("pattern: " + json.encode(v))
+        elif v.starts_with("/"):
+            e = len(v) - 1
+            while e > 0 and v.byte(e) != 47:
+                e -= 1
+            parts.push("pattern: " + json.encode(v[1..e]))
+        elif v.starts_with("\"") or v.starts_with("'"):
+            parts.push("pattern: " + v)
+
+fn escape_pattern(text: str) str:
+    out = ""
+    for ch in text:
+        if "^$.*+?()[]{}|".contains(ch):
+            out += "\\"
+        out += ch
+    return out
+
+# Whether @ApiProperty({...}) may set this key itself.
+fn declares(s: Src, decs: [Dec], key: str) bool:
+    for n in ["ApiProperty", "ApiPropertyOptional", "ApiResponseProperty"]:
+        i = dec_named(decs, n)
+        if i < 0:
+            continue
+        if len(decs[i].args) == 0:
+            return false
+        a = decs[i].args[0].0
+        if tx(s, a) != "{":
+            return true
+        return has_key(s, a, key) or has_key(s, a, "...")
+    return false
+
+fn has_key(s: Src, open: int, key: str) bool:
+    for a in split_args(s, open):
+        x = tx(s, a.0)
+        if x == key or x == "\"" + key + "\"" or x == "'" + key + "'":
+            return true
+    return false
+
+# ---------------------------------------------------------------- comments
+
+struct Doc:
+    summary: str
+    remarks: str
+    deprecated: bool
+    examples: [str]
+    throws: [(str, str)]
+    params: {str: str}
+
+# The /** */ before the token `first`: of several, the last (older versions take the first).
+fn read_doc(s: Src, first: int, last: bool) Doc:
+    d = Doc("", "", false, [], [], {})
+    gap = s.text[(s.t.b[first - 1] if first > 0 else 0)..s.t.a[first]]
+    a = -1
+    k = 0
+    while true:                              # (the last one, skipping // and /* */)
+        n = gap[k..].find("/")
+        if n < 0:
+            break
+        k += n
+        if gap[k..].starts_with("//"):
+            e = gap[k..].find("\n")
+            if e < 0:
+                break
+            k += e
+            continue
+        e = gap[k..].find("*/")
+        if e < 0:
+            break
+        if (last or a < 0) and gap[k..].starts_with("/**") and not gap[k..].starts_with("/**/"):
+            a = k
+        k += e + 2
+    if a < 0:
+        return d
+    text = gap[a + 3..]
+    text = text[..text.find("*/")]
+    tag = ""
+    body: [str] = []
+    for raw in text.split("\n"):
+        line = raw.trim()
+        if line.starts_with("*"):
+            line = line[1..].trim()
+        while true:                          # (a tag needn't start its line)
+            n = tag_at(line)
+            if n < 0:
+                body.push(line)
+                break
+            body.push(line[..n].trim())
+            line = line[n..]
+            e = line.find(" ")
+            word = line if e < 0 else line[..e]
+            line = "" if e < 0 else line[e + 1..].trim()
+            if word in BLOCK_TAGS:
+                block(&d, tag, body)
+                tag = word
+                body = []
+    block(&d, tag, body)
+    return d
+
+const BLOCK_TAGS = ["@decorator", "@defaultValue", "@deprecated", "@example", "@param", "@privateRemarks", "@remarks", "@returns", "@see", "@throws", "@typeParam"]
+const PLAIN_TAGS = ["@alpha", "@beta", "@eventProperty", "@experimental", "@internal", "@override", "@packageDocumentation", "@public", "@readonly", "@sealed", "@virtual"]
+
+# Where TSDoc's next tag is in the line (-1: none): others are text.
+fn tag_at(line: str) int:
+    for i in 0..len(line):
+        if line.byte(i) != 64 or (i > 0 and line.byte(i - 1) != 32):
+            continue
+        e = i + 1
+        while e < len(line) and line.byte(e) != 32:
+            e += 1
+        if line[i..e] in BLOCK_TAGS or line[i..e] in PLAIN_TAGS:
+            return i
+    return -1
+
+fn block(d: mut Doc, tag: str, body: [str]):
+    text = "\n".join(body).trim()
+    if tag == "":
+        d.summary = text
+    elif tag == "@remarks":
+        d.remarks = text
+    elif tag == "@deprecated":
+        d.deprecated = true
+    elif tag == "@example":
+        d.examples.push(text.split("\n")[0].trim())
+    elif tag == "@throws":
+        flat_text = " ".join(body.filter(fn(x) x != ""))
+        a = flat_text.find("{")
+        e = flat_text.find("}")
+        if a >= 0 and e > a and flat_text[a + 1..e].to_int(-1) >= 0:
+            d.throws.push((flat_text[a + 1..e], flat_text[e + 1..].trim()))
+    elif tag == "@param":
+        one = " ".join(body.filter(fn(x) x != ""))
+        e = one.find(" ")
+        if e > 0:
+            rest = one[e + 1..].trim()
+            if rest.starts_with("-"):
+                rest = rest[1..].trim()
+            if rest != "":
+                d.params[one[..e]] = rest
+
+# An @example's text as a value: "" for one the plugin drops.
+fn example(v: str, t: Ty) str:
+    text = t.kind == T_PRIM and t.name == "string"
+    if not text:
+        for c in [v, v.replace("'", "\"")]:
+            match json.parse(c):
+                Ok(_):
+                    if c != "":
+                        return " ".join(c.split("\n"))
+                Err(_):
+                    pass
+        return json.encode(v.replace("'", "\""))
+    if len(v) > 1 and v.starts_with("\"") and v.ends_with("\"") and not v[1..len(v) - 1].contains("\""):
+        return v
+    q = v.replace("'", "\"")
+    if q.contains(" ") and not q.starts_with("\""):
+        return ""
+    return json.encode(q.replace("\"", ""))
+
+fn comment_parts(o: Options, d: Doc, t: Ty) [str]:
+    out: [str] = []
+    if d.summary != "":
+        out.push(o.dto_comment + ": " + json.encode(d.summary))
+    of = t
+    if t.kind == T_UNION:
+        real = t.kids.filter(fn(y) not is_nullish(y))
+        if len(real) == 1:
+            of = real[0]
+    ex = d.examples.map(fn(v) example(v, of)).filter(fn(v) v != "")
+    if len(ex) == 1:
+        out.push("example: " + ex[0])
+    elif len(ex) > 1:
+        out.push("examples: [" + ", ".join(ex) + "]")
+    if d.deprecated:
+        out.push("deprecated: true")
+    return out
+
+# ---------------------------------------------------------------- controllers
+
+const FAILURES = " BadRequest Unauthorized PaymentRequired Forbidden NotFound MethodNotAllowed NotAcceptable ProxyAuthenticationRequired RequestTimeout Conflict Gone LengthRequired PreconditionFailed PayloadTooLarge UriTooLong UnsupportedMediaType RequestedRangeNotSatisfiable ExpectationFailed Misdirected UnprocessableEntity Locked FailedDependency PreconditionRequired TooManyRequests InternalServerError NotImplemented BadGateway ServiceUnavailable GatewayTimeout HttpVersionNotSupported "
+
+fn routes(x: mut Out, pr: ts.Project, name_at: int, body: int):
+    s = x.s
+    owner = Ty(T_CLASS, tx(s, name_at), [], [], s.key)
+    tps = type_params(s, name_at)
+    for m in members(s, pr, body):
+        if not m.method or m.skip or len(m.decs) == 0:
+            continue
+        before: [str] = []
+        doc = Doc("", "", false, [], [], {})
+        if x.o.comments:
+            doc = read_doc(s, m.first, x.o.literals)
+            if not x.o.tags:
+                doc.remarks = ""
+                doc.throws = []
+            operation(&x, m, doc, &before)
+            for t in doc.throws:
+                before.push(f"@openapi.ApiResponse({{ status: {t.0}, description: {json.encode(t.1)} }})")
+        if x.o.params:
+            params(&x, pr, m, doc, &before)
+        if len(before) > 0:
+            x.edits.push(Edit(s.t.a[m.first], " ".join(before) + " "))
+        if x.o.explicit and has_response(s, m.decs):
+            continue
+        parts: [str] = []
+        if not x.o.skip_http_code:
+            parts.push("status: " + status(s, m.decs, x.o.redirect))
+        if not x.o.redirect or dec_named(m.decs, "Redirect") < 0:
+            t = awaited(&x.w, pr, returned(&x.w, pr, s, m, owner, tps, 0))
+            v = value_of(&x, pr, t, true, 0)
+            if v != "":
+                parts.push("type: " + v)
+        x.edits.push(Edit(s.t.b[m.decs[len(m.decs) - 1].end - 1], " @openapi.ApiResponse({" + ("" if len(parts) == 0 else " " + ", ".join(parts) + " ") + "})"))
+
+fn status(s: Src, decs: [Dec], redirect: bool) str:
+    i = dec_named(decs, "Redirect")
+    if i >= 0 and redirect:
+        v = arg(s, decs[i], 1)
+        return v if v != "" else "302"
+    i = dec_named(decs, "HttpCode")
+    if i >= 0 and arg(s, decs[i], 0) != "":
+        return arg(s, decs[i], 0)
+    return "201" if dec_named(decs, "Post") >= 0 else "200"
+
+# Whether a decorator says what a successful response is.
+fn has_response(s: Src, decs: [Dec]) bool:
+    for d in decs:
+        if d.name == "ApiResponse":
+            if len(d.args) == 0 or tx(s, d.args[0].0) != "{":
+                return true
+            v = ""
+            for a in split_args(s, d.args[0].0):
+                if tx(s, a.0) == "status" and tx(s, a.0 + 1) == ":":
+                    v = text_of(s, a.0 + 2, a.1)
+            if v.starts_with("HttpStatus."):
+                name = ""
+                for w in v[11..].split("_"):
+                    name += w[..1] + w[1..].lower()
+                if not FAILURES.contains(" " + name + " "):
+                    return true
+            elif v.starts_with("'") or v.starts_with("\""):
+                q = v[1..len(v) - 1]
+                if q == "1XX" or q == "2XX" or q == "3XX" or q == "default":
+                    return true
+            elif v.to_int(0) < 400:
+                return true
+        elif d.name.starts_with("Api") and d.name.ends_with("Response") and len(d.name) > 11:
+            if not FAILURES.contains(" " + d.name[3..len(d.name) - 8] + " "):
+                return true
+    return false
+
+fn operation(x: mut Out, m: Member, doc: Doc, before: mut [str]):
+    if doc.summary == "" and doc.remarks == "" and not doc.deprecated:
+        return
+    s = x.s
+    i = dec_named(m.decs, "ApiOperation")
+    open = -1                                # the options it has
+    if i >= 0 and len(m.decs[i].args) > 0:
+        open = m.decs[i].args[0].0
+        if tx(s, open) != "{":
+            return                           # (not written here: they win anyway)
+    has = fn(key: str) open >= 0 and has_key(s, open, key)
+    front: [str] = []
+    back: [str] = []
+    key = x.o.route_comment
+    if not has("description") and doc.remarks != "":
+        back.push("description: " + json.encode(doc.remarks))
+        if key == "description":
+            key = "summary"
+    if doc.summary != "" and not has(key):
+        front.push(key + ": " + json.encode(doc.summary))
+    if doc.deprecated and not has("deprecated"):
+        back.push("deprecated: true")
+    if open >= 0:
+        if len(front) + len(back) > 0:       # (what it says itself comes later, and wins)
+            for b in back:
+                front.push(b)
+            x.edits.push(Edit(s.t.b[open], " " + ", ".join(front) + ","))
+        return
+    for b in back:
+        front.push(b)
+    if i < 0:
+        before.push("@openapi.ApiOperation({ " + ", ".join(front) + " }" + ("" if doc.summary != "" else ", { overrideExisting: false }") + ")")
+    elif len(front) > 0:                     # @ApiOperation()
+        x.edits.push(Edit(s.t.a[m.decs[i].end - 1], "{ " + ", ".join(front) + " }"))
+
+# The names @ApiQuery / @ApiParam already describe; ok: false when one isn't written plainly.
+fn described(s: Src, decs: [Dec], name: str) ([str], bool):
+    out: [str] = []
+    for d in decs:
+        if d.name != name:
+            continue
+        if len(d.args) == 0 or tx(s, d.args[0].0) != "{":
+            return out, false
+        found = false
+        for a in split_args(s, d.args[0].0):
+            if tx(s, a.0) == "name" and s.t.kind[a.0 + 2] == ts.T_STR:
+                out.push(ts.t_str(s.text, s.t, a.0 + 2))
+                found = true
+        if not found:
+            return out, false
+    return out, true
+
+fn params(x: mut Out, pr: ts.Project, m: Member, doc: Doc, before: mut [str]):
+    s = x.s
+    for of in [("Query", "ApiQuery"), ("Param", "ApiParam")]:
+        done, ok = described(s, m.decs, of.1)
+        if not ok:
+            continue
+        for a in split_args(s, m.params):
+            decs, i = read_decs(s, pr, a.0)
+            d = dec_named(decs, of.0)
+            if d < 0 or len(decs[d].args) == 0 or s.t.kind[decs[d].args[0].0] != ts.T_STR or not is_name(s, i):
+                continue
+            name = ts.t_str(s.text, s.t, decs[d].args[0].0)
+            if name in done:
+                continue
+            optional = tx(s, i + 1) == "?"
+            t = unknown()
+            n = i + 2 if optional else i + 1
+            if tx(s, n) == ":":
+                c = Cur(n + 1, 0)
+                t = read_type(s, &c)
+                n = c.i
+            if tx(s, n) == "=" or (t.kind == T_UNION and len(t.kids.filter(fn(k) k.kind == T_PRIM and k.name == "undefined")) > 0):
+                optional = true
+            parts = ["name: " + json.encode(name)]
+            if of.0 == "Query" and optional:
+                parts.push("required: false")
+            if tx(s, i) in doc.params:
+                parts.push("description: " + json.encode(doc.params[tx(s, i)]))
+            if of.0 == "Param":
+                values = literals(resolve(&x.w, pr, t, 0))
+                if len(values) > 0:
+                    parts.push("enum: [" + ", ".join(values) + "]")
+            if len(parts) > 1:
+                before.push("@openapi." + of.1 + "({ " + ", ".join(parts) + " })")
+                done.push(name)

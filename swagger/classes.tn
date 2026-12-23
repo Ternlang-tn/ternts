@@ -1,0 +1,619 @@
+# Classes as the plugin needs them: their members, and what a method without a written return
+# type returns, for the shapes controllers have: `return this.service.find(id)`, `new Dto()`,
+# `await` of either, a local variable, a literal. Anything else is T_NONE (not known).
+import ts
+
+struct Dec:                 # @name(args)
+    name: str               # as its module exports it
+    args: [(int, int)]      # tokens [a, b)
+    at: int
+    end: int
+
+struct Member:
+    name: str
+    decs: [Dec]
+    opt: bool
+    is_static: bool
+    method: bool
+    skip: bool              # an accessor, a constructor, #private or a computed name
+    ty: [Ty]                # the property's type or the method's return type, when written
+    params: int             # a method's "("
+    body: int               # ... and "{" (-1: none)
+    init_a: int             # a property's initializer: tokens [a, b)
+    init_b: int
+    first: int              # its first token
+
+fn exported_name(pr: ts.Project, key: str, name: str) str:
+    if key in pr.files:
+        v = pr.files[key].imp.get(name, "")
+        cut = v.find("\x01")
+        if cut >= 0 and v[cut + 1..] != "*" and v[cut + 1..] != "default":
+            return v[cut + 1..]
+    return name
+
+fn split_args(s: Src, open: int) [(int, int)]:
+    out: [(int, int)] = []
+    e = s.t.mate[open]
+    a = open + 1
+    k = a
+    while k < e:
+        if tx(s, k) == ",":
+            out.push((a, k))
+            a = k + 1
+            k += 1
+        else:
+            k = after(s, k)
+    if a < e:
+        out.push((a, e))
+    return out
+
+fn read_decs(s: Src, pr: ts.Project, at: int) ([Dec], int):
+    out: [Dec] = []
+    i = at
+    while tx(s, i) == "@":
+        d = Dec("", [], i, i)
+        i += 1
+        if tx(s, i) == "(":
+            i = after(s, i)
+        else:
+            d.name = exported_name(pr, s.key, tx(s, i))
+            i += 1
+            while tx(s, i) == ".":
+                d.name = tx(s, i + 1)
+                i += 2
+            if tx(s, i) == "<":
+                c = Cur(i, 0)
+                type_args(s, &c)
+                i = c.i
+            if tx(s, i) == "(" :
+                d.args = split_args(s, i)
+                i = after(s, i)
+        d.end = i
+        out.push(d)
+    return out, i
+
+# The end of the expression at i: a ";" or ",", the end of the group it's in, or a line that
+# starts something new.
+fn expr_end(s: Src, i: int, stop: int) int:
+    k = i
+    while k < stop:
+        x = tx(s, k)
+        if x == ";" or x == ",":
+            return k
+        if k > i and new_line(s, k) and starts_new(s, k):
+            return k
+        k = after(s, k)
+    return stop
+
+fn starts_new(s: Src, k: int) bool:
+    x = tx(s, k)
+    if not (s.t.kind[k] == ts.T_NAME or s.t.kind[k] == ts.T_STR or s.t.kind[k] == ts.T_NUM or x == "@" or x == "#" or x == "}"):
+        return false
+    if x == "as" or x == "instanceof" or x == "in" or x == "satisfies":
+        return false
+    if s.t.kind[k - 1] != ts.T_OP:
+        return not (tx(s, k - 1) == "new" or tx(s, k - 1) == "await" or tx(s, k - 1) == "typeof")
+    p = tx(s, k - 1)
+    return p == ")" or p == "]" or p == "}" or p == "!" or p == "++" or p == "--"
+
+fn class_body(s: Src, name_at: int) int:    # the "{" of the class or interface named there (-1)
+    i = name_at + 1
+    angle = 0
+    while i < len(s.t.kind):
+        x = tx(s, i)
+        if x == "<":
+            angle += 1
+        elif x.starts_with(">") and x != ">=":
+            angle -= len(x)
+        elif x == "{" and angle <= 0:
+            return i
+        i = i + 1 if angle > 0 and x != "(" else after(s, i)
+    return -1
+
+fn members(s: Src, pr: ts.Project, body: int) [Member]:
+    out: [Member] = []
+    end = s.t.mate[body]
+    i = body + 1
+    while i < end:
+        if tx(s, i) == ";":
+            i += 1
+            continue
+        first = i
+        m = Member("", [], false, false, false, false, [], -1, -1, -1, -1, first)
+        m.decs, i = read_decs(s, pr, i)
+        while is_name(s, i):
+            x = tx(s, i)
+            n = tx(s, i + 1)
+            if n == "(" or n == ":" or n == ";" or n == "=" or n == "?" or n == "!" or n == "<" or n == "}" or n == "" or (n == "{" and x != "static"):
+                break
+            if not (x == "public" or x == "private" or x == "protected" or x == "static" or x == "readonly" or x == "override" or x == "abstract" or x == "declare" or x == "accessor" or x == "async" or x == "get" or x == "set"):
+                break
+            if x == "static":
+                m.is_static = true
+            if x == "get" or x == "set":
+                m.skip = true
+            i += 1
+        if tx(s, i) == "*":
+            i += 1
+        if tx(s, i) == "{":                                    # static { ... }
+            i = after(s, i)
+            continue
+        if tx(s, i) == "[":
+            m.skip = true
+            i = after(s, i)
+        else:
+            if tx(s, i) == "#" or tx(s, i).starts_with("#"):
+                m.skip = true
+                if tx(s, i) == "#":
+                    i += 1
+            m.name = tx(s, i)
+            i += 1
+        if tx(s, i) == "?":
+            m.opt = true
+            i += 1
+        elif tx(s, i) == "!":
+            i += 1
+        if tx(s, i) == "<":
+            c = Cur(i, 0)
+            type_args_decl(s, &c)
+            i = c.i
+        if tx(s, i) == "(":
+            m.method = true
+            m.params = i
+            if m.name == "constructor":
+                m.skip = true
+            i = after(s, i)
+        if tx(s, i) == ":":
+            c = Cur(i + 1, 0)
+            m.ty = [read_type(s, &c)]
+            i = max(c.i, i + 1)
+        if m.method:
+            if tx(s, i) == "{":
+                m.body = i
+                i = after(s, i)
+        elif tx(s, i) == "=":
+            m.init_a = i + 1
+            m.init_b = expr_end(s, i + 1, end)
+            i = m.init_b
+        if i <= first:
+            i = after(s, first)
+        out.push(m)
+    return out
+
+fn type_args_decl(s: Src, c: mut Cur):      # <T extends X = Y>, skipped
+    depth = 0
+    while c.i < len(s.t.kind):
+        x = tx(s, c.i)
+        if x == "<":
+            depth += 1
+        elif x.starts_with(">") and x != ">=":
+            depth -= len(x)
+        c.i += 1
+        if depth <= 0:
+            return
+
+# ---------------------------------------------------------------- what expressions are
+
+struct Env:
+    this: Ty
+    vars: {str: Ty}
+
+fn unknown() Ty:
+    return ty(T_NONE, "")
+
+fn awaited(w: mut World, pr: ts.Project, t: Ty) Ty:
+    r = t
+    while r.kind == T_PROMISE:
+        r = resolve(&w, pr, r.kids[0], 0)
+    return r
+
+# The type of a member of a class or interface (called: what the method returns).
+fn member(w: mut World, pr: ts.Project, owner: Ty, name: str, called: bool, depth: int) Ty:
+    if depth > 8 or not (owner.kind == T_CLASS or owner.kind == T_IFACE):
+        return unknown()
+    s = source(&w, owner.key)
+    d = declared(&w, owner.key, owner.name)
+    if d.kind == T_NONE:
+        return unknown()
+    tps = type_params(s, d.at)
+    body = class_body(s, d.at)
+    if body < 0:
+        return unknown()
+    if owner.kind == T_IFACE:
+        c = Cur(body, 0)
+        lit = read_literal(s, &c)
+        for m in lit.mem:
+            if m.name == name and len(m.ty) > 0:
+                return member_type(&w, pr, owner, tps, m.ty[0], called)
+    else:
+        for m in members(s, pr, body):
+            if m.name == "constructor" and not called:
+                for a in split_args(s, m.params):              # constructor(private x: X)
+                    _, i = read_decs(s, pr, a.0)
+                    prop = false
+                    while tx(s, i) == "private" or tx(s, i) == "public" or tx(s, i) == "protected" or tx(s, i) == "readonly":
+                        prop = true
+                        i += 1
+                    if prop and tx(s, i) == name:
+                        i += 1
+                        if tx(s, i) == "?":
+                            i += 1
+                        if tx(s, i) == ":":
+                            c = Cur(i + 1, 0)
+                            return resolve(&w, pr, bind(read_type(s, &c), tps, owner.kids), 0)
+            if m.name != name or m.skip and name != "constructor":
+                continue
+            if not m.method:
+                if len(m.ty) > 0:
+                    return member_type(&w, pr, owner, tps, m.ty[0], called)
+                if m.init_a >= 0 and not called:
+                    return widen(infer(&w, pr, s, m.init_a, m.init_b, Env(owner, {}), depth + 1))
+                return unknown()
+            if not called:
+                return unknown()
+            return returned(&w, pr, s, m, owner, tps, depth + 1)
+    # inherited
+    i = d.at + 1
+    while i < body:
+        if tx(s, i) == "extends":
+            c = Cur(i + 1, 0)
+            while c.i < body:
+                up = resolve(&w, pr, bind(read_type(s, &c), tps, owner.kids), 0)
+                r = member(&w, pr, up, name, called, depth + 1)
+                if r.kind != T_NONE:
+                    return r
+                if tx(s, c.i) != ",":
+                    break
+                c.i += 1
+            break
+        i += 1
+    return unknown()
+
+fn member_type(w: mut World, pr: ts.Project, owner: Ty, tps: [str], t: Ty, called: bool) Ty:
+    r = t
+    if called:
+        if t.kind != T_FN or len(t.kids) == 0:
+            return unknown()
+        r = t.kids[0]
+    if r.kind == T_REF and r.name == "this":
+        return owner
+    return resolve(&w, pr, bind(r, tps, owner.kids), 0)
+
+# What method m of `owner` returns: as written, or worked out from its body.
+fn returned(w: mut World, pr: ts.Project, s: Src, m: Member, owner: Ty, tps: [str], depth: int) Ty:
+    if len(m.ty) > 0:
+        if m.ty[0].kind == T_REF and m.ty[0].name == "this":
+            return owner
+        own: [str] = []                                        # its own type parameters aren't known
+        k = m.params - 1
+        if tx(s, k).starts_with(">"):
+            while k > m.first and tx(s, k) != m.name:
+                k -= 1
+            own = type_params(s, k)
+        return resolve(&w, pr, bind(bind(m.ty[0], own, []), tps, owner.kids), 0)
+    id = owner.key + "#" + owner.name + "." + m.name
+    if m.body < 0 or depth > 8 or id in w.busy:
+        return unknown()
+    w.busy[id] = true
+    env = Env(owner, {})
+    for a in split_args(s, m.params):
+        _, i = read_decs(s, pr, a.0)
+        if is_name(s, i):
+            n = i + 1
+            if tx(s, n) == "?":
+                n += 1
+            if tx(s, n) == ":":
+                c = Cur(n + 1, 0)
+                env.vars[tx(s, i)] = resolve(&w, pr, bind(read_type(s, &c), tps, owner.kids), 0)
+    r = returns(&w, pr, s, m.body, &env, depth)
+    w.busy.remove(id)
+    return r
+
+# What calling the function `f` with the arguments of the "(" at `open` in s returns. Of several
+# overloads, the first that the arguments fit.
+fn call(w: mut World, pr: ts.Project, f: Found, s: Src, open: int, env: Env, depth: int) Ty:
+    if depth > 24:
+        return unknown()
+    args: [Ty] = []
+    for a in split_args(s, open):
+        args.push(infer(&w, pr, s, a.0, a.1, env, depth + 1))
+    d = source(&w, f.key)
+    for i in f.at..len(d.t.kind):
+        if tx(d, i - 1) != "function" and not (tx(d, i - 1) == "*" and tx(d, i - 2) == "function") or tx(d, i) != f.name:
+            continue
+        tps = type_params(d, i)
+        bound = [unknown()] * len(tps)
+        c = Cur(i + 1, 0)
+        if tx(d, c.i) == "<":
+            type_args_decl(d, &c)
+        if tx(d, c.i) != "(":
+            continue
+        params = split_args(d, c.i)
+        fits = len(args) <= len(params)
+        inner = Env(unknown(), {})
+        for n, p in params:
+            if not fits:
+                break
+            k = p.0 + (2 if tx(d, p.0) == "..." else 1)
+            must = true
+            if tx(d, k) == "?":
+                must = false
+                k += 1
+            for q in k..p.1:
+                if tx(d, q) == "=":
+                    must = false
+            if n >= len(args):
+                fits = not must
+                continue
+            if tx(d, k) != ":":
+                continue
+            pc = Cur(k + 1, 0)
+            t = read_type(d, &pc)
+            r = args[n]
+            if tx(d, p.0) == "..." and (t.kind == T_TUPLE or t.kind == T_REF):
+                fits = false
+            elif t.kind == T_PRIM and r.kind != T_NONE and t.name != "any" and t.name != "unknown" and widen(r) != t:
+                fits = false
+            elif t.kind == T_REF and not (t.name in tps) and widen(r).kind == T_PRIM and resolve(&w, pr, t, 0).kind in [T_IFACE, T_CLASS, T_OBJECT]:
+                fits = false
+            elif t.kind == T_REF and t.name in tps:
+                bind_to(tps, &bound, t.name, r)
+            elif t.kind == T_ARRAY:
+                if r.kind == T_NONE:
+                    if t.kids[0].kind == T_REF and t.kids[0].name in tps:
+                        return unknown()
+                elif r.kind != T_ARRAY:
+                    fits = false
+                elif t.kids[0].kind == T_REF:
+                    bind_to(tps, &bound, t.kids[0].name, r.kids[0])
+            elif r.kind == T_CTOR and t.kind == T_REF and len(t.kids) > 0:      # ClassConstructor<T>
+                bind_to(tps, &bound, t.kids[0].name, r.kids[0])
+            if is_name(d, p.0):
+                inner.vars[tx(d, p.0)] = resolve(&w, pr, bind(t, tps, bound), 0)
+        if not fits:
+            continue
+        after_params = after(d, c.i)
+        if tx(d, after_params) == ":":
+            rc = Cur(after_params + 1, 0)
+            return resolve(&w, pr, bind(read_type(d, &rc), tps, bound), 0)
+        id = f.key + "#" + f.name
+        if tx(d, after_params) != "{" or id in w.busy or depth > 16:
+            return unknown()
+        w.busy[id] = true
+        r = returns(&w, pr, d, after_params, &inner, depth + 1)
+        w.busy.remove(id)
+        if tx(d, i - 2) == "async":
+            return Ty(T_PROMISE, "", [r], [], "")
+        return r
+    return unknown()
+
+fn bind_to(names: [str], bound: mut [Ty], name: str, t: Ty):
+    for i in 0..len(names):
+        if names[i] == name and bound[i].kind == T_NONE:
+            bound[i] = widen(t)
+
+fn joined(w: World, parts: [Ty]) Ty:       # A | B, where null isn't counted without strictNullChecks
+    real = parts.filter(fn(x) not is_nullish(x))
+    return flat(T_UNION, real if len(real) > 0 and not w.strict else parts)
+
+fn widen(t: Ty) Ty:                         # "a" as a string
+    if t.kind == T_STR:
+        return ty(T_PRIM, "string")
+    if t.kind == T_NUM:
+        return ty(T_PRIM, "number")
+    if t.kind == T_BOOL:
+        return ty(T_PRIM, "boolean")
+    return t
+
+fn returns(w: mut World, pr: ts.Project, s: Src, body: int, env: mut Env, depth: int) Ty:
+    end = s.t.mate[body]
+    found: [Ty] = []
+    k = body + 1
+    while k < end:
+        x = tx(s, k)
+        if x == "=>" and tx(s, k + 1) == "{":
+            k = after(s, k + 1)                                # another function's returns
+            continue
+        if x == "{" and tx(s, k - 1) == ")" and is_name(s, s.t.mate[k - 1] - 1):
+            f = tx(s, s.t.mate[k - 1] - 1)
+            if not (f == "if" or f == "for" or f == "while" or f == "switch" or f == "catch" or f == "with" or f == "await"):
+                k = after(s, k)                                # function f() {, a method
+                continue
+        if (x == "const" or x == "let" or x == "var") and is_name(s, k + 1):
+            name = tx(s, k + 1)
+            n = k + 2
+            t = unknown()
+            if tx(s, n) == ":":
+                c = Cur(n + 1, 0)
+                t = resolve(&w, pr, read_type(s, &c), 0)
+                n = c.i
+            if tx(s, n) == "=":
+                e = expr_end(s, n + 1, end)
+                if t.kind == T_NONE and tx(s, k + 2) != ":":
+                    t = infer(&w, pr, s, n + 1, e, env, depth + 1)
+                    if x != "const":
+                        t = widen(t)
+            env.vars[name] = t
+            k = n
+            continue
+        if x == "return" and tx(s, k - 1) != ".":
+            if tx(s, k + 1) == ";" or tx(s, k + 1) == "}" or new_line(s, k + 1):
+                k += 1
+                continue
+            e = expr_end(s, k + 1, end)
+            t = infer(&w, pr, s, k + 1, e, env, depth + 1)
+            if t.kind == T_NONE or t.kind == T_CTOR:
+                return unknown()
+            found.push(awaited(&w, pr, t))
+            k = k + 1
+            continue
+        k += 1
+    if len(found) == 0:
+        return ty(T_PRIM, "void")
+    return widen(joined(w, found))
+
+# The type of the expression in tokens [a, b).
+fn infer(w: mut World, pr: ts.Project, s: Src, a: int, b: int, env: Env, depth: int) Ty:
+    if depth > 24 or a >= b:
+        return unknown()
+    # operators outside any group decide first
+    k = a
+    question = -1
+    while k < b:
+        x = tx(s, k)
+        if x == "as" and k > a:
+            c = Cur(k + 1, 0)
+            if tx(s, k + 1) == "const":
+                return infer(&w, pr, s, a, k, env, depth + 1)
+            return resolve(&w, pr, read_type(s, &c), 0)
+        if x == "=>":
+            return ty(T_FN, "")
+        if x == "?" and question < 0:
+            question = k
+        elif x == ":" and question >= 0:
+            yes = infer(&w, pr, s, question + 1, k, env, depth + 1)
+            no = infer(&w, pr, s, k + 1, b, env, depth + 1)
+            if yes.kind == T_NONE or no.kind == T_NONE:
+                return unknown()
+            return joined(w, [yes, no])
+        k = after(s, k)
+    if question >= 0:
+        return unknown()
+    compares = tx(s, a) == "!"
+    k = a
+    while k < b:
+        x = tx(s, k)
+        if x == "&&" or x == "||" or x == "??" or x == "+" or x == "=" or x == ",":
+            return unknown()
+        if x == "===" or x == "!==" or x == "==" or x == "!=" or x == ">=" or x == "<=" or x == "instanceof" or x == "in":
+            compares = true
+        k = after(s, k)
+    if compares:
+        return ty(T_PRIM, "boolean")
+    i = a
+    x = tx(s, i)
+    if x == "await":
+        return awaited(&w, pr, infer(&w, pr, s, a + 1, b, env, depth + 1))
+    t = unknown()
+    is_class = false                                           # the class itself: its statics
+    if s.t.kind[i] == ts.T_STR or s.t.kind[i] == ts.T_TPL or s.t.kind[i] == ts.T_TPL_HEAD:
+        t = ty(T_STR, x) if s.t.kind[i] == ts.T_STR else ty(T_PRIM, "string")
+        i = after(s, i)
+    elif s.t.kind[i] == ts.T_NUM:
+        t = ty(T_NUM, x)
+        i += 1
+    elif x == "true" or x == "false":
+        t = ty(T_BOOL, x)
+        i += 1
+    elif x == "null" or x == "undefined":
+        t = ty(T_PRIM, x)
+        i += 1
+    elif x == "this":
+        t = env.this
+        i += 1
+    elif x == "(":
+        t = infer(&w, pr, s, i + 1, s.t.mate[i], env, depth + 1)
+        i = after(s, i)
+    elif x == "[":
+        t = Ty(T_ARRAY, "", [unknown()], [], "")
+        if s.t.mate[i] > i + 1 and tx(s, i + 1) != "...":
+            t.kids[0] = widen(infer(&w, pr, s, i + 1, split_args(s, i)[0].1, env, depth + 1))
+        i = after(s, i)
+    elif x == "{":                                             # its shape: the names in it
+        names: [str] = []
+        for p in split_args(s, i):
+            if tx(s, p.0) == "...":
+                return unknown()
+            names.push(tx(s, p.0))
+        t = ty(T_LIT, ",".join(names.sorted()))
+        i = after(s, i)
+    elif x == "new" and is_name(s, i + 1):
+        c = Cur(i + 1, 0)
+        t = resolve(&w, pr, read_type(s, &c), 0)
+        i = c.i
+        if tx(s, i) == "(":
+            i = after(s, i)
+    elif is_name(s, i):
+        i += 1
+        if x in env.vars:
+            t = env.vars[x]
+        else:
+            d = find(&w, pr, s.key, x, 0)
+            if d.kind == T_CLASS:
+                t = Ty(T_CLASS, d.name, [], [], d.key)
+                is_class = true
+            elif d.kind == T_FN:
+                if i < b and tx(s, i) == "<":
+                    c = Cur(i, 0)
+                    type_args(s, &c)
+                    i = c.i
+                if i >= b or tx(s, i) != "(":
+                    return unknown()
+                t = call(&w, pr, d, s, i, env, depth + 1)
+                i = after(s, i)
+            elif d.kind == T_ENUM and i + 2 == b and tx(s, i) == ".":
+                return Ty(T_ENUM, d.name, [], [], d.key)
+    while i < b:
+        if t.kind == T_NONE:
+            return t
+        x = tx(s, i)
+        if x == "!":
+            if t.kind == T_UNION:
+                t = flat(T_UNION, t.kids.filter(fn(x) not is_nullish(x)))
+            i += 1
+            is_class = false
+            continue
+        if x == "[" and t.kind == T_ARRAY:
+            t = t.kids[0]
+            i = after(s, i)
+            continue
+        if (x != "." and x != "?.") or not is_name(s, i + 1):
+            return unknown()
+        name = tx(s, i + 1)
+        i += 2
+        if i < b and tx(s, i) == "<":
+            c = Cur(i, 0)
+            type_args(s, &c)
+            i = c.i
+        called = i < b and tx(s, i) == "("
+        if t.kind == T_ARRAY:
+            t = array_member(&w, pr, s, t, name, called, i, env, depth)
+        else:
+            if t.kind == T_UNION and x == "?.":
+                return unknown()
+            t = member(&w, pr, t, name, called, depth + 1)
+        if called:
+            i = after(s, i)
+        is_class = false
+    if is_class:
+        return Ty(T_CTOR, "", [t], [], "")
+    return t
+
+fn array_member(w: mut World, pr: ts.Project, s: Src, t: Ty, name: str, called: bool, open: int, env: Env, depth: int) Ty:
+    if name == "length":
+        return ty(T_PRIM, "number")
+    if not called:
+        return unknown()
+    if name == "filter" or name == "slice" or name == "sort" or name == "reverse":
+        return t
+    if name == "join":
+        return ty(T_PRIM, "string")
+    if name == "map":                                          # xs.map((x) => EXPRESSION)
+        i = open + 1
+        p = tx(s, i)
+        if p == "(" and s.t.mate[i] == i + 2:
+            p = tx(s, i + 1)
+            i = after(s, i)
+        else:
+            i += 1
+        if tx(s, i) == "=>":
+            e = env
+            e.vars[p] = t.kids[0]
+            r = unknown()
+            if tx(s, i + 1) == "{":
+                r = returns(&w, pr, s, i + 1, &e, depth + 1)
+            else:
+                r = widen(infer(&w, pr, s, i + 1, split_args(s, open)[0].1, e, depth + 1))
+            if r.kind != T_NONE:
+                return Ty(T_ARRAY, "", [r], [], "")
+    return unknown()

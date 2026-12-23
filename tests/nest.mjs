@@ -60,7 +60,65 @@ export async function runNest({ bin }) {
   {
     const d = project('plugins', { 'nest-cli.json': JSON.stringify({ compilerOptions: { plugins: ['@nestjs/swagger', { name: '@nestjs/graphql', options: {} }] } }) });
     const r = run(bin, ['build'], { cwd: d });
-    res.check('compiler plugins: a warning names them', r.status === 0 && /@nestjs\/swagger, @nestjs\/graphql/.test(r.stderr), () => r.stderr);
+    res.check('compiler plugins: a warning names the one ternts doesn\'t have', r.status === 0 && /\(@nestjs\/graphql\)/.test(r.stderr), () => r.stderr);
+  }
+  // @nestjs/swagger's plugin: the fixture's classes are run, and what they say is what they said
+  // compiled with the real plugin of each version (tests/swagger; how: swagger/README.md)
+  const SW = path.join(import.meta.dirname, 'swagger');
+  const installed = (v) => ({
+    'visitors/model-class.visitor.js': 'decoratorsProperties' + (v > 11 ? ' getStringLiteralUnionValues exclusiveMinimum' : ''),
+    'visitors/controller-class.visitor.js': 'remarks' + (v > 11 ? ' hasExplicitApiResponseDecorator createApiQueryDecorators Redirect' : ''),
+    'merge-options.js': "controllerKeyOfComment: 'summary'",
+  });
+  const swagger = (name, v, options, files) => {
+    const d = path.join(tmp, name);
+    const all = { 'nest-cli.json': JSON.stringify({ compilerOptions: { plugins: [{ name: '@nestjs/swagger', options }] } }), ...files };
+    for (const [f, t] of Object.entries(installed(v))) all[`node_modules/@nestjs/swagger/dist/plugin/${f}`] = t;
+    for (const [f, text] of Object.entries(all)) { fs.mkdirSync(path.dirname(path.join(d, f)), { recursive: true }); fs.writeFileSync(path.join(d, f), text); }
+    return d;
+  };
+  for (const [v, want, strict] of [[12, '12.2-strict', true], [11, '11.2-strict', true], [11, '11.1-loose', false]]) {
+    const d = swagger('swagger-' + want, v, { introspectComments: true }, { 'tsconfig.json': ts({ rootDir: 'src', paths: {}, strictNullChecks: strict }) });
+    fs.cpSync(path.join(SW, 'src'), path.join(d, 'src'), { recursive: true });
+    const r = run(bin, ['build'], { cwd: d });
+    const got = run(process.execPath, [path.join(SW, 'dump.cjs'), 'dist'], { cwd: d });
+    let why = r.stderr + got.stderr;
+    try {
+      const a = JSON.parse(fs.readFileSync(path.join(SW, `expected-${want}.json`), 'utf8')), b = JSON.parse(got.stdout);
+      if (v < 12) { delete b.models.ADto.idx; delete b.models.B.f; } // (11.x leaves these two out by mistake)
+      for (const m of new Set([...Object.keys(a.models), ...Object.keys(b.models)])) for (const p of new Set([...Object.keys(a.models[m] ?? {}), ...Object.keys(b.models[m] ?? {})])) if (JSON.stringify(a.models[m]?.[p]) !== JSON.stringify(b.models[m]?.[p])) why += `${m}.${p}: ${JSON.stringify(a.models[m]?.[p])} -> ${JSON.stringify(b.models[m]?.[p])}\n`;
+      if (Object.keys(a.models).join() !== Object.keys(b.models).join()) why += 'classes: ' + Object.keys(b.models);
+      for (const x of a.routes) if (!b.routes.includes(x)) why += `missing ${x}\n`;
+      for (const x of b.routes) if (!a.routes.includes(x)) why += `extra ${x}\n`;
+    } catch (e) { why += e; }
+    res.check(`@nestjs/swagger's plugin, ${want}: the same metadata`, why === '', () => why.slice(0, 2000));
+  }
+  {
+    const d = swagger('swagger-esm', 12, {}, {
+      'package.json': '{"type":"module"}', 'tsconfig.json': ts({ rootDir: 'src', module: 'nodenext', moduleResolution: 'nodenext', paths: {} }),
+      'node_modules/@nestjs/swagger/package.json': '{"name":"@nestjs/swagger","main":"index.js"}', 'node_modules/@nestjs/swagger/index.js': '',
+      'src/kinds.ts': "export type Mode = 'on' | 'off';\nexport class Point { x: number }\n",
+      'src/a.dto.ts': "import type { Mode, Point } from './kinds.js';\nexport class A { mode: Mode; at: Point[] }\n",
+      'src/app.ts': "import { A } from './a.dto.js';\nconst m = (A as any)._OPENAPI_METADATA_FACTORY();\nconsole.log(JSON.stringify(m.mode.enum), m.at.type()[0].name);\n",
+    });
+    const go = () => run(bin, ['build'], { cwd: d }).stderr + node(d, 'dist/app.js').stdout.trim() + node(d, 'dist/app.js').stderr;
+    const first = go();
+    res.check('... in ES modules', first.endsWith('["on","off"] Point'), () => first);
+    const at = () => fs.statSync(path.join(d, 'dist/a.dto.js')).mtimeMs;
+    const t = at();
+    await sleep(20);
+    go();
+    res.check('... a file whose metadata is the same isn\'t written again', at() === t);
+    fs.writeFileSync(path.join(d, 'src/kinds.ts'), "export type Mode = 'on' | 'idle';\nexport class Point { x: number }\n");
+    const second = go();
+    res.check('... a type changed in another file reaches it', second.endsWith('["on","idle"] Point'), () => second);
+    const p = spawn(bin, ['build', '--watch'], { cwd: d });
+    await sleep(700);
+    fs.writeFileSync(path.join(d, 'src/kinds.ts'), "export type Mode = 'on' | 'watched';\nexport class Point { x: number }\n");
+    let ok = false;
+    for (let k = 0; k < 100 && !ok; k++) { await sleep(50); ok = fs.readFileSync(path.join(d, 'dist/a.dto.js'), 'utf8').includes('watched'); }
+    p.kill();
+    res.check('... and while watching', ok);
   }
   {
     const d = project('plain', {});

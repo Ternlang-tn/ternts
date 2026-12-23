@@ -39,9 +39,12 @@ npx ternts dev --warm     # build, run, and restart on save
 
 In a project with a `nest-cli.json`, `ternts build` and `ternts dev` stand in for `nest build` and
 `nest start --watch`: `tsconfig.build.json` and `entryFile` are used, imports through tsconfig
-`paths` and `baseUrl` are made relative, and assets are copied. Types aren't checked (run `tsc
---noEmit` for that), and the CLI's compiler plugins (`@nestjs/swagger`, `@nestjs/graphql`) aren't
-run: the build warns when a project lists them. Monorepo `projects` aren't read yet.
+`paths` and `baseUrl` are made relative, and assets are copied. The `@nestjs/swagger` compiler
+plugin is built in, with its options, and follows the rules of the version installed (checked
+against 11.1, 11.2 and 12.2). An unwritten return type it can't follow, such as a Prisma query's,
+is left out of the API docs: write it on the method, or in `@ApiOkResponse`. Types aren't checked
+(run `tsc --noEmit` for that). The `@nestjs/graphql` plugin isn't run (the build warns when a
+project lists it), and monorepo `projects` aren't read yet.
 
 ### Dev server (new)
 

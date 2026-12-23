@@ -1,0 +1,936 @@
+{
+ "models": {
+  "Empty": {},
+  "ADto": {
+   "id": {
+    "required": true,
+    "type": {
+     "type": "Number"
+    }
+   },
+   "name": {
+    "required": true,
+    "type": {
+     "type": "String"
+    },
+    "default": "x"
+   },
+   "maybe": {
+    "required": false,
+    "type": {
+     "type": "String"
+    }
+   },
+   "nul": {
+    "required": true,
+    "type": {
+     "type": "String"
+    },
+    "nullable": true
+   },
+   "und": {
+    "required": true,
+    "type": {
+     "type": "String"
+    }
+   },
+   "both": {
+    "required": true,
+    "type": {
+     "type": "String"
+    },
+    "nullable": true
+   },
+   "flag": {
+    "required": true,
+    "type": {
+     "type": "Boolean"
+    }
+   },
+   "optFlag": {
+    "required": false,
+    "type": {
+     "type": "Boolean"
+    }
+   },
+   "nullFlag": {
+    "required": true,
+    "type": {
+     "type": "Boolean"
+    },
+    "nullable": true
+   },
+   "big": {
+    "required": true,
+    "type": {
+     "type": "BigInt"
+    }
+   },
+   "when": {
+    "required": true,
+    "type": {
+     "type": "Date"
+    }
+   },
+   "optWhen": {
+    "required": false,
+    "type": {
+     "type": "Date"
+    }
+   },
+   "any": {
+    "required": true,
+    "type": {
+     "type": "Object"
+    }
+   },
+   "unk": {
+    "required": true,
+    "type": {
+     "type": "Object"
+    }
+   },
+   "obj": {
+    "required": true,
+    "type": {
+     "type": "Object"
+    }
+   },
+   "none": {
+    "required": true,
+    "type": {
+     "type": "Object"
+    }
+   },
+   "inferred": {
+    "required": true,
+    "type": {
+     "type": "Object"
+    },
+    "default": 5
+   },
+   "inferredText": {
+    "required": true,
+    "type": {
+     "type": "Object"
+    },
+    "default": "abc"
+   },
+   "inferredList": {
+    "required": true,
+    "type": {
+     "type": "Object"
+    },
+    "default": [
+     1,
+     2
+    ]
+   },
+   "inferredBool": {
+    "required": true,
+    "type": {
+     "type": "Object"
+    },
+    "default": true
+   },
+   "inferredNeg": {
+    "required": true,
+    "type": {
+     "type": "Object"
+    },
+    "default": -1
+   },
+   "arr": {
+    "required": true,
+    "type": {
+     "type": [
+      "String"
+     ]
+    }
+   },
+   "arr2": {
+    "required": true,
+    "type": {
+     "type": [
+      "Number"
+     ]
+    }
+   },
+   "arr3": {
+    "required": true,
+    "type": {
+     "type": [
+      [
+       "String"
+      ]
+     ]
+    }
+   },
+   "ro": {
+    "required": true,
+    "type": {
+     "type": [
+      "String"
+     ]
+    }
+   },
+   "tuple": {
+    "required": true,
+    "type": {
+     "type": [
+      "Object"
+     ]
+    }
+   },
+   "color": {
+    "required": true,
+    "enum": {
+     "Red": "red",
+     "Blue": "blue"
+    }
+   },
+   "colorOpt": {
+    "required": false,
+    "enum": {
+     "Red": "red",
+     "Blue": "blue"
+    }
+   },
+   "colorNull": {
+    "required": true,
+    "nullable": true,
+    "enum": {
+     "Red": "red",
+     "Blue": "blue"
+    }
+   },
+   "colors": {
+    "required": true,
+    "enum": {
+     "Red": "red",
+     "Blue": "blue"
+    },
+    "isArray": true
+   },
+   "colorsOpt": {
+    "required": false,
+    "enum": {
+     "Red": "red",
+     "Blue": "blue"
+    },
+    "isArray": true
+   },
+   "colorDef": {
+    "required": true,
+    "default": "red",
+    "enum": {
+     "Red": "red",
+     "Blue": "blue"
+    }
+   },
+   "level": {
+    "required": true,
+    "default": 1,
+    "enum": {
+     "0": "Low",
+     "1": "High",
+     "Low": 0,
+     "High": 1
+    }
+   },
+   "member": {
+    "required": true,
+    "type": {
+     "type": "String"
+    },
+    "enum": [
+     "red"
+    ]
+   },
+   "mode": {
+    "required": true,
+    "enum": [
+     "on",
+     "off"
+    ]
+   },
+   "modeOpt": {
+    "required": false,
+    "enum": [
+     "on",
+     "off"
+    ]
+   },
+   "modeNull": {
+    "required": true,
+    "nullable": true,
+    "enum": [
+     "on",
+     "off"
+    ]
+   },
+   "alias": {
+    "required": true,
+    "enum": [
+     "on",
+     "off"
+    ]
+   },
+   "modes": {
+    "required": true,
+    "type": {
+     "type": [
+      "Object"
+     ]
+    },
+    "enum": [
+     "on",
+     "off"
+    ],
+    "isArray": true
+   },
+   "lit": {
+    "required": true,
+    "enum": [
+     "a",
+     "b"
+    ]
+   },
+   "one": {
+    "required": true,
+    "enum": [
+     "only"
+    ]
+   },
+   "size": {
+    "required": true,
+    "enum": [
+     1,
+     2,
+     3
+    ]
+   },
+   "nums": {
+    "required": true,
+    "enum": [
+     1,
+     2
+    ]
+   },
+   "mixed": {
+    "required": true,
+    "type": {
+     "type": "Object"
+    }
+   },
+   "mixedLit": {
+    "required": true,
+    "type": {
+     "type": "Object"
+    }
+   },
+   "box": {
+    "required": true,
+    "type": {
+     "type": "Object"
+    }
+   },
+   "mb": {
+    "required": true,
+    "type": {
+     "type": "Point"
+    }
+   },
+   "mbs": {
+    "required": true,
+    "type": {
+     "type": "String"
+    }
+   },
+   "shape": {
+    "required": true,
+    "type": {
+     "type": "Object"
+    }
+   },
+   "shapes": {
+    "required": true,
+    "type": {
+     "type": [
+      "Object"
+     ]
+    }
+   },
+   "dict": {
+    "required": true,
+    "type": "object",
+    "additionalProperties": {
+     "type": "number"
+    }
+   },
+   "rec": {
+    "required": true,
+    "type": "object",
+    "additionalProperties": {
+     "type": "string"
+    }
+   },
+   "recArr": {
+    "required": true,
+    "type": "object",
+    "additionalProperties": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    }
+   },
+   "idx": {
+    "required": true,
+    "type": "object",
+    "additionalProperties": {
+     "type": "number"
+    }
+   },
+   "inline": {
+    "required": true,
+    "type": {
+     "type": {
+      "a": {
+       "required": true,
+       "type": {
+        "type": "String"
+       }
+      },
+      "b": {
+       "required": false,
+       "type": {
+        "type": "Number"
+       }
+      },
+      "c": {
+       "required": true,
+       "type": {
+        "type": {
+         "d": {
+          "required": true,
+          "type": {
+           "type": "Date"
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "inlines": {
+    "required": true,
+    "type": {
+     "type": [
+      {
+       "a": {
+        "required": true,
+        "type": {
+         "type": "String"
+        }
+       }
+      }
+     ]
+    }
+   },
+   "point": {
+    "required": true,
+    "type": {
+     "type": "Point"
+    }
+   },
+   "points": {
+    "required": true,
+    "type": {
+     "type": [
+      "Point"
+     ]
+    }
+   },
+   "pointOpt": {
+    "required": false,
+    "type": {
+     "type": "Point"
+    }
+   },
+   "main": {
+    "required": true,
+    "type": {
+     "type": "Main"
+    }
+   },
+   "ns": {
+    "required": true,
+    "type": {
+     "type": "Point"
+    }
+   },
+   "nsColor": {
+    "required": true,
+    "enum": {
+     "Red": "red",
+     "Blue": "blue"
+    }
+   },
+   "p2": {
+    "required": true,
+    "type": {
+     "type": "Point"
+    }
+   },
+   "shown": {
+    "required": true,
+    "type": {
+     "type": "Hidden"
+    }
+   },
+   "self": {
+    "required": true,
+    "type": {
+     "type": "ADto"
+    }
+   },
+   "own": {
+    "required": true,
+    "type": {
+     "type": "Own"
+    }
+   },
+   "fn": {
+    "required": true
+   },
+   "map": {
+    "required": true
+   },
+   "set": {
+    "required": true
+   },
+   "partial": {
+    "required": true,
+    "type": {
+     "type": "Object"
+    }
+   },
+   "pick": {
+    "required": true,
+    "type": {
+     "type": "Object"
+    }
+   },
+   "inter": {
+    "required": true,
+    "type": {
+     "type": "Object"
+    }
+   },
+   "promise": {
+    "required": true,
+    "type": {
+     "type": "String"
+    }
+   },
+   "tpl": {
+    "required": true,
+    "type": {
+     "type": "String"
+    }
+   },
+   "cond": {
+    "required": true,
+    "type": {
+     "type": "Number"
+    }
+   },
+   "buf": {
+    "required": true
+   },
+   "sym": {
+    "required": true
+   },
+   "shownProp": {
+    "required": true,
+    "type": {
+     "type": "String"
+    }
+   },
+   "range": {
+    "required": true,
+    "type": {
+     "type": "Number"
+    },
+    "default": 3,
+    "minimum": 1,
+    "maximum": 10
+   },
+   "text": {
+    "required": true,
+    "type": {
+     "type": "String"
+    },
+    "minLength": 2,
+    "maxLength": 5
+   },
+   "pos": {
+    "required": true,
+    "type": {
+     "type": "Number"
+    },
+    "minimum": 0,
+    "exclusiveMinimum": true
+   },
+   "neg": {
+    "required": true,
+    "type": {
+     "type": "Number"
+    },
+    "maximum": 0,
+    "exclusiveMaximum": true
+   },
+   "posMin": {
+    "required": true,
+    "type": {
+     "type": "Number"
+    },
+    "minimum": 5
+   },
+   "len1": {
+    "required": true,
+    "type": {
+     "type": "String"
+    },
+    "minLength": 2
+   },
+   "len2": {
+    "required": true,
+    "type": {
+     "type": "String"
+    },
+    "minLength": 2,
+    "maxLength": 4
+   },
+   "re": {
+    "required": true,
+    "type": {
+     "type": "String"
+    },
+    "pattern": "^a\\/b\"\\d+$"
+   },
+   "email": {
+    "required": true,
+    "type": {
+     "type": "String"
+    },
+    "format": "email"
+   },
+   "uuid": {
+    "required": true,
+    "type": {
+     "type": "String"
+    },
+    "format": "uuid"
+   },
+   "url": {
+    "required": true,
+    "type": {
+     "type": "String"
+    },
+    "format": "uri"
+   },
+   "list": {
+    "required": true,
+    "type": {
+     "type": [
+      "String"
+     ]
+    },
+    "minItems": 1,
+    "uniqueItems": true
+   },
+   "list2": {
+    "required": true,
+    "type": {
+     "type": [
+      "String"
+     ]
+    },
+    "minItems": 1,
+    "maxItems": 10
+   },
+   "div": {
+    "required": true,
+    "type": {
+     "type": "Number"
+    },
+    "multipleOf": 3
+   },
+   "has": {
+    "required": true,
+    "type": {
+     "type": "String"
+    },
+    "pattern": "a\\.b"
+   },
+   "hc": {
+    "required": true,
+    "type": {
+     "type": "String"
+    },
+    "pattern": "^#?([0-9A-Fa-f]{3}|[0-9A-Fa-f]{4}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$"
+   },
+   "hx": {
+    "required": true,
+    "type": {
+     "type": "String"
+    },
+    "pattern": "^(0[xXhH])?[0-9A-Fa-f]+$"
+   },
+   "ascii": {
+    "required": true,
+    "type": {
+     "type": "String"
+    },
+    "pattern": "^[\\x00-\\x7F]+$"
+   },
+   "inn": {
+    "required": true,
+    "type": {
+     "type": "String"
+    },
+    "enum": [
+     "a",
+     "b"
+    ]
+   },
+   "inns": {
+    "required": true,
+    "type": {
+     "type": [
+      "String"
+     ]
+    },
+    "enum": [
+     "a",
+     "b"
+    ],
+    "isArray": true
+   },
+   "opt": {
+    "required": true,
+    "type": {
+     "type": "String"
+    }
+   },
+   "casted": {
+    "required": true,
+    "type": {
+     "type": "Object"
+    },
+    "default": "x",
+    "enum": [
+     "x"
+    ]
+   },
+   "objDef": {
+    "required": true,
+    "type": {
+     "type": "Object"
+    },
+    "default": {
+     "a": 1
+    }
+   },
+   "quoted-name": {
+    "required": true,
+    "type": {
+     "type": "String"
+    }
+   }
+  },
+  "Base": {
+   "data": {
+    "required": true
+   },
+   "items": {
+    "required": true
+   },
+   "total": {
+    "required": true,
+    "type": {
+     "type": "Number"
+    }
+   }
+  },
+  "Child": {
+   "extra": {
+    "required": true,
+    "type": {
+     "type": "String"
+    }
+   }
+  },
+  "B": {
+   "a": {
+    "required": true,
+    "type": {
+     "type": "String"
+    },
+    "description": "Plain words."
+   },
+   "b": {
+    "required": true,
+    "type": {
+     "type": "String"
+    },
+    "description": "Two lines\nof words",
+    "example": "hello"
+   },
+   "c": {
+    "required": true,
+    "type": {
+     "type": "Number"
+    },
+    "description": "With number",
+    "example": 12,
+    "deprecated": true
+   },
+   "d": {
+    "required": true,
+    "type": {
+     "type": "String"
+    },
+    "examples": [
+     "one",
+     "two"
+    ]
+   },
+   "e": {
+    "required": true,
+    "type": {
+     "type": [
+      "String"
+     ]
+    },
+    "description": "List",
+    "example": [
+     "a",
+     "b"
+    ]
+   },
+   "f": {
+    "required": true,
+    "type": {
+     "type": "Object"
+    },
+    "description": "Obj",
+    "example": {
+     "a": 1
+    }
+   },
+   "g": {
+    "required": true,
+    "type": {
+     "type": "String"
+    }
+   },
+   "h": {
+    "required": true,
+    "type": {
+     "type": "String"
+    },
+    "description": "the last one wins"
+   },
+   "i": {
+    "required": true,
+    "type": {
+     "type": "Boolean"
+    },
+    "description": "Uses `code` and \"quotes\" and {@link B}"
+   },
+   "j": {
+    "required": true,
+    "type": {
+     "type": "Number"
+    },
+    "description": "@default 5"
+   },
+   "noSemi": {
+    "required": true,
+    "type": {
+     "type": "String"
+    }
+   }
+  }
+ },
+ "routes": [
+  "[\"CController.a\",\"ApiResponse\",{\"status\":200,\"type\":\"String\"}]",
+  "[\"CController.aa\",\"ApiResponse\",{\"status\":200}]",
+  "[\"CController.ab\",\"ApiResponse\",{\"status\":200,\"type\":\"Object\"}]",
+  "[\"CController.ac\",\"ApiResponse\",{\"status\":200}]",
+  "[\"CController.ad\",\"ApiResponse\",{\"status\":200,\"type\":[\"Object\"]}]",
+  "[\"CController.ae\",\"ApiResponse\",{\"status\":200,\"type\":\"Date\"}]",
+  "[\"CController.af\",\"ApiResponse\",{\"status\":200,\"type\":\"Object\"}]",
+  "[\"CController.ag\",\"ApiResponse\",{\"status\":200,\"type\":\"Boolean\"}]",
+  "[\"CController.ah\",\"ApiResponse\",{\"status\":200,\"type\":\"Point\"}]",
+  "[\"CController.ai\",\"ApiResponse\",{\"status\":200,\"type\":\"Object\"}]",
+  "[\"CController.aj\",\"ApiResponse\",{\"status\":200}]",
+  "[\"CController.al\",\"ApiResponse\",{\"status\":200,\"type\":\"Object\"}]",
+  "[\"CController.am\",\"ApiResponse\",{\"status\":200,\"type\":\"Point\"}]",
+  "[\"CController.an\",\"ApiResponse\",{\"status\":200,\"type\":\"String\"}]",
+  "[\"CController.ap\",\"ApiResponse\",{\"status\":200,\"type\":\"Point\"}]",
+  "[\"CController.aq\",\"ApiResponse\",{\"status\":200,\"type\":\"Point\"}]",
+  "[\"CController.ar\",\"ApiResponse\",{\"status\":200,\"type\":\"Point\"}]",
+  "[\"CController.ar\",\"ApiResponse\",{\"status\":404}]",
+  "[\"CController.as1\",\"ApiResponse\",{\"status\":201}]",
+  "[\"CController.at\",\"ApiOperation\",{\"summary\":\"What it does\"}]",
+  "[\"CController.at\",\"ApiResponse\",{\"status\":200,\"type\":\"String\"}]",
+  "[\"CController.au\",\"ApiOperation\",{\"summary\":\"What it does\",\"description\":\"More about it\",\"deprecated\":true}]",
+  "[\"CController.au\",\"ApiResponse\",{\"status\":200,\"type\":\"String\"}]",
+  "[\"CController.au\",\"ApiResponse\",{\"status\":404,\"description\":\"Not there\"}]",
+  "[\"CController.au\",\"ApiResponse\",{\"status\":500,\"description\":\"Broken\"}]",
+  "[\"CController.av\",\"ApiOperation\",{\"summary\":\"Theirs\"}]",
+  "[\"CController.av\",\"ApiResponse\",{\"status\":200,\"type\":\"String\"}]",
+  "[\"CController.aw\",\"ApiOperation\",{\"summary\":\"Mine\",\"description\":\"Theirs\"}]",
+  "[\"CController.aw\",\"ApiResponse\",{\"status\":200,\"type\":\"String\"}]",
+  "[\"CController.ax\",\"ApiOperation\",{\"summary\":\"Mine\"}]",
+  "[\"CController.ax\",\"ApiParam\",{\"name\":\"id\",\"description\":\"the id\"}]",
+  "[\"CController.ax\",\"ApiParam\",{\"name\":\"mode\",\"enum\":[\"on\",\"off\"]}]",
+  "[\"CController.ax\",\"ApiQuery\",{\"name\":\"n\",\"required\":false}]",
+  "[\"CController.ax\",\"ApiQuery\",{\"name\":\"q\",\"required\":false,\"description\":\"the query\"}]",
+  "[\"CController.ax\",\"ApiResponse\",{\"status\":200,\"type\":\"String\"}]",
+  "[\"CController.ay\",\"ApiParam\",{\"name\":\"id\"}]",
+  "[\"CController.ay\",\"ApiQuery\",{\"name\":\"q\"}]",
+  "[\"CController.ay\",\"ApiQuery\",{\"name\":\"r\",\"required\":false}]",
+  "[\"CController.ay\",\"ApiResponse\",{\"status\":200,\"type\":\"String\"}]",
+  "[\"CController.b\",\"ApiResponse\",{\"status\":200,\"type\":\"Point\"}]",
+  "[\"CController.c\",\"ApiResponse\",{\"status\":200,\"type\":[\"Point\"]}]",
+  "[\"CController.d\",\"ApiResponse\",{\"status\":201,\"type\":\"ADto\"}]",
+  "[\"CController.e\",\"ApiResponse\",{\"status\":204}]",
+  "[\"CController.f\",\"ApiResponse\",{\"status\":202}]",
+  "[\"CController.g\",\"ApiResponse\",{\"status\":302}]",
+  "[\"CController.h\",\"ApiResponse\",{\"status\":301}]",
+  "[\"CController.i\",\"ApiResponse\",{\"status\":200,\"type\":\"Point\"}]",
+  "[\"CController.j\",\"ApiResponse\",{\"status\":200,\"type\":\"Point\"}]",
+  "[\"CController.k\",\"ApiResponse\",{\"status\":200,\"type\":[\"Point\"]}]",
+  "[\"CController.l\",\"ApiResponse\",{\"status\":200,\"type\":\"String\"}]",
+  "[\"CController.m\",\"ApiResponse\",{\"status\":200,\"type\":[\"Point\"]}]",
+  "[\"CController.n\",\"ApiResponse\",{\"status\":200,\"type\":\"Object\"}]",
+  "[\"CController.o\",\"ApiResponse\",{\"status\":200}]",
+  "[\"CController.p\",\"ApiResponse\",{\"status\":200}]",
+  "[\"CController.q\",\"ApiResponse\",{\"status\":200}]",
+  "[\"CController.r\",\"ApiResponse\",{\"status\":200,\"type\":\"Object\"}]",
+  "[\"CController.s\",\"ApiResponse\",{\"status\":200,\"type\":\"Point\"}]",
+  "[\"CController.t\",\"ApiResponse\",{\"status\":200,\"type\":\"Number\"}]",
+  "[\"CController.u\",\"ApiResponse\",{\"status\":200,\"type\":\"ADto\"}]",
+  "[\"CController.v\",\"ApiResponse\",{\"status\":200,\"type\":[\"Point\"]}]",
+  "[\"CController.w\",\"ApiResponse\",{\"status\":200}]",
+  "[\"CController.x\",\"ApiResponse\",{\"status\":200,\"type\":\"Boolean\"}]",
+  "[\"CController.y\",\"ApiResponse\",{\"status\":200,\"type\":[\"Number\"]}]",
+  "[\"CController.z\",\"ApiResponse\",{\"status\":200,\"type\":\"Point\"}]"
+ ]
+}

@@ -3,6 +3,7 @@
 import cli
 import fs
 import nest
+import swagger
 import os
 import state
 import ts
@@ -31,7 +32,7 @@ fn again(s: mut Session) int:
 # Rebuilds after these sources changed, came or went; returns how many outputs it wrote or removed.
 fn update(s: mut Session, changed: [str], added: [str], removed: [str]) int:
     maps = os.env("TERNTS_SOURCEMAP", "") != ""
-    nested = cli.nest_of().on
+    nst = cli.nest_of()
     n = 0
     lost: [int] = []
     for p in removed:
@@ -116,6 +117,10 @@ fn update(s: mut Session, changed: [str], added: [str], removed: [str]) int:
         for k in affected(s, reshaped):
             if not (k in seen):
                 todo.push(k)
+    if nst.swagger.on:                       # (written from types in any file)
+        for k in 0..len(s.b.files):
+            if swagger.takes(nst.swagger, s.b.files[k]) and not (k in seen) and not (k in todo):
+                todo.push(k)
     errs = [""] * len(todo)
     done = [false] * len(todo)
     b = s.b
@@ -123,7 +128,7 @@ fn update(s: mut Session, changed: [str], added: [str], removed: [str]) int:
     own = len(ids)
     parallel for i in 0..len(todo):
         k = todo[i]
-        done[i] = cli.compile(fs.read(b.files[k]), b.files[k], b.outs[k], o, b.pr, b.keys[k], maps, nested, i >= own, &errs[i])
+        done[i] = cli.compile(fs.read(b.files[k]), b.files[k], b.outs[k], o, b.pr, b.keys[k], maps, nst, i >= own, &errs[i])
     for i, k in todo:
         if done[i]:
             n += 1

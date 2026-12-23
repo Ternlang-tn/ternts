@@ -1,7 +1,9 @@
 # The ternts commands that need no tasks or processes: flags, one file, --outdir, --bench and
 # `ternts build`. Shared by main.tn (native) and wasi.tn (WebAssembly).
 import fs
+import json
 import nest
+import swagger
 import os
 import time
 import packages
@@ -325,18 +327,25 @@ fn build(src: str, out: str, opt: ts.Opts, no_spec: bool, force: bool) Built:
     nst = nest_of()
     if nst.on:
         now.opts += " nest"
+    if nst.swagger.on:                           # (another version or other options: build all)
+        now.opts += " " + json.encode(nst.swagger)
     removed = state.remove_gone(before, now, out)
     todo = [true] * len(files)
+    if_new = [false] * len(files)                # written only when the output changes
     if not force and state.same_shape(before, now):
         parallel for k in 0..len(files):
             o = fs.stat(outs[k])
             if o.exists and o.modified >= fs.stat(files[k]).modified:
-                todo[k] = false
+                # (what the swagger plugin writes depends on types in other files)
+                if swagger.takes(nst.swagger, files[k]):
+                    if_new[k] = true
+                else:
+                    todo[k] = false
     errs = [""] * len(files)
     done = [false] * len(files)
     parallel for k in 0..len(files):
         if todo[k]:
-            done[k] = compile(srcs[k], files[k], outs[k], opt, pr, keys[k], maps, nst.on, false, &errs[k])
+            done[k] = compile(srcs[k], files[k], outs[k], opt, pr, keys[k], maps, nst, if_new[k], &errs[k])
     written = 0
     for d in done:
         if d:
@@ -357,14 +366,17 @@ fn build(src: str, out: str, opt: ts.Opts, no_spec: bool, force: bool) Built:
 
 # Writes one file's output; false when it doesn't compile (err says why) or, with only_new,
 # when the output is already that.
-fn compile(src: str, file: str, out: str, opt: ts.Opts, pr: ts.Project, key: str, maps: bool, nested: bool, only_new: bool, err: mut str) bool:
+fn compile(src: str, file: str, out: str, opt: ts.Opts, pr: ts.Project, key: str, maps: bool, nst: nest.Nest, only_new: bool, err: mut str) bool:
     fo = for_file(opt, file)
-    r = ts.transpile_with(src, fo, pr, key)
+    text = src
+    if swagger.takes(nst.swagger, file):
+        text = swagger.apply(nst.swagger, src, file, key, pr, fo.strict, fo.esm)
+    r = ts.transpile_with(text, fo, pr, key)
     if r.err != "":
         err = file + ":" + r.err
         return false
     plain = r.code                           # (what the source map is made from)
-    if nested:
+    if nst.on:
         r.code = nest.relative_imports(r.code, pr, key, fo.esm or fo.per_file_module)
     link = ""
     if maps:
@@ -372,6 +384,8 @@ fn compile(src: str, file: str, out: str, opt: ts.Opts, pr: ts.Project, key: str
     if only_new and fs.read(out) == r.head + r.code + link:
         return false
     if maps:
+        if len(text) != len(src):
+            plain = swagger.blanked(plain)
         m = ts.source_map_from(src, r.head + plain, len(r.head), base_name(out), rel_path(dir_of(out), file))
         write_parts(out, r.head + r.code, link)
         fs.write(out + ".map", m)
@@ -435,7 +449,7 @@ fn sources(src: str, out: str, no_spec: bool) [str]:
 fn nest_of() nest.Nest:
     cfg = os.env("TERNTS_TSCONFIG", "")
     if cfg == "":
-        return nest.Nest(false, "", "main", "", [], [])
+        return nest.none()
     return nest.load(tsconfig.dir_of(cfg))
 
 # Those of these files (below src) that the build takes.
