@@ -110,6 +110,16 @@ fn stem(p: str) str:
     dot = n.find(".")
     return n[..dot] if dot > 0 else n
 
+fn app_name(root: str) str:
+    return engine.short_hash(root)[..8] + "-"
+
+# Was this app started before (so that most is known)?
+fn is_known(root: str, cache: str) bool:
+    for n in fs.list(cache + "/libs"):
+        if n.starts_with(app_name(root)):
+            return true
+    return false
+
 fn keep_name(c: Config) str:                     # all that decides what's found, besides the files
     return engine.short_hash("\x00".join([c.build, c.runtime, c.root, json.encode(c.res.paths), json.encode(c.res.aliases), c.res.root, c.res.public, str(c.plugins.on), str(c.plugins.find), str(c.plugins.make)]))
 
@@ -263,7 +273,7 @@ fn trim_keeps(d: str):
 fn read_keep(c: Config, cache: str) Keep:
     if cache == "":
         return no_keep()
-    k = Keep(cache + "/libs/" + keep_name(c), {}, [], time.now())
+    k = Keep(cache + "/libs/" + app_name(c.root) + keep_name(c), {}, [], time.now())
     s = fs.read(k.dir + "/graph")
     if len(s) < 33:
         return k
@@ -400,3 +410,71 @@ fn names_tag(g: Graph, tag: str, ids: [int]) str:
     for id in ids:
         s += "\n" + key_of(g.mods[id])
     return engine.short_hash(s)
+
+const AHEAD = 5              # (more get in the way: the disk is what they'd all wait for)
+
+struct Ahead:
+    i: int
+    found: Found
+
+# One reader's share. Tasks, not `parallel for`: the plugins' own would be made to help with these.
+fn some_ahead(c: Config, todo: [str], at: task.Atomic, stop: task.Atomic) [Ahead]:
+    out: [Ahead] = []
+    none: [str] = []
+    while stop.load() == 0:
+        i = at.add(1) - 1
+        if i >= len(todo):
+            break
+        path, query = module_parts(todo[i])
+        kind = kind_of(path, query)
+        if kind == K_JS or kind == K_JSON:
+            out.push(Ahead(i, find_all(c, todo[i], none)))
+    return out
+
+# An app's first start: while its plugins load, which takes one core a while, others read ahead. (`c` is
+# without the plugins: what they make of the app's own files isn't known yet, see `libraries`.)
+fn read_ahead(c: Config, first: [str], stop: task.Atomic) {str: Rec}:
+    out: {str: Rec} = {}
+    seen: {str: bool} = {}
+    todo: [str] = []
+    for k in first:
+        if not (k in seen):
+            seen[k] = true
+            todo.push(k)
+    while len(todo) > 0 and stop.load() == 0:
+        found = [Found(Text("", [], 1, "", []), [], 0, 0.0, 0)] * len(todo)
+        at = task.atomic(0)
+        now = todo
+        workers: [fn() [Ahead]] = []
+        for i in 0..AHEAD:
+            workers.push(fn() some_ahead(c, now, at, stop))
+        for part in task.all(workers):
+            for x in part:
+                found[x.i] = x.found
+        next: [str] = []
+        for i, f in found:
+            if is_ahead(todo[i], f):
+                out[todo[i]] = Rec(f.text.node, f.size, f.modified, f.text.deps, f.files)
+            for k, to in f.files:
+                if to != "" and to != EMPTY and f.text.deps[k].kind == ts.DEP_REQUIRE and not (to in seen):
+                    seen[to] = true
+                    next.push(to)
+        todo = next
+    return out
+
+fn is_ahead(key: str, f: Found) bool:            # (as in keepable)
+    if f.modified == 0.0 or f.text.err != "" or len(f.text.files) > 0 or len(f.files) != len(f.text.deps):
+        return false
+    lib = is_lib(key)
+    for k, to in f.files:
+        if f.text.deps[k].spec.find("*") >= 0 or lib and to != "" and to != EMPTY and not is_lib(to) or not lib and to == "":
+            return false
+    return true
+
+# What holds whatever the plugins do: they never see these files.
+fn libraries(recs: {str: Rec}) {str: Rec}:
+    out: {str: Rec} = {}
+    for k, r in recs:
+        if is_lib(k):
+            out[k] = r
+    return out

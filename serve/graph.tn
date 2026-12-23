@@ -337,6 +337,8 @@ fn split_query(spec: str) (str, str):
         return spec, ""
     return spec[..k], spec[k + 1..]
 
+const MANY = 64             # a module with so many imports has them looked up all at once
+
 fn find_all(c: Config, key: str, classes: [str]) Found:
     if key in c.keep.recs:
         k = c.keep.recs[key]
@@ -352,6 +354,12 @@ fn find_all(c: Config, key: str, classes: [str]) Found:
     dir = tsconfig.dir_of(disk_path(path)) if st.exists else c.root
     deps = expand(t.deps, dir)
     f.text.deps = []
+    if len(deps) >= MANY:
+        learn(c.res, dir)
+        ready = [""] * len(deps)
+        parallel for i in 0..len(deps):          # (looked up here, found below)
+            if deps[i].spec.starts_with("./"):
+                ready[i] = resolve(c.res, split_query(deps[i].spec).0, dir, t.node > 0)
     for d in deps:
         if c.plugins.find and is_user(path) and (kind == K_JS or kind == K_PLUGIN):
             full, _ = aliased(c.res.aliases, d.spec)

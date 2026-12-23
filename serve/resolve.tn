@@ -44,24 +44,107 @@ fn resolve(r: Resolver, spec: str, dir: str, esm: bool) str:
         return hit
     p = lookup(r, spec, dir, esm)
     if p != "" and p != EMPTY:
-        p = browser_file(r, real(p))
+        p = settled(r, p)
     r.seen.put(key, p)
     return p
+
+# A file found, as it's known from then on: links followed, and what its package has for browsers.
+fn settled(r: Resolver, p: str) str:
+    hit = r.seen.get_or("= " + p, "\x01")
+    if hit != "\x01":
+        return hit
+    to = browser_file(r, real_in(r, p))
+    r.seen.put("= " + p, to)
+    return to
+
+# real(p). In node_modules it's the packages that may be links (no npm package has links in it), so
+# that's one lookup for each of those, not for each file.
+fn real_in(r: Resolver, p: str) str:
+    at = -1
+    k = p.find("/node_modules/")
+    while k >= 0:
+        at = k + 14
+        n = p[at..].find("/node_modules/")
+        k = at + n if n >= 0 else -1
+    if at < 0:
+        return real(p)
+    pkg, sub = split_name(p[at..])
+    if sub == "":
+        return real(p)
+    root = p[..at] + pkg
+    hit = r.seen.get_or("r " + root, "")
+    if hit == "":
+        hit = real(root)
+        r.seen.put("r " + root, hit)
+    return hit + "/" + sub if hit.find("/node_modules/") >= 0 else real(p)
+
+# file_at, looked up once: a file is mostly imported from many places.
+fn file_of(r: Resolver, p: str, esm: bool) str:
+    key = ("+ " if esm else "- ") + p
+    hit = r.seen.get_or(key, "\x01")
+    if hit != "\x01":
+        return hit
+    f = file_at(p, esm)
+    r.seen.put(key, f)
+    return f
+
+# Looks up at once what "./x" may be in a directory, for a file that imports a lot from it: by its
+# listing, where file_at asks for one name after the other.
+fn learn(r: Resolver, dir: str):
+    if r.seen.get_or("L " + dir, "") != "":
+        return
+    r.seen.put("L " + dir, "y")
+    best: {str: int} = {}                        # a name without extension -> which of EXTS there is
+    names = fs.list(dir)
+    for n in names:
+        for i, e in EXTS:
+            if n.ends_with(e) and not n.starts_with(".") and len(n) > len(e):
+                x = n[..len(n) - len(e)]
+                best[x] = min(best.get(x, i), i)
+                break
+    for n in names:                              # (that very name is a file, or a directory: file_at tells)
+        if n in best:
+            best.remove(n)
+    for x, i in best:
+        f = dir + "/" + x + EXTS[i]
+        r.seen.put("+ " + dir + "/" + x, f)
+        r.seen.put("- " + dir + "/" + x, f)
+
+# Where `pkg` is installed for a file in `dir`, from `dir` up: the next one ("" when there's none).
+fn installed(r: Resolver, pkg: str, dir: str) str:
+    key = "@ " + pkg + "\x00" + dir
+    hit = r.seen.get_or(key, "\x01")
+    if hit != "\x01":
+        return hit
+    at = ""
+    if has_modules(r, dir) and fs.exists(dir + "/node_modules/" + pkg):
+        at = dir + "/node_modules/" + pkg
+    elif dir != "/" and dir != "":
+        at = installed(r, pkg, tsconfig.dir_of(dir))
+    r.seen.put(key, at)
+    return at
+
+fn has_modules(r: Resolver, dir: str) bool:
+    hit = r.seen.get_or("N " + dir, "")
+    if hit == "":
+        hit = "y" if fs.exists(dir + "/node_modules") else "n"
+        r.seen.put("N " + dir, hit)
+    return hit == "y"
 
 fn lookup(r: Resolver, name: str, dir: str, esm: bool) str:
     spec, changed = aliased(r.aliases, name)
     if changed and spec.starts_with("."):
-        return file_at(tsconfig.join_path(r.root, spec), esm)
+        return file_of(r, tsconfig.join_path(r.root, spec), esm)
     if spec.starts_with("./") or spec.starts_with("../") or spec == "." or spec == "..":
-        return file_at(tsconfig.join_path(dir, spec), esm)
+        return file_of(r, tsconfig.join_path(dir, spec), esm)
     if spec.starts_with("/"):
         for at in [r.root, "", r.public]:
-            f = file_at(at + spec, esm)
+            f = file_of(r, at + spec, esm)
             if f != "":
                 return f
         return ""
     if tsconfig.is_abs(spec):                      # (Windows: "C:/...")
-        return file_at(tsconfig.normalize(spec), esm)
+        return file_of(r, tsconfig.normalize(spec), esm)
     if spec.starts_with("node:") or spec.starts_with("virtual:"):   # (virtual: a Vite plugin's)
         return EMPTY
     if spec.starts_with("#"):
@@ -70,7 +153,7 @@ fn lookup(r: Resolver, name: str, dir: str, esm: bool) str:
             return ""
         t = exports_target(manifest(pkg).field("imports"), spec, esm)
         if t.starts_with("./"):
-            return file_at(pkg + t[1..], esm)
+            return file_of(r, pkg + t[1..], esm)
         return "" if t == "" else lookup(r, t, pkg, esm)
     p = from_paths(r, spec, esm)
     if p != "":
@@ -80,20 +163,19 @@ fn lookup(r: Resolver, name: str, dir: str, esm: bool) str:
     if swap == EMPTY:
         return EMPTY
     if swap.starts_with("."):
-        return file_at(tsconfig.join_path(from_pkg, swap), esm)
+        return file_of(r, tsconfig.join_path(from_pkg, swap), esm)
     if swap != "" and swap != spec:
         return lookup(r, swap, dir, esm)
     pkg, sub = split_name(spec)
-    d = dir
-    while true:
-        base = d + "/node_modules/" + pkg
-        if fs.exists(base):
-            p = in_package(r, base, sub, esm)
-            if p != "":
-                return p
-        if d == "/" or d == "":
+    base = installed(r, pkg, dir)
+    while base != "":
+        p = in_package(r, base, sub, esm)
+        if p != "":
+            return p
+        d = base[..len(base) - len(pkg) - 14]    # (without "/node_modules/" and the name)
+        if d == "":
             break
-        d = tsconfig.dir_of(d)
+        base = installed(r, pkg, tsconfig.dir_of(d))
     if BUILTINS.find(" " + spec + " ") >= 0:
         return EMPTY
     return ""
@@ -175,6 +257,14 @@ fn main_field(v: json.Value, esm: bool) str:
     return v.field("main").str_or("")
 
 fn in_package(r: Resolver, pkg: str, sub: str, esm: bool) str:
+    key = ("> " if esm else "< ") + pkg + "\x00" + sub
+    hit = r.seen.get_or(key, "\x01")
+    if hit == "\x01":
+        hit = look_in_package(r, pkg, sub, esm)
+        r.seen.put(key, hit)
+    return hit
+
+fn look_in_package(r: Resolver, pkg: str, sub: str, esm: bool) str:
     v = manifest(pkg)
     ex = v.field("exports")
     if ex.size() > 0 or ex.str_or("") != "":

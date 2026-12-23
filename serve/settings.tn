@@ -44,7 +44,7 @@ struct Settings:
     unknown: [str]          # what to say of them if they can't run
     plain_react: bool       # React's plugin, without Babel plugins
 
-const CONFIGS = ["vite.config.ts", "vite.config.mts", "vite.config.js", "vite.config.mjs", "vite.config.cts", "vite.config.cjs"]
+const CONFIGS = ["vite.config.js", "vite.config.mjs", "vite.config.ts", "vite.config.cjs", "vite.config.mts", "vite.config.cts"]   # (in Vite's order)
 
 fn no_settings(root: str) Settings:
     return Settings("", [], root, "/", "", "", ["VITE_"], [], [], 0, "", [], false, false, V.VUndef, "", "", evaluator("", root + "/x"), false, [], false)

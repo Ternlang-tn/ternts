@@ -32,6 +32,7 @@ export function changes(dir) {
     'a link moved': () => link('node_modules/@org/scoped', fs.readlinkSync(at('node_modules/@org/scoped')).includes('@1') ? '../.store/scoped@2' : '../.store/scoped@1'), 'a package that wasn\'t there': () => fs.existsSync(at('node_modules/opt')) ? del('node_modules/opt') : (put('node_modules/opt/package.json', '{"name":"opt"}'), put('node_modules/opt/sub.js', 'module.exports = "optional";\n')),
     'a package replaced': () => { const t = fs.readFileSync(at('node_modules/dep/index.js'), 'utf8'); del('node_modules/dep/index.js'); put('node_modules/dep/index.js', t.replace(/\d/, (n) => 9 - n)); }, 'a package of the workspace edited': () => sub('packages/work/src/use.ts', '"work"', '"WORK"'), 'its main': () => sub('packages/work/package.json', 'src/main.ts', 'src/more.ts'),
     'the environment': () => sub('.env', 'one', 'two'), 'an environment file more': swap('.env.local', 'VITE_WORD=local\n'), 'a define': swap('vite.config.mts', 'export default { define: { __ADDED__: "1" } };\n'),
+    'a plugin': swap('vite.config.js', `import path from 'node:path';\nfor (const t = Date.now(); Date.now() - t < 60;);   // (time for the others to read ahead)\nexport default { plugins: [{ name: 'mine', config: () => ({ resolve: { alias: { theme: path.resolve('src/a.ts') } } }), resolveId: (id) => id === 'virtual:it' ? id : undefined, load: (id) => id === 'virtual:it' ? 'export default 5' : undefined, transform: (code, id) => id.endsWith('src/a.ts') ? 'import "virtual:it"; import "opt/sub";' + code : undefined }] };\n`),
     'all of it touched': () => { for (const f of Object.keys(FILES)) if (fs.existsSync(at(f))) fs.utimesSync(at(f), new Date(), new Date()); }, 'the config\'s alias': swap('vite.config.ts', 'export default { resolve: { alias: { theme: "/src/a.ts" } } };\n'), 'data': () => sub('src/data.json', '1', '2'), 'a directory renamed and back': () => { fs.renameSync(at('src/deep'), at('src/deep2')); fs.renameSync(at('src/deep2'), at('src/deep')); },
   };
 }
@@ -58,13 +59,13 @@ export async function runKeep({ bin }, seed = 1, steps = 0) {
   const random = (n) => { x = (x * 48271) % 2147483647; return x % n; };
   for (const [f, t] of Object.entries(FILES)) { fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true }); fs.writeFileSync(path.join(dir, f), t); }
   for (const [f, to] of Object.entries(LINKS)) { fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true }); fs.symlinkSync(process.platform === 'win32' ? path.resolve(dir, path.dirname(f), to) : to, path.join(dir, f), 'junction'); }
-  const all = Object.entries(changes(dir)), done = []; await served(bin, dir, cache); let used = 0;
+  const all = Object.entries(changes(dir)), done = []; await served(bin, dir, cache); let used = 0, plugged = false;
   for (let k = 0; k < (steps || all.length); k++) {
     const now = steps ? Array.from({ length: 1 + random(3) }, () => all[random(all.length)]) : [all[k]]; for (const [, f] of now) f(); done.push(now.map(([n]) => n).join(' + '));
-    const kept = fs.readdirSync(path.join(cache, 'ternts/libs')).length > 0, fresh = path.join(tmp, 'none' + k), [got, want] = await Promise.all([served(bin, dir, cache), served(bin, dir, fresh)]); used += kept; fs.rmSync(fresh, { recursive: true, force: true });
+    const kept = fs.readdirSync(path.join(cache, 'ternts/libs')).length > 0, fresh = path.join(tmp, 'none' + k), [got, want] = await Promise.all([served(bin, dir, cache), served(bin, dir, fresh)]); used += kept; plugged ||= Object.values(want).some((t) => t.includes('virtual:it')); fs.rmSync(fresh, { recursive: true, force: true });
     const off = [...new Set([...Object.keys(got), ...Object.keys(want)])].filter((p) => got[p] !== want[p]);
     const bad = off.length > 0 || want.failed || !want['/@b/0']; res.check(`after ${done.at(-1)}${bad ? `: ${off.join(' ')} ${JSON.stringify(want).slice(0, 300)} got ${JSON.stringify(got[off[0]])?.slice(0, 600)}` : ''}`, !bad); if (bad) { if (steps) { console.log(done.slice(-6).join('\n')); break; } }
   }
-  res.check('it had something to go by', used > 0); return res;
+  res.check('it had something to go by', used > 0); if (!steps) res.check('the plugin was seen at work', plugged); return res;
 }
 if (process.argv[1] === import.meta.filename) { const r = await runKeep({ bin: path.resolve(process.argv[2]) }, Number(process.argv[3] || 1), Number(process.argv[4] || 0)); console.log(`seed ${process.argv[3] || 1}: ${r.passed} passed, ${r.failed.length} failed`); process.exit(r.failed.length ? 1 : 0); }

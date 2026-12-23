@@ -205,13 +205,30 @@ fn load_site(root: str, opt: Options, settings: Settings) Site:
     if edir != "":
         env = load_env(edir)
     unknown = set.unknown
-    plugins = start_plugins(root, o, unknown, set.plain_react, &set.notes) if set.plugins else no_plugins()
-    if plugins.settings != "":
-        take_settings(&set, plugins)
-    exe = fs.stat(os.executable())
-    build = f"{exe.size} {exe.modified} {json.encode(o)} {set.svg_all} {set.scss_head}"
     none: [str] = []
     res = Resolver(paths, set.aliases, root, pub, task.shared_map(), task.shared_map(), task.shared(none))
+    plugins = no_plugins()
+    ahead: {str: Rec} = {}
+    began = time.now()
+    if set.plugins:
+        stop = task.atomic(0)
+        early = Config(root, o, res, set.svg_all, set.scss_head, "", runtime_dir(), plugins, no_keep())
+        first = first_files(root, settings) if not is_known(root, engine.cache_dir()) else none
+        reading = task.spawn(fn() read_ahead(early, first, stop))
+        if len(first) > 0:
+            time.sleep(1)                        # (a task starts when this one first waits, not before)
+        plugins = start_plugins(root, o, unknown, set.plain_react, &set.notes)
+        stop.store(1)
+        ahead = reading.join()
+    if plugins.settings != "":
+        take_settings(&set, plugins)
+    if ways(set.aliases) != ways(settings.aliases):
+        ahead = {}                               # (they lead elsewhere now)
+    elif plugins.on:
+        ahead = libraries(ahead)
+    exe = fs.stat(os.executable())
+    build = f"{exe.size} {exe.modified} {json.encode(o)} {set.svg_all} {set.scss_head}"
+    res = Resolver(paths, set.aliases, root, pub, task.shared_map(), res.exports, res.looked)
     port = opt.port if opt.port > 0 else set.port if set.port > 0 else 5173
     host = opt.host if opt.host != "" else set.host if set.host != "" and set.host != "localhost" else "127.0.0.1"
     shown = {"MODE": "development", "BASE_URL": set.base, "DEV": "true", "PROD": "false"}
@@ -221,7 +238,23 @@ fn load_site(root: str, opt: Options, settings: Settings) Site:
                 shown[k] = v
     cfg = Config(root, o, res, set.svg_all, set.scss_head, build, runtime_dir(), plugins, no_keep())
     cfg.keep = read_keep(cfg, engine.cache_dir())
+    if len(cfg.keep.recs) == 0 and len(ahead) > 0:
+        cfg.keep.recs = ahead
+        cfg.keep.born = began
     return Site(cfg, set, pub, shown, runtime_dir(), port, host)
+
+fn ways(a: [Alias]) str:                         # (JavaScript gives a pattern's "/" back as "\\/")
+    return json.encode(a).replace("\\\\/", "/")
+
+# The app's scripts, as far as its page tells without the plugins.
+fn first_files(root: str, set: Settings) [str]:
+    index, bad = ejs(fs.read(root + "/index.html"), set)
+    out: [str] = []
+    for e in page(index, "", fn(h) false).entries:
+        p = file_at(root + "/" + e if e.starts_with("/") else tsconfig.join_path(root, e), true)
+        if p != "":
+            out.push(real(p))
+    return out
 
 # What npm/build.mjs wrote beside client.js; "dev" in a checkout.
 fn version() str:
