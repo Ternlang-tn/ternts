@@ -58,10 +58,20 @@ after the server is up, first what a page asks for. Importing a few names from a
 package's index (an icon library, `date-fns`) loads the files that define them, not all of it, when
 the package's `sideEffects` allows that.
 
-It reads `vite.config.ts` without running it: `base`, `define`, `resolve.alias`, `server.proxy`,
+It reads these from `vite.config.ts`: `base`, `define`, `resolve.alias`, `server.proxy`,
 `server.port`, `envDir`, `envPrefix`, `publicDir` and SCSS `additionalData`. These plugins are built
-in: React, tsconfig paths, svgr, EJS (`if`/`else` and values) and the PWA plugin's modules. Other
-Vite plugins don't run; it names each one it skips when it starts.
+in: React, tsconfig paths, svgr, EJS (`if`/`else` and values) and the PWA plugin's modules.
+
+Other Vite plugins run as they are, still without Node: ternts has a JavaScript engine of its own,
+which starts only when a config has such a plugin. Vue, Svelte, Solid, Preact, MDX, UnoCSS, Lingui
+(its Babel macros) and plugins written in the config give the same pages and hot updates as Vite 7 in
+our tests. Resolving, loading and transforming modules, `transformIndexHtml`, routes from
+`configureServer`, and aliases and defines from `config` work. What plugins made is kept on disk, and
+used again, by other checkouts of the project too, while everything they read to make it is unchanged.
+
+This part is new. A plugin that is itself compiled for Node (SWC plugins, say) can't run, `fetch`
+isn't there for plugins, and there are no source maps. The first start with a heavy plugin can take
+longer than in Node. If the plugins can't be started, ternts says why and serves the app without them.
 
 Tailwind CSS v4 is built in too: `@theme`, `@utility`, `@custom-variant`, `@apply`, `@source` and the
 rest, with the same rules in the same order as Tailwind's own compiler over its whole class list
