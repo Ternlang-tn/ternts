@@ -40,6 +40,7 @@ async function compare(name, configFile, sheet, classes) {
   const at = Date.now();
   const mine = execFileSync(TOOL, [file, g, 'js/serve'], { encoding: 'utf8', maxBuffer: 1 << 28 });
   const took = Date.now() - at;
+  for (const f of Object.keys(req.cache)) if (f.startsWith(dir)) delete req.cache[f]; // (every case writes the same file)
   let conf = req('./lib/lib/load-config.js').loadConfig(configFile); conf = conf.default ?? conf;
   const log = console.warn; console.warn = () => {}; const err = console.error; console.error = () => {};
   const real = (await postcss([tailwind({ ...conf, content: { files: [{ raw: classes.join('\n') }], extract: (s) => s.split(/\s+/) } })]).process(fs.readFileSync(file, 'utf8'), { from: file })).css;

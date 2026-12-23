@@ -22,15 +22,18 @@ struct World:
     users: [User]
     customs: {str: Variant}     # @custom-variant
     important: bool
+    made: {str: [Utility]}      # what JavaScript plugins make of a class
+    looks: {str: str}           # theme(...) paths a config or the old theme answers
 
 struct Utility:
     ok: bool
     nodes: [Node]
     groups: [int]
     sort: str
+    own: str                # the class a plugin's nested selectors name: it's the one being made
 
 fn no_utility() Utility:
-    return Utility(false, [], [], "")
+    return Utility(false, [], [], "", "")
 
 fn is_quarter(s: str) bool:                      # 3, 2.5, 1.25, 0.75: a whole number of quarters
     k = s.find(".")
@@ -50,6 +53,8 @@ fn is_whole(s: str) bool:
 fn from_line(w: World, k: int, pairs: [str], key: str) Utility:
     l = w.t.lines[k]
     body = w.t.bodies[l.body]
+    if not ("--spacing" in w.theme.vals) and body.find("var(--spacing)") >= 0:
+        return no_utility()                      # (a config's own `spacing` took its place)
     for i in 0..len(pairs) / 2:
         if pairs[2 * i] == "{v}" and body.find("calc({v} * -1)") >= 0:
             v = space_math("calc(" + pairs[2 * i + 1] + ")")
@@ -61,7 +66,7 @@ fn from_line(w: World, k: int, pairs: [str], key: str) Utility:
     nodes = parse(body)
     if body.find("@s(") >= 0:
         nodes = shadows(nodes, key)
-    return Utility(true, nodes, groups, l.sort)
+    return Utility(true, nodes, groups, l.sort, "")
 
 # @s(--tw-shadow-color|50%): the shadows in `value`, their colours replaceable.
 fn shadows(nodes: [Node], value: str) [Node]:
@@ -363,11 +368,16 @@ fn valued(w: World, root: str, value: str, m: str) Utility:
             if u.ok or line_of(w.t, root, kind) >= 0:
                 return u
         return pick(w, root, "a:", m, ["{v}", a.text], a.text)
-    u = pick(w, root, "s:" + value, m, [], "")
-    if u.ok:
-        return u
     first = w.t.first[root]
     last = first + w.t.count[root]
+    own = false                                  # the theme's own none, full... is over Tailwind's
+    for k in first..last:
+        kind = w.t.lines[k].kind
+        if kind.starts_with("t:") and (kind[2..] + "-" + value) in w.theme.vals:
+            own = true
+    u = no_utility() if own else pick(w, root, "s:" + value, m, [], "")
+    if u.ok:
+        return u
     color = ""
     for k in first..last:
         kind = w.t.lines[k].kind
@@ -407,6 +417,9 @@ fn utilities(w: World, name: str) [Utility]:
     u = utility(w, name)
     if u.ok:
         out.push(u)
+    if name in w.made:
+        for x in w.made[name]:
+            out.push(x)
     parts = split_top(name, 47)
     if len(w.users) > 0 and name != "" and (len(parts) == 1 or len(parts) == 2 and parts[1] != ""):
         for x in user_utilities(w, parts[0], parts[1] if len(parts) == 2 else ""):
@@ -459,7 +472,7 @@ fn property(base: str, m: str) Utility:          # [mask-type:luminance]
         if a.kind == "named" and not is_quarter(m):
             return no_utility()
         v = f"color-mix(in oklab, {v} {p}, transparent)"
-    return Utility(true, [Node(DECL, s[..k], v, [])], [], "")
+    return Utility(true, [Node(DECL, s[..k], v, [])], [], "", "")
 
 # ---------------------------------------------------------------- @utility
 
@@ -468,12 +481,12 @@ fn user_utilities(w: World, base: str, m: str) [Utility]:
     for u in w.users:
         if not u.takes:
             if u.name == base and m == "":
-                out.push(Utility(true, u.kids, [], ""))
+                out.push(Utility(true, u.kids, [], "", ""))
         elif base.starts_with(u.name + "-") and len(base) > len(u.name) + 1:
             used = false
             kids = fill(w, u.kids, asked(base[len(u.name) + 1..]), m, &used)
             if used:
-                out.push(Utility(true, kids, [], ""))
+                out.push(Utility(true, kids, [], "", ""))
     return out
 
 # --value(...) and --modifier(...) in a declaration; one that can't be resolved goes.

@@ -31,8 +31,9 @@ fn svg_uri3(svg: str) str:                       # mini-svg-data-uri
 
 const PROSE = "headings h1, h2, h3, h4, h5, h6, th|h1|h2|h3|h4|h5|h6|p|a|blockquote|figure|figcaption|strong|em|kbd|code|pre|ol|ul|li|dl|dt|dd|table|thead|tr|th|td|img|picture|video|hr|lead [class~=\"lead\"]"
 
-fn typography3(w: mut World3, opts: V):
-    ev = w.t.evals[0]
+fn typography3(t: Tw3, prefix: str, opts: V) [V]:
+    ev = t.evals[0]
+    calls: [V] = []
     name = text_or(member_or(ev, opts, "className"), "prose")
     name = "prose" if name == "undefined" else name
     legacy = text_or(member_or(ev, opts, "target"), "") == "legacy"
@@ -40,14 +41,14 @@ fn typography3(w: mut World3, opts: V):
         k = one.find(" ")
         tag = one if k < 0 else one[..k]
         sel = one if k < 0 else one[k + 1..]
-        forms: [str] = []
+        forms: [V] = []
         if legacy:
             for x in sel.split(", "):
-                forms.push("& " + x)
+                forms.push(V.VStr("& " + x))
         else:
-            forms.push(f"& :is({in_where3(w, sel, name, "DEFAULT")})")
-        var3(&w, f"{name}-{tag}", forms)
-    styles = theme_at(ev, w.t.theme, "typography")
+            forms.push(V.VStr(f"& :is({in_where3(prefix, sel, name, "DEFAULT")})"))
+        calls.push(V.VCall(TW_API, "addVariant", [V.VStr(f"{name}-{tag}"), V.VArr(forms)]))
+    styles = theme_at(ev, t.theme, "typography")
     if styles is VObj(ks, vs):
         for i, mod in ks:
             css = V.VObj([], [])
@@ -63,8 +64,9 @@ fn typography3(w: mut World3, opts: V):
                     nested = false
                     if bodies[j] is VObj(a, b):
                         nested = not legacy
-                    keys.push(in_where3(w, k, name, mod) if nested else k)
-                added3(&w, V.VObj(["." + name + ("" if mod == "DEFAULT" else "-" + mod)], [V.VObj(keys, bodies)]), true)
+                    keys.push(in_where3(prefix, k, name, mod) if nested else k)
+                calls.push(V.VCall(TW_API, "addComponents", [V.VObj(["." + name + ("" if mod == "DEFAULT" else "-" + mod)], [V.VObj(keys, bodies)])]))
+    return calls
 
 # One set of styles over another: objects by key, arrays by place.
 fn laid3(a: V, b: V) V:
@@ -90,12 +92,12 @@ fn laid3(a: V, b: V) V:
         return V.VObj(keys, vals)
     return b
 
-fn in_where3(w: World3, sel: str, name: str, mod: str) str:
+fn in_where3(prefix: str, sel: str, name: str, mod: str) str:
     head = ""
     if sel.starts_with(">"):
         head = f".{name} " if mod == "DEFAULT" else f".{name}-{mod} "
     bare, tail = trailing3(sel)
-    no = f"[class~=\"{w.prefix}not-{name}\"]"
+    no = f"[class~=\"{prefix}not-{name}\"]"
     return f":where({head}{bare}):not(:where({no},{no} *)){tail}"
 
 # "ol > li::marker" -> "ol > li", "::marker": the pseudo-elements a list's selectors end in, if the same.

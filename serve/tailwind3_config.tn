@@ -3,6 +3,7 @@
 import fs
 import ts
 import tsconfig
+import tw
 
 const TW_API = "\x00tw"                          # what theme functions and plugins are given
 
@@ -26,8 +27,13 @@ struct Tw3:
     notes: [str]
     files: [str]
     defaults: bool          # Tailwind's own theme is below them
+    v4: bool                # read for a v4 stylesheet (tailwind4.tn), whose theme is over theirs
+    css: tw.Theme
+    raw: {str: V}           # v4: the sections as the configs alone have them
 
 const FROM_FILE = "\x00file"
+const READ = "\x00read"       # in a theme: all of its sections are
+const FLAT = "\x00v4"         # ... and "gray-500" may be a key, for colors.gray.500
 
 # require("...") and imports in a Tailwind config.
 fn tw_module(e: mut Eval, mod: str, name: str) V:
@@ -44,7 +50,7 @@ fn tw_module(e: mut Eval, mod: str, name: str) V:
         if p.ends_with(".json"):
             e.read.push(p)
             return parsed(fs.read(p))
-        v, d = eval_file(p, e.tw, e.parents)
+        v, d = eval_module(p, e.tw, e.parents)
         for f in d.read:
             e.read.push(f)
         if name != "default" and name != "*" and name in d.scopes[0].vars:
@@ -104,6 +110,8 @@ fn tw_call(e: mut Eval, name: str, a: [V]) V:
         top = path_parts(path)
         if len(top) == 0:
             return V.VUnk("theme()")
+        if not (top[0] in e.theme) and READ in e.theme:
+            return cfg_arg(a, 1)
         if not (top[0] in e.theme):
             e.missing = top[0]
             return V.VUnk("theme(" + path + ")")
@@ -174,13 +182,27 @@ fn theme_at(e: Eval, theme: {str: V}, path: str) V:
         if not ok:
             return V.VUndef
         next = member(e, v, parts[k])
+        if is_missing(next) and FLAT in theme:
+            return flat_at(v, "-".join(parts[k..]))
         v = next
     return v
+
+fn flat_at(v: V, key: str) V:
+    keys: [str] = []
+    vals: [V] = []
+    if v is VObj(ks, vs):
+        for i, k in ks:
+            if k == key:
+                return vs[i]
+            if k.starts_with(key + "-"):
+                keys.push(k[len(key) + 1..])
+                vals.push(vs[i])
+    return V.VObj(keys, vals) if len(keys) > 0 else V.VUndef
 
 # ---------------------------------------------------------------- putting them together
 
 fn load_tw3(c: Config, tw_dir: str, file: str) Tw3:
-    t = Tw3([], [], [], {}, {}, [], [], file == "")
+    t = Tw3([], [], [], {}, {}, [], [], file == "", false, tw.Theme([], {}, {}, []), {})
     t.theme["\x00colors"] = colors3(tw_dir)
     if file != "":
         v, e = eval_file(file, tw_dir, [])
@@ -196,6 +218,11 @@ fn load_tw3(c: Config, tw_dir: str, file: str) Tw3:
     t.evals.push(e)
     if t.defaults:
         t.sources.push(Source3(len(t.evals) - 1, v))
+    finish_tw3(&t)
+    return t
+
+# The theme, from every source; and the plugins in the order they run.
+fn finish_tw3(t: mut Tw3):
     t.plugins = t.plugins.sort_by(fn(p) -p.source)
     names: {str: bool} = {}
     for s in t.sources:
@@ -207,12 +234,12 @@ fn load_tw3(c: Config, tw_dir: str, file: str) Tw3:
     for k in names.keys():
         if k != "extend" and k != FROM_FILE:
             section3(&t, k)
+    t.theme[READ] = V.VBool(true)
     evals = t.evals
     for ev in evals:
         for f in ev.read:
             if f.find("/node_modules/") < 0 and not (f in t.files):
                 t.files.push(f)
-    return t
 
 fn part3(t: Tw3, s: Source3, name: str) V:
     return member_or(t.evals[s.e], s.v, name)
@@ -307,7 +334,7 @@ fn read_package3(t: mut Tw3, c: Config, e: int, mod: str, a: [V], depth: int, at
     if file == "":
         t.notes.push(f"tailwind: can't find the plugin {mod}")
         return
-    v, ev = eval_file(file, t.evals[e].tw, t.evals[e].parents)
+    v, ev = eval_module(file, t.evals[e].tw, t.evals[e].parents)
     n = len(t.evals)
     t.evals.push(ev)
     had = len(t.plugins) + len(t.notes)
@@ -322,6 +349,8 @@ fn read_package3(t: mut Tw3, c: Config, e: int, mod: str, a: [V], depth: int, at
                 if got is VObj(ks, vs):
                     add_source(&t, c, n, got, true)
             return
+    if v is VFn(id) and len(a) > 0:              # require("./plugin")({ ... })
+        v = invoke(&t.evals[n], id, a)
     if not is_missing(v):
         add_plugin(&t, c, n, v, depth + 1, at)
     if len(t.plugins) + len(t.notes) == had:
@@ -332,20 +361,26 @@ fn section3(t: mut Tw3, name: str):
     if name in t.theme or name in t.busy:
         return
     t.busy[name] = true
+    if t.v4:
+        t.raw[name] = once(unmarked(section_of(&t, name, len(t.sources) - 1)))
+    all = once(unmarked(section_of(&t, name, len(t.sources))))
+    t.theme[name] = under4(t.css, name, all, t.raw[name]) if t.v4 else all
+
+fn section_of(t: mut Tw3, name: str, count: int) V:      # by the first `count` sources
     out = V.VUndef
-    for k in 0..len(t.sources):
+    for k in 0..count:
         s = t.sources[k]
         x = member_or(t.evals[s.e], part3(t, s, "theme"), name)
         if not is_missing(x):
             out = called3(&t, s.e, x)
             break
-    for k in 0..len(t.sources):
-        s = t.sources[len(t.sources) - 1 - k]
+    for k in 0..count:
+        s = t.sources[count - 1 - k]
         x = member_or(t.evals[s.e], member_or(t.evals[s.e], part3(t, s, "theme"), "extend"), name)
         if not is_missing(x):
             add = called3(&t, s.e, x)
             out = add if is_missing(out) else extended(out, add)
-    t.theme[name] = once(unmarked(out))
+    return out
 
 fn called3(t: mut Tw3, e: int, v: V) V:
     if v is VFn(id):

@@ -45,6 +45,7 @@ struct Eval:
     cur: int
     ret: V
     returned: bool
+    jump: int               # 1 after a loop's break, 2 after its continue
     steps: int
     depth: int
     tw: str                 # node_modules/tailwindcss, for a Tailwind config
@@ -56,15 +57,24 @@ struct Eval:
 
 const EVERY = "(?:)"             # begins a /pattern/g (it matches nothing by itself)
 const MAX_STEPS = 200000
+const SKIPPING = 100             # added to the depth while a statement is only gone past
 
 fn evaluator(src: str, file: str) Eval:
-    return Eval(src, ts.toks(src), 0, file, tsconfig.dir_of(file), [], [Scope({}, -1)], 0, V.VUndef, false, 0, 0, "", {}, "", [], [], [])
+    return Eval(src, ts.toks(src), 0, file, tsconfig.dir_of(file), [], [Scope({}, -1)], 0, V.VUndef, false, 0, 0, 0, "", {}, "", [], [], [])
 
 # The config's default export, called when it's a function.
 fn eval_config(file: str) (V, Eval):
     return eval_file(file, "", [])
 
 fn eval_file(file: str, tw_dir: str, parents: [str]) (V, Eval):
+    v, e = eval_module(file, tw_dir, parents)
+    if v is VFn(id):
+        mode = V.VObj(["mode", "command", "isSsrBuild", "isPreview"], [V.VStr("development"), V.VStr("serve"), V.VBool(false), V.VBool(false)])
+        v = invoke(&e, id, [mode])
+    return v, e
+
+# A file's default export as it is (a function isn't called).
+fn eval_module(file: str, tw_dir: str, parents: [str]) (V, Eval):
     o = ts.opts()
     o.esm = true
     out = ts.transpile_with(fs.read(file), o, ts.empty_project(), "")
@@ -85,9 +95,6 @@ fn eval_file(file: str, tw_dir: str, parents: [str]) (V, Eval):
     run_until(&e, n)
     v = e.ret
     e.returned = false
-    if v is VFn(id):
-        mode = V.VObj(["mode", "command", "isSsrBuild", "isPreview"], [V.VStr("development"), V.VStr("serve"), V.VBool(false), V.VBool(false)])
-        v = invoke(&e, id, [mode])
     return v, e
 
 fn tok(e: Eval, k: int) str:
@@ -121,7 +128,7 @@ fn spent(e: mut Eval) bool:
 # ---------------------------------------------------------------- statements
 
 fn run_until(e: mut Eval, end: int):
-    while e.i < end and not e.returned and not spent(&e):
+    while e.i < end and not e.returned and e.jump == 0 and not spent(&e):
         at = e.i
         statement(&e)
         if e.i <= at:
@@ -132,7 +139,7 @@ fn block_or_one(e: mut Eval):
         end = past(e, e.i)
         e.i += 1
         run_until(&e, end - 1)
-        if not e.returned:
+        if not e.returned and e.jump == 0:
             e.i = end
     else:
         statement(&e)
@@ -144,9 +151,11 @@ fn skip_one(e: mut Eval):
         return
     r = e.returned
     v = e.ret
-    e.depth += 100                               # (calls in it give VUnk)
+    j = e.jump
+    e.depth += SKIPPING                          # (calls in it give VUnk, and it sets nothing)
     statement(&e)
-    e.depth -= 100
+    e.depth -= SKIPPING
+    e.jump = j
     e.returned = r
     e.ret = v
 
@@ -195,7 +204,7 @@ fn statement(e: mut Eval):
             e.i = end
             if t == 1:
                 block_or_one(&e)
-                if e.returned:
+                if e.returned or e.jump != 0:
                     return
             else:
                 skip_one(&e)
@@ -208,7 +217,14 @@ fn statement(e: mut Eval):
                 else:
                     skip_one(&e)
             return
-        if kw == ts.K_FOR or kw == ts.K_WHILE or kw == ts.K_TRY or kw == ts.K_SWITCH or kw == ts.K_CLASS or kw == ts.K_CATCH or kw == ts.K_FINALLY or kw == ts.K_DO:
+        if (kw == ts.K_FOR or kw == ts.K_WHILE) and ts.t_op(e.t, e.i + 1, 40):
+            loop(&e, kw == ts.K_FOR)
+            return
+        if kw == ts.K_BREAK or kw == ts.K_CONTINUE:
+            e.jump = 1 if kw == ts.K_BREAK else 2
+            e.i += 1
+            return
+        if kw == ts.K_TRY or kw == ts.K_SWITCH or kw == ts.K_CLASS or kw == ts.K_CATCH or kw == ts.K_FINALLY or kw == ts.K_DO:
             while not spent(&e) and not on(e, 123):
                 e.i = past(e, e.i) if on(e, 40) else e.i + 1
             if on(e, 123):
@@ -220,6 +236,27 @@ fn statement(e: mut Eval):
     # name = value, name.key = value
     at = e.i
     value(&e)
+    stepped = on(e, ts.O_INC) or on(e, ts.O_DEC)
+    if stepped or on(e, ts.O_ASSIGN):            # n++, n += value
+        op = tok(e, e.i).byte(0)
+        was = e.i
+        e.i += 1
+        by = V.VNum(1.0) if stepped else value(&e)
+        end = e.i
+        if e.t.kind[at] == ts.T_NAME and (op == 43 or op == 45 or op == 42 or op == 47) and tok(e, was) != "**=":
+            e.i = at
+            old = value(&e)
+            set_at(&e, at, was, apply(op, old, by))
+        e.i = end
+        return
+    if on(e, 61) and e.t.kind[at] == ts.T_NAME and e.i > at + 1 and is_local(e, tok(e, at)):
+        to = e.i
+        e.i += 1
+        v = value(&e)
+        end = e.i
+        set_at(&e, at, to, v)
+        e.i = end
+        return
     if eat(&e, 61):
         v = value(&e)
         if ts.t_op(e.t, at + 1, 61):
@@ -311,6 +348,130 @@ fn from_json(v: json.Value) V:
                 out.push(from_json(x))
             return V.VObj(keys, out)
 
+# for (const x of xs), for (const k in o), for (a; b; c), while (b): at the word.
+fn loop(e: mut Eval, is_for: bool):
+    head = e.i + 2
+    close = past(e, e.i + 1)
+    e.i = close
+    skip_one(&e)
+    after = e.i
+    e.i = head
+    if is_for and (on_kw(e, ts.K_CONST) or on_kw(e, ts.K_LET) or on_kw(e, ts.K_VAR)):
+        e.i += 1
+    pat = e.i
+    if e.i < close - 1:
+        e.i = past(e, e.i) if on(e, 123) or on(e, 91) else e.i + 1
+    each = is_for and e.i < close - 1 and tok(e, e.i) == "of"
+    keys = is_for and on_kw(e, ts.K_IN)
+    if each or keys:
+        e.i += 1
+        v = value(&e)
+        items: [V] = []
+        if keys:
+            for k in keys_of(v):
+                items.push(V.VStr(k))
+        elif v is VArr(list):
+            items = list
+        for x in items:
+            e.i = pat
+            bind_pattern(&e, x, false)
+            e.i = close
+            block_or_one(&e)
+            if e.returned or e.jump == 1 or spent(&e):
+                break
+            e.jump = 0
+    else:
+        parts: [int] = [head, head, head]        # where its three parts begin
+        if is_for:
+            n = 1
+            k = head
+            while k < close - 1 and n < 3:
+                if ts.t_op(e.t, k, 59):
+                    parts[n] = k + 1
+                    n += 1
+                k = past(e, k) if ts.t_op(e.t, k, 40) or ts.t_op(e.t, k, 123) or ts.t_op(e.t, k, 91) else k + 1
+            e.i = head
+            if not on(e, 59):
+                statement(&e)
+        while not spent(&e):
+            e.i = parts[1]
+            if e.i < close - 1 and not on(e, 59) and truth(value(&e)) != 1:
+                break
+            e.i = close
+            block_or_one(&e)
+            if e.returned or e.jump == 1:
+                break
+            e.jump = 0
+            if is_for and parts[2] < close - 1:
+                e.i = parts[2]
+                statement(&e)
+    e.jump = 0
+    if not e.returned:
+        e.i = after
+
+fn is_local(e: Eval, name: str) bool:
+    s = e.cur
+    while s >= 0:
+        if name in e.scopes[s].vars:
+            return true
+        s = e.scopes[s].up
+    return false
+
+# name.key[expr] = v, its tokens from `at` to `end`.
+fn set_at(e: mut Eval, at: int, end: int, v: V):
+    name = tok(e, at)
+    if e.depth >= SKIPPING or not is_local(e, name):
+        return
+    keys: [str] = []
+    e.i = at + 1
+    while e.i < end and not spent(&e):
+        if eat(&e, 46):
+            keys.push(tok(e, e.i))
+            e.i += 1
+        elif on(e, 91):
+            k2 = past(e, e.i)
+            e.i += 1
+            s, ok = text_of(value(&e))
+            if not ok:
+                return
+            keys.push(s)
+            e.i = k2
+        else:
+            return
+    if len(keys) == 0:
+        set_var(&e, name, v)
+        return
+    s = e.cur
+    while not (name in e.scopes[s].vars):
+        s = e.scopes[s].up
+    e.scopes[s].vars[name] = put_in(e.scopes[s].vars[name], keys, 0, v)
+
+fn put_in(o: V, keys: [str], k: int, v: V) V:
+    if k == len(keys):
+        return v
+    if o is VArr(items):
+        n = keys[k].to_int(-1)
+        out = items
+        if n >= 0 and n < len(out):
+            out[n] = put_in(items[n], keys, k + 1, v)
+        elif n == len(out):
+            out.push(put_in(V.VUndef, keys, k + 1, v))
+        return V.VArr(out)
+    ks: [str] = []
+    vs: [V] = []
+    if o is VObj(k0, v0):
+        ks = k0
+        vs = v0
+    elif not (o is VUndef):
+        return o
+    for i in 0..len(ks):
+        if ks[i] == keys[k]:
+            vs[i] = put_in(vs[i], keys, k + 1, v)
+            return V.VObj(ks, vs)
+    ks.push(keys[k])
+    vs.push(put_in(V.VUndef, keys, k + 1, v))
+    return V.VObj(ks, vs)
+
 fn declare_vars(e: mut Eval):
     at = e.i
     if on(e, 123) or on(e, 91):
@@ -375,6 +536,8 @@ fn define_var(e: mut Eval, name: str, v: V):
     e.scopes[e.cur].vars[name] = v
 
 fn set_var(e: mut Eval, name: str, v: V):
+    if e.depth >= SKIPPING:
+        return
     s = e.cur
     while s >= 0:
         if name in e.scopes[s].vars:
@@ -1082,6 +1245,15 @@ fn known_call(e: mut Eval, mod: str, name: str, a: [V]) V:
                 return V.VBool(fs.exists(p))
     if mod == "process" and name == "cwd":
         return V.VStr(e.dir)
+    if mod.starts_with("tailwindcss/") and mod.find("/util/flattenColorPalette") > 0:
+        flat: {str: V} = {}
+        flat3(cfg_arg(a, 0), "", &flat)
+        ks: [str] = []
+        vs: [V] = []
+        for k, x in flat:
+            ks.push(k)
+            vs.push(x)
+        return V.VObj(ks, vs)
     if mod == "mini-svg-data-uri":
         return V.VStr(svg_uri3(arg_str(a, 0, "")))
     if mod != "":
@@ -1125,6 +1297,14 @@ fn known_call(e: mut Eval, mod: str, name: str, a: [V]) V:
                 return V.VNum(max(x, number(cfg_arg(a, 1))))
             _:
                 return V.VUnk(name + "()")
+    if v is VStr(given) and name != "Number" and (name.ends_with("parseInt") or name.ends_with("parseFloat")):
+        s = given.trim()                         # "64rem" is 64
+        n = 1 if s.starts_with("-") or s.starts_with("+") else 0
+        dot = name.ends_with("parseInt")
+        while n < len(s) and (s.byte(n) >= 48 and s.byte(n) <= 57 or s.byte(n) == 46 and not dot):
+            dot = dot or s.byte(n) == 46
+            n += 1
+        return V.VNum(s[..n].to_float(0.0 / 0.0))
     if name == "Number" or name == "parseInt" or name == "Number.parseInt" or name == "parseFloat":
         return V.VNum(number(v))
     if name == "String":

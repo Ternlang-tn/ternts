@@ -48,7 +48,7 @@ fn tailwind3(c: Config, path: str, src: str, classes: [str]) tw.Out:
         sources = outside3(base_dir, texts(content2))
     else:
         sources = outside3(base_dir, texts(content))
-    s = tw.Sheet(tw.World(tw.load(""), tw.Theme([], {}, {}, []), [], {}, false), [], [], [], [], [], {}, {}, "")
+    s = tw.Sheet(tw.World(tw.load(""), tw.Theme([], {}, {}, []), [], {}, false, {}, {}), [], [], [], [], [], {}, {}, [], "")
     nodes = tw.imports(&s, tw.parse(src), path, tsconfig.dir_of(path), fn(spec, d) sheet_at(c, spec, d), 0)
     nodes = layers3(&w, nodes, false)
     app3(&w, nodes)

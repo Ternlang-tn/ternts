@@ -27,6 +27,11 @@ fn parse_variant(w: World, s: str) Vr:
         if c != 62 and c != 43 and c != 126 and c != 64 and sel.find("&") < 0:
             sel = "&:is(" + sel + ")"
         return Vr(true, s, "", "a", "", false, "", [], sel)
+    if s in w.customs:
+        r.root = s
+        r.kind = "s"
+        r.ok = true
+        return r
     parts = split_top(s, 47)
     if len(parts) > 2:
         return r
@@ -91,10 +96,10 @@ fn parse_variant(w: World, s: str) Vr:
 
 fn order_of(w: World, v: Vr) int:
     if v.kind == "b":
-        return w.t.variants["min"].order
+        return w.t.variants["min"].order * PLACE
     if v.root in w.customs:
         return w.customs[v.root].order
-    return w.t.variants[v.root].order
+    return w.t.variants[v.root].order * PLACE
 
 # < 0 when a comes first.
 fn compare(w: World, a: Vr, b: Vr) int:
@@ -115,6 +120,14 @@ fn compare(w: World, a: Vr, b: Vr) int:
         if a.mod != "" and b.mod != "":
             return -1 if a.mod < b.mod else 1
         return 1 if a.mod != "" else -1 if b.mod != "" else 0
+    if x == w.t.variants["min"].order * PLACE:   # a width, or a config's screen named as one was
+        p = width_of(w, a)
+        q = width_of(w, b)
+        if p == "" and q == "":
+            return 1 if a.root < b.root else -1
+        if p == "" or q == "":
+            return -1 if p == "" else 1
+        return by_size(p, q, false) if p != q else 0
     if a.kind == "b" or a.root == "min" or a.root == "max" or a.root.starts_with("@"):
         if a.value != b.value:
             return by_size(a.value, b.value, a.root == "max" or a.root == "@max")
@@ -124,6 +137,12 @@ fn compare(w: World, a: Vr, b: Vr) int:
     if a.fixed != b.fixed:
         return 1 if a.fixed else -1
     return -1 if a.value < b.value else 1
+
+fn width_of(w: World, v: Vr) str:
+    if v.kind != "s":
+        return v.value
+    name = "--breakpoint-" + v.root
+    return w.theme.vals[name] if name in w.theme.vals else ""
 
 fn by_size(a: str, b: str, down: bool) int:
     ua = unit_kind(a)

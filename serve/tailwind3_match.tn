@@ -683,19 +683,24 @@ fn nodes_of3(v: V) [tw.Node]:
 fn plugins3(w: mut World3):
     for k in 0..len(w.t.plugins):
         p = w.t.plugins[k]
-        if p.package == "@tailwindcss/typography":
-            typography3(&w, p.opts)
-        elif p.package == "@tailwindcss/container-queries":
+        if p.package == "@tailwindcss/container-queries":
             containers3(&w)
-        elif p.handler is VFn(id):
-            w.t.evals[p.e].calls = []
-            w.t.evals[p.e].theme = w.t.theme
-            w.t.evals[p.e].steps = 0
-            invoke(&w.t.evals[p.e], id, [V.VRef(TW_API, "*")])
-            calls = w.t.evals[p.e].calls
-            for c in calls:
-                if c is VCall(mod, name, a):
-                    plugin_call3(&w, p.e, name, a)
+            continue
+        for c in plugin_calls(&w.t, p, w.prefix):
+            if c is VCall(mod, name, a):
+                plugin_call3(&w, p.e, name, a)
+
+# What a plugin asks for: its calls of addUtilities() and the rest.
+fn plugin_calls(t: mut Tw3, p: Plugin3, prefix: str) [V]:
+    if p.package == "@tailwindcss/typography":
+        return typography3(t, prefix, p.opts)
+    if p.handler is VFn(id):
+        t.evals[p.e].calls = []
+        t.evals[p.e].theme = t.theme
+        t.evals[p.e].steps = 0
+        invoke(&t.evals[p.e], id, [V.VRef(TW_API, "*")])
+        return t.evals[p.e].calls
+    return []
 
 fn plugin_call3(w: mut World3, e: int, name: str, a: [V]):
     match name:

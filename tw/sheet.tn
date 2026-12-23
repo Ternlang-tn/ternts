@@ -1,5 +1,5 @@
 # A Tailwind stylesheet and the classes its app uses -> CSS. See table.tn for where the utilities
-# come from; what isn't here: JavaScript plugins and configs (@plugin, @config), prefix().
+# come from, and serve/tailwind4.tn for JavaScript plugins and configs. What isn't here: prefix().
 import fs
 import tsconfig
 
@@ -11,6 +11,43 @@ struct Out:
     sources: [str]          # @source: directories and globs to look for classes in too
     classes: [str]          # the given ones that are classes
 
+struct Js:                  # @plugin or @config
+    spec: str
+    config: bool
+    opts: [Node]            # @plugin "x" { option: value }
+    ref: bool               # from a stylesheet that's only referred to
+
+struct Given:               # a theme variable of a config's
+    name: str
+    value: str
+    opts: int
+
+struct Custom:              # a variant of a plugin's
+    name: str
+    kids: [Node]            # with @slot in it
+    order: int              # its place (-1: that of Tailwind's own; -2, -3...: a screen's)
+
+struct Extra:               # what those add
+    clear: [str]            # theme namespaces a config replaces
+    theme: [Given]
+    frames: [Node]          # @keyframes
+    base: [Node]
+    top: [Node]
+    customs: [Custom]
+    made: {str: [Utility]}
+    looks: {str: str}
+    important: bool
+    sources: [str]
+    files: [str]
+    notes: [str]
+
+fn no_extra() Extra:
+    return Extra([], [], [], [], [], [], {}, {}, false, [], [], [])
+
+const PLACE = 1000          # between two of Tailwind's variants: room for a config's screens
+const PLUGIN_AT = 1000000   # plugins' variants, then @custom-variant's
+const CUSTOM_AT = 1000000000
+
 struct Sheet:
     w: World
     files: [str]
@@ -20,19 +57,34 @@ struct Sheet:
     more: [str]             # @source inline(...)
     used: {str: bool}       # theme variables
     groups: {int: bool}
+    js: [Js]
     err: str
 
 fn is_tailwind(src: str) bool:
     return src.find("tailwindcss") >= 0 or src.find("@tailwind ") >= 0 or src.find("@apply ") >= 0 or src.find("@theme") >= 0 or src.find("@reference ") >= 0
 
-fn compile(t: Table, src: str, file: str, classes: [str], find: fn(str, str) str) Out:
-    w = World(t, Theme([], {}, {}, []), [], {}, false)
-    s = Sheet(w, [], [], [], [], [], {}, {}, "")
+fn compile(t: Table, src: str, file: str, classes: [str], find: fn(str, str) str, js: fn([Js], Theme, [str], [str]) Extra) Out:
+    w = World(t, Theme([], {}, {}, []), [], {}, false, {}, {})
+    s = Sheet(w, [], [], [], [], [], {}, {}, [], "")
     nodes = imports(&s, parse(src), file, tsconfig.dir_of(file), find, 0)
     nodes = collect(&s, nodes, false)
     given = classes
     for c in s.more:
         given.push(c)
+    paths: [str] = []
+    if asks_theme(src):
+        old_paths(nodes, &paths)
+        for u in s.w.users:
+            old_paths(u.kids, &paths)
+    for c in given:
+        if asks_theme(c):
+            old_path(decode(c), &paths)
+    if len(s.js) > 0 or len(paths) > 0:
+        words = given
+        applied(nodes, &words)
+        for u in s.w.users:
+            applied(u.kids, &words)
+        add_extra(&s, js(s.js, s.w.theme, words, paths), &nodes)
     good: [str] = []
     made: [Node] = []
     if has_utilities(nodes):
@@ -60,6 +112,80 @@ fn compile(t: Table, src: str, file: str, classes: [str], find: fn(str, str) str
         head += h + ";\n"
     return Out(head + show(out, ""), s.files, s.err, s.notes, s.sources, good)
 
+# What plugins and configs add to the stylesheet.
+fn add_extra(s: mut Sheet, x: Extra, nodes: mut [Node]):
+    for ns in x.clear:
+        keep: [str] = []
+        all = s.w.theme.names
+        for n in all:
+            if n.starts_with(ns) and s.w.theme.opts[n] & DEFAULT != 0 and not own_namespace(ns, n):
+                drop(&s.w.theme, n)
+            else:
+                keep.push(n)
+        s.w.theme.names = keep
+    for g in x.theme:
+        set_theme(&s.w.theme, g.name, g.value, g.opts)
+    for f in x.frames:
+        s.w.theme.frames.push(f)
+    if len(x.base) > 0:
+        nodes.push(Node(BLOCK, "@layer base", "", x.base))
+    for n in x.top:
+        nodes.push(n)
+    own = s.w.customs
+    for c in x.customs:
+        if c.name in own:                        # (the stylesheet's own wins)
+            continue
+        v = Variant(c.order, "s", [], "", 0, 0)
+        if c.order < -1:                         # (a screen: after the widths)
+            v.order = s.w.t.variants["min"].order * PLACE - c.order - 1
+        elif c.name in s.w.t.variants:           # (one of Tailwind's keeps its place)
+            v.order = s.w.t.variants[c.name].order * PLACE
+        elif c.order < 0:                        # (a screen named as one of Tailwind's: with the widths)
+            v.order = s.w.t.variants["min"].order * PLACE
+        slots(s, c.kids, [], "&", &v.steps)
+        v.joins = joins_of_steps(v.steps)
+        s.w.customs[c.name] = v
+    s.w.made = x.made
+    s.w.looks = x.looks
+    s.w.important = s.w.important or x.important
+    for f in x.files:
+        s.files.push(f)
+    for f in x.sources:
+        s.sources.push(f)
+    for n in x.notes:
+        s.notes.push(n)
+
+fn applied(nodes: [Node], out: mut [str]):       # every class of an @apply
+    for n in nodes:
+        if n.kind == LINE and n.name.starts_with("@apply "):
+            for c in n.name[7..].split(" "):
+                if c != "":
+                    out.push(c)
+        applied(n.kids, &out)
+
+fn asks_theme(s: str) bool:
+    return s.find("theme(") >= 0
+
+fn old_paths(nodes: [Node], out: mut [str]):     # every theme(colors.red.500)
+    for n in nodes:
+        old_path(n.value if n.kind == DECL else n.name, &out)
+        old_paths(n.kids, &out)
+
+fn old_path(s: str, out: mut [str]):
+    i = s.find("theme(")
+    while i >= 0:
+        e = close_of(s, i + 5)
+        p = theme_path(split_top(s[i + 6..e], 44)[0])
+        if p != "" and not p.starts_with("--") and not (p in out):
+            out.push(p)
+        i = s.find_from("theme(", i + 6)
+
+fn theme_path(given: str) str:                   # without its quotes and its "/ 50%"
+    name = given.trim()
+    if len(name) > 1 and (name.byte(0) == 34 or name.byte(0) == 39):
+        name = name[1..len(name) - 1]
+    return split_top(name, 47)[0].trim() if name.find("/") >= 0 else name
+
 fn property_rule(t: Table, name: str) Node:
     x = t.props[name].split("|")
     kids = [Node(DECL, "syntax", x[0] if len(x) == 3 else "|".join(x[..len(x) - 2]), []), Node(DECL, "inherits", x[len(x) - 2], [])]
@@ -76,6 +202,9 @@ fn imports(s: mut Sheet, nodes: [Node], file: str, root: str, find: fn(str, str)
         if n.kind == LINE and (n.name.starts_with("@source \"") or n.name.starts_with("@source '")):
             p = n.name[9..len(n.name) - 1]
             out.push(Node(LINE, "@source \"" + (p if p.starts_with("/") else tsconfig.join_path(tsconfig.dir_of(file), p)) + "\"", "", []))
+            continue
+        if (n.name.starts_with("@plugin ") or n.name.starts_with("@config ")) and len(n.name) > 10 and n.name.byte(9) == 46:
+            out.push(Node(n.kind, n.name[..9] + tsconfig.join_path(tsconfig.dir_of(file), n.name[9..len(n.name) - 1]) + "\"", "", n.kids))
             continue
         if n.kind != LINE or not (n.name.starts_with("@import ") or ref):
             out.push(n)
@@ -199,11 +328,10 @@ fn collect(s: mut Sheet, nodes: [Node], ref: bool) [Node]:
         if n.kind == LINE and name.starts_with("@source "):
             source(&s, name[8..].trim())
             continue
-        if n.kind == LINE and (name.starts_with("@plugin ") or name.starts_with("@config ")):
-            s.notes.push(f"{name}: Tailwind's JavaScript plugins and configs don't run here")
-            continue
-        if n.kind == BLOCK and name.starts_with("@plugin "):
-            s.notes.push(f"{name}: Tailwind's JavaScript plugins don't run here")
+        if name.starts_with("@plugin ") or name.starts_with("@config "):
+            spec = name[8..].trim()
+            if len(spec) > 2:
+                s.js.push(Js(spec[1..len(spec) - 1], name.starts_with("@config "), n.kids, ref))
             continue
         if n.kind == BLOCK and (name.starts_with("@layer") or name.starts_with("@media") or name.starts_with("@supports")):
             x = n
@@ -329,9 +457,9 @@ fn custom(s: mut Sheet, n: Node):
     rest = n.name[16..].trim()
     k = rest.find(" ")
     name = rest if k < 0 else rest[..k]
-    v = Variant(1000 + len(s.w.customs), "s", [], "", 0, 0)
+    v = Variant(CUSTOM_AT + len(s.w.customs), "s", [], "", 0, 0)
     if name in s.w.t.variants:                   # (a new `dark` keeps its place)
-        v.order = s.w.t.variants[name].order
+        v.order = s.w.t.variants[name].order * PLACE
     if n.kind == LINE:
         sel = rest[k + 1..].trim()
         if sel.starts_with("("):
@@ -346,14 +474,17 @@ fn custom(s: mut Sheet, n: Node):
             v.steps.push(Step([], ", ".join(plain)))
     else:
         slots(s, n.kids, [], "&", &v.steps)
+    v.joins = joins_of_steps(v.steps)
+    s.w.customs[name] = v
+
+fn joins_of_steps(steps: [Step]) int:
     all: [str] = []
-    for x in v.steps:
+    for x in steps:
         for a in x.ats:
             all.push(a)
         if x.sel != "&":
             all.push(x.sel)
-    v.joins = joins(all)
-    s.w.customs[name] = v
+    return joins(all)
 
 fn slots(s: Sheet, kids: [Node], ats: [str], sel: str, out: mut [Step]):
     for n in kids:
@@ -504,7 +635,8 @@ fn rules(s: mut Sheet, classes: [str], named: bool) ([Node], [str]):
             for g in u.groups:
                 s.groups[g] = true
             key = sort_key(s.w.t, u) + natural(c)
-            extra = after(before, u.nodes)
+            mine_too = u.nodes if u.own == "" or u.own == c else renamed(u.nodes, u.own, class_escape(c))
+            extra = after(before, mine_too)
             all.push(Rule(key, c, steps, inlined(s, importantly(extra) if strong else extra)))
             uses.push(mine)
     place = ranks(s.w, vars)
@@ -540,6 +672,23 @@ fn rules(s: mut Sheet, classes: [str], named: bool) ([Node], [str]):
         if len(good) == 0 or good[len(good) - 1] != r.name:
             good.push(r.name)
     return out, good
+
+# .own in nested selectors, as the class it's used as (.md\:own).
+fn renamed(nodes: [Node], own: str, to: str) [Node]:
+    out: [Node] = []
+    for n in nodes:
+        x = n
+        x.kids = renamed(n.kids, own, to)
+        if n.kind == BLOCK and not n.name.starts_with("@"):
+            i = x.name.find("." + own)
+            while i >= 0:
+                e = i + 1 + len(own)
+                if e >= len(x.name) or not is_name(x.name.byte(e)):
+                    x.name = x.name[..i + 1] + to + x.name[e..]
+                    e = i + 1 + len(to)
+                i = x.name.find_from("." + own, e)
+        out.push(x)
+    return out
 
 # `more` after `nodes`; a declaration said twice counts the last time.
 fn after(nodes: [Node], more: [Node]) [Node]:
@@ -704,6 +853,10 @@ fn theme_value(s: Sheet, inside: str, old: bool) str:
     if name in s.w.theme.vals:
         o = s.w.theme.opts[name]
         r = s.w.theme.vals[name] if plain or o & INLINE != 0 else f"var({name})" if rest == "" or rest == "initial" else f"var({name}, {rest})"
+    elif not inside.trim().starts_with("--"):
+        path = theme_path(p[0])
+        if path in s.w.looks:
+            r = s.w.looks[path]
     if len(alpha) > 1 and r != "":
         r = f"color-mix(in oklab, {r} {alpha[1].trim()}, transparent)"
     return r

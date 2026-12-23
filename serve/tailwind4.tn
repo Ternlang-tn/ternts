@@ -1,0 +1,844 @@
+# Tailwind CSS v4's @plugin and @config: JavaScript plugins and configs, read by the evaluator that
+# reads v3's (tailwind3_config.tn), as theme variables, variants and utilities for tw/. As in v4, the
+# stylesheet's own theme is over a config's, and a config's over Tailwind's.
+import fs
+import os
+import ts
+import tsconfig
+import tw
+
+struct Reg4:                # a utility of a plugin's
+    name: str
+    nodes: [tw.Node]        # one without a value
+    e: int                  # its evaluator (-1: it takes no value)
+    fn_: int
+    types: [str]
+    vals: {str: V}
+    mods: V
+    neg: bool
+
+struct Match4:              # matchVariant
+    name: str
+    e: int
+    fn_: int
+    keys: [str]
+    vals: [V]
+    sort: V
+    order: int
+
+struct Js4:
+    t: Tw3
+    x: tw.Extra
+    regs: [Reg4]
+    fixed: {str: [int]}     # name -> its places in regs
+    taking: {str: [int]}
+    matches: [Match4]
+    order: int              # the next variant's place
+
+fn js4(c: Config, path: str, list: [tw.Js], th: tw.Theme, words: [str], paths: [str]) tw.Extra:
+    dir = c.runtime + "/tw4"
+    t = Tw3([], [], [], {}, {}, [], [], true, true, th, {})
+    t.theme[FLAT] = V.VBool(true)
+    t.theme["\x00colors"] = colors3(dir)
+    configs = 0
+    refs = true
+    for s in list.reversed():
+        if s.config:
+            file = module_file4(c, path, s.spec)
+            v, e = eval_file(file, dir, []) if file != "" else (V.VUnk("there's no such file"), evaluator("", path))
+            if file != "":
+                t.files.push(file)
+            if v is VObj(ks, vs):
+                t.evals.push(e)
+                add_source(&t, c, len(t.evals) - 1, v, false)
+            else:
+                t.notes.push(f"@config \"{s.spec}\": can't read it ({why_not(v)})")
+    configs = len(t.sources)
+    for s in list.reversed():
+        if not s.config:
+            e = evaluator("", path)
+            e.tw = dir
+            t.evals.push(e)
+            file = module_file4(c, path, s.spec)
+            args: [V] = []
+            if len(s.opts) > 0:
+                args.push(options4(s.opts))
+            p = V.VCall(file if file != "" and s.spec.starts_with("/") else s.spec, "default", args)
+            add_source(&t, c, len(t.evals) - 1, V.VObj(["plugins"], [V.VArr([p])]), true)
+        refs = refs and s.ref
+    v, e = eval_file(dir + "/stubs/config.full.js", dir, [])
+    t.evals.push(e)
+    t.sources.push(Source3(len(t.evals) - 1, v))
+    finish_tw3(&t)
+    j = Js4(t, tw.no_extra(), [], {}, {}, [], tw.PLUGIN_AT)
+    if len(list) > 0:
+        if "screens" in j.t.raw:
+            j.t.raw["screens"] = widths4(j.t.raw["screens"])
+        theme4(&j)
+        for k in 0..len(j.t.plugins):
+            p = j.t.plugins[k]
+            if p.package == "@tailwindcss/container-queries":
+                continue                         # (v4 has them)
+            for call in plugin_calls(&j.t, p, ""):
+                if call is VCall(mod, name, a):
+                    plugin_call4(&j, p.e, name, a)
+        dark4(&j, configs)
+        screens4(&j)
+        container4(&j)
+        for k in 0..configs:
+            settings4(&j, k)
+        variants4(&j, words)
+        made4(&j, words)
+        if refs:                                 # (@reference takes their names, not their rules)
+            j.x.base = []
+            j.x.top = []
+    for p in paths:
+        s = plain4(theme_at(j.t.evals[0], j.t.theme, p))
+        if s != "":
+            j.x.looks[p] = s
+    j.x.files = j.t.files
+    j.x.notes = j.t.notes
+    return j.x
+
+fn module_file4(c: Config, path: str, spec: str) str:
+    if spec.starts_with("/"):
+        f = file_at(spec, true)
+        return real(f) if f != "" else ""
+    f = resolve(c.res, spec, tsconfig.dir_of(path), false)
+    return "" if f == EMPTY else f
+
+# @plugin "x" { a: 1; b: "two", three; }
+fn options4(nodes: [tw.Node]) V:
+    keys: [str] = []
+    vals: [V] = []
+    for n in nodes:
+        if n.kind != tw.DECL:
+            continue
+        items: [V] = []
+        for one in tw.split_top(n.value, 44):
+            s = one.trim()
+            x = V.VStr(s)
+            if s == "null":
+                x = V.VNull
+            elif s == "true" or s == "false":
+                x = V.VBool(s == "true")
+            elif len(s) > 1 and (s.byte(0) == 34 or s.byte(0) == 39):
+                x = V.VStr(s[1..len(s) - 1])
+            elif s != "" and is_number3(s):
+                x = V.VNum(s.to_float(0.0))
+            items.push(x)
+        keys.push(n.name)
+        vals.push(items[0] if len(items) == 1 else V.VArr(items))
+    return V.VObj(keys, vals)
+
+# ---------------------------------------------------------------- the theme
+
+const NAMES4 = {"animation": "animate", "aspectRatio": "aspect", "borderRadius": "radius", "boxShadow": "shadow", "colors": "color", "containers": "container", "fontFamily": "font", "fontSize": "text", "letterSpacing": "tracking", "lineHeight": "leading", "maxWidth": "container", "screens": "breakpoint", "transitionTimingFunction": "ease"}
+const PLAIN4 = {"borderWidth": "border-width", "outlineWidth": "outline-width", "ringColor": "ring-color", "ringWidth": "ring-width", "transitionDuration": "transition-duration", "transitionTimingFunction": "transition-timing-function"}
+
+# The variable of a theme path, without its "--" ("": it has none): colors.red.500 is color-red-500.
+fn name4(given: [str]) str:
+    if len(given) > 1 and given[1] == "DEFAULT" and given[0] in PLAIN4:
+        return "default-" + PLAIN4[given[0]]
+    if len(given) == 0 or given[0] == "container":
+        return ""
+    out: [str] = []
+    for i, p in given:
+        if p == "":
+            return ""
+        for k in 0..len(p):
+            ch = p.byte(k)
+            if not (word3(ch) or ch == 37 or ch == 47 or ch == 46):
+                return ""
+        s = NAMES4[p] if i == 0 and p in NAMES4 else p
+        if s == "1" and i != len(given) - 1:
+            s = ""
+        s = s.replace(".", "_")
+        if i == 0 or s.starts_with("-") or s == "lineHeight":
+            s = kebab3(s)
+        if not (s == "DEFAULT" and i == len(given) - 1):
+            out.push(s)
+    return "-".join(out)
+
+# A section with the stylesheet's own variables over it.
+fn under4(css: tw.Theme, name: str, given: V, own: V) V:       # own: the configs' part of it
+    p = name4([name])
+    if p == "":
+        return given
+    ns = "--" + p
+    keys: [str] = []
+    vals: [V] = []
+    if given is VObj(ks, vs):
+        keys = ks
+        vals = vs
+    elif not is_missing(given):
+        return given
+    at: {str: int} = {}
+    for i, k in keys:
+        at[k] = i
+    changed = false
+    for n in css.names:
+        if not n.starts_with(ns + "-") or tw.own_namespace(ns, n):
+            continue
+        k = n[len(ns) + 1..]
+        inner = k.find("--")
+        if inner >= 0:
+            continue
+        weak = css.opts[n] & tw.DEFAULT != 0
+        if weak and not is_missing(at_or_in4(own, k)):
+            continue
+        x = V.VStr(css.vals[n])
+        more = n + "--line-height"
+        if name == "fontSize" and more in css.vals:
+            x = V.VArr([x, V.VObj(["lineHeight"], [V.VStr(css.vals[more])])])
+        changed = true
+        if k in at:
+            vals[at[k]] = x
+        else:
+            at[k] = len(keys)
+            keys.push(k)
+            vals.push(x)
+    return V.VObj(keys, vals) if changed else given
+
+fn at_or_in4(v: V, key: str) V:                  # "gray-500" in {gray: {500: x}}
+    if v is VObj(ks, vs):
+        for i, k in ks:
+            if k == key:
+                return vs[i]
+            if key.starts_with(k + "-"):
+                x = at_or_in4(vs[i], key[len(k) + 1..])
+                if not is_missing(x):
+                    return x
+    return V.VUndef
+
+fn scalar4(v: V) bool:
+    match v:
+        VStr(s):
+            return true
+        VNum(x):
+            return true
+        _:
+            return false
+
+fn plain4(v: V) str:                             # what theme(...) in CSS gives
+    match v:
+        VArr(items):
+            if len(items) == 2 and scalar4(items[0]) and not scalar4(items[1]):
+                return text3(items[0])
+            return text3(v)
+        VObj(ks, vs):
+            for i, k in ks:
+                if k == "DEFAULT" and scalar4(vs[i]):
+                    return text3(vs[i])
+            return ""
+        _:
+            return text3(v).replace("<alpha-value>", "1") if scalar4(v) else ""
+
+fn longer4(path: [str], one: str) [str]:
+    out = path
+    out.push(one)
+    return out
+
+fn walk4(j: mut Js4, path: [str], v: V):
+    match v:
+        VArr(items):
+            if len(items) == 2 and scalar4(items[0]):
+                if items[1] is VObj(ks, vs):
+                    var4(&j, path, text3(items[0]))
+                    for i, k in ks:
+                        if scalar4(vs[i]):
+                            var4(&j, longer4(path, "-" + k), text3(vs[i]))
+                    return
+            for x in items:
+                if not scalar4(x):
+                    return
+            if path[0] == "fontSize" and len(items) > 0:
+                var4(&j, path, text3(items[0]))
+                if len(items) > 1:
+                    var4(&j, longer4(path, "-line-height"), text3(items[1]))
+            else:
+                var4(&j, path, text3(v))
+        VObj(ks, vs):
+            for i, k in ks:
+                if k != "__BARE_VALUE__":
+                    walk4(&j, longer4(path, k), vs[i])
+        _:
+            if scalar4(v):
+                var4(&j, path, text3(v))
+
+fn var4(j: mut Js4, path: [str], given: str):
+    n = name4(path)
+    if n == "":
+        return
+    v = given.replace("<alpha-value>", "1")
+    if path[0] == "opacity" and is_number3(v):
+        x = v.to_float(0.0)
+        if x >= 0.0 and x <= 1.0:
+            v = number_text(x * 100.0) + "%"
+    j.x.theme.push(tw.Given("--" + n, v, tw.INLINE | tw.REFERENCE | tw.DEFAULT))
+
+fn theme4(j: mut Js4):
+    own: {str: bool} = {}
+    for k in 0..len(j.t.sources) - 1:
+        s = j.t.sources[k]
+        th = part3(j.t, s, "theme")
+        for name in keys_of(th):
+            own[name] = true
+    for name in own.keys():
+        n = name4([name]) if name != "extend" and name != FROM_FILE else ""
+        if n != "":
+            j.x.clear.push("--" + n)
+    raw = j.t.raw
+    for name, v in raw:
+        if name == "keyframes":
+            if v is VObj(ks, vs):
+                for i, k in ks:
+                    j.x.frames.push(tw.Node(tw.BLOCK, "@keyframes " + k, "", nodes4(vs[i])))
+        elif not is_missing(v):
+            walk4(&j, [name], v)
+    for one in ["sans|--font-sans|--default-font", "mono|--font-mono|--default-mono-font"]:
+        p = one.split("|")
+        f = at_or_in4(raw["fontFamily"], p[0]) if "fontFamily" in raw else V.VUndef
+        if is_missing(f) or p[1] in j.t.css.opts and j.t.css.opts[p[1]] & tw.DEFAULT == 0:
+            continue
+        o = tw.INLINE | tw.DEFAULT
+        j.x.theme.push(tw.Given(p[2] + "-family", plain4(f), o))
+        for q in ["fontFeatureSettings|-feature-settings", "fontVariationSettings|-variation-settings"]:
+            k = q.find("|")
+            s = "normal"
+            if f is VArr(items):
+                x = member(j.t.evals[0], cfg_arg(items, 1), q[..k])
+                if scalar4(x):
+                    s = text3(x)
+            j.x.theme.push(tw.Given(p[2] + q[k + 1..], s, o))
+
+# ---------------------------------------------------------------- a config's other settings
+
+fn setting4(j: Js4, count: int, name: str) V:    # the first config's that has it
+    for k in 0..count:
+        v = part3(j.t, j.t.sources[k], name)
+        if not is_missing(v):
+            return v
+    return V.VUndef
+
+fn dark4(j: mut Js4, count: int):
+    v = setting4(j, count, "darkMode")
+    kind = ""
+    sel = ".dark"
+    forms: [str] = []
+    if v is VArr(items):
+        kind = text_or(cfg_arg(items, 0), "")
+        forms = texts(cfg_arg(items, 1))
+        if len(forms) > 0:
+            sel = forms[0]
+    else:
+        kind = text_or(v, "")
+    match kind:
+        "selector":
+            variant4(&j, "dark", [f"&:where({sel}, {sel} *)"], -1)
+        "class":
+            variant4(&j, "dark", [f"&:is({sel} *)"], -1)
+        "media":
+            variant4(&j, "dark", ["@media (prefers-color-scheme: dark)"], -1)
+        "variant":
+            if len(forms) > 0:
+                variant4(&j, "dark", forms, -1)
+        _:
+            pass
+
+# Screens that aren't just a width (those are theme variables): {max: "639px"}, {raw: "print"}, lists.
+fn screens4(j: mut Js4):
+    if not ("screens" in j.t.raw):
+        return
+    n = 0
+    if j.t.raw["screens"] is VObj(ks, vs):
+        for i, k in ks:
+            css = "--breakpoint-" + k
+            if scalar4(vs[i]) or css in j.t.css.opts and j.t.css.opts[css] & tw.DEFAULT == 0:
+                continue
+            parts: [str] = []
+            items = [vs[i]]
+            if vs[i] is VArr(list):
+                items = list
+            for x in items:
+                lo = text_or(member(j.t.evals[0], x, "min"), "undefined")
+                hi = text_or(member(j.t.evals[0], x, "max"), "undefined")
+                raw = text_or(member(j.t.evals[0], x, "raw"), "undefined")
+                if x is VStr(s):
+                    lo = s
+                if raw != "undefined":
+                    parts.push(raw)
+                    continue
+                parts.push("(" + (hi + " >= " if hi != "undefined" else "") + "width" + (" >= " + lo if lo != "undefined" else "") + ")")
+            n += 1
+            at = -1 if css in j.t.css.vals else -1 - n
+            j.x.customs.push(tw.Custom(k, [tw.Node(tw.BLOCK, "@media " + ", ".join(parts), "", [tw.Node(tw.LINE, "@slot", "", [])])], at))
+
+fn widths4(v: V) V:                              # {md: {min: "1px"}} is {md: "1px"}
+    if v is VObj(ks, vs):
+        out = vs
+        for i in 0..len(ks):
+            if vs[i] is VObj(k2, v2):
+                if len(k2) == 1 and k2[0] == "min":
+                    out[i] = v2[0]
+        return V.VObj(ks, out)
+    return v
+
+fn container4(j: mut Js4):
+    if not ("container" in j.t.raw):
+        return
+    given = j.t.raw["container"]
+    ev = j.t.evals[0]
+    out: [tw.Node] = []
+    if truth(member_or(ev, given, "center")) == 1:
+        out.push(tw.Node(tw.DECL, "margin-inline", "auto", []))
+    pad = member_or(ev, given, "padding")
+    pads = pad
+    if pad is VObj(ks, vs):
+        pads = member(ev, pad, "DEFAULT")
+    if scalar4(pads):
+        out.push(tw.Node(tw.DECL, "padding-inline", text3(pads), []))
+    points: {str: str} = {}                      # the breakpoints there'll be
+    for n in j.t.css.names:
+        if n.starts_with("--breakpoint-"):
+            points[n[13..]] = j.t.css.vals[n]
+    if "--breakpoint" in j.x.clear:
+        points = {}
+    for g in j.x.theme:
+        if g.name.starts_with("--breakpoint-"):
+            points[g.name[13..]] = g.value
+    screens = member_or(ev, given, "screens")
+    sized: [str] = []
+    if screens is VObj(ks, vs):
+        least = ""
+        for k in points.keys():
+            if least == "" or tw.by_size(points[k], points[least], false) < 0:
+                least = k
+        if least != "":
+            out.push(tw.Node(tw.BLOCK, f"@media (width >= {points[least]})", "", [tw.Node(tw.DECL, "max-width", "none", [])]))
+        for i, k in ks:
+            w = vs[i] if scalar4(vs[i]) else member(ev, vs[i], "min")
+            if not scalar4(w):
+                continue
+            kids = [tw.Node(tw.DECL, "max-width", text3(w), [])]
+            p = member_or(ev, pad, k)
+            if scalar4(p):
+                kids.push(tw.Node(tw.DECL, "padding-inline", text3(p), []))
+            sized.push(k)
+            out.push(tw.Node(tw.BLOCK, f"@media (width >= {text3(w)})", "", kids))
+    elif pad is VObj(ks, vs):
+        list: [str] = []
+        for k in ks:
+            if k != "DEFAULT" and k in points:
+                list.push(k)
+        for a in 1..len(list):
+            b = a
+            while b > 0 and tw.by_size(points[list[b]], points[list[b - 1]], false) < 0:
+                x = list[b]
+                list[b] = list[b - 1]
+                list[b - 1] = x
+                b -= 1
+        for k in list:
+            out.push(tw.Node(tw.BLOCK, f"@media (width >= {points[k]})", "", [tw.Node(tw.DECL, "padding-inline", text3(member(ev, pad, k)), [])]))
+    if len(out) > 0:
+        add_reg4(&j, Reg4("container", out, -1, -1, [], {}, V.VUndef, false))
+
+fn settings4(j: mut Js4, k: int):
+    s = j.t.sources[k]
+    ev = j.t.evals[s.e]
+    content = member_or(ev, s.v, "content")
+    if content is VObj(ks, vs):
+        content = member_or(ev, content, "files")
+    for f in outside3(ev.dir, texts(content)):
+        j.x.sources.push(f)
+    imp = member_or(ev, s.v, "important")
+    if truth(imp) == 1:
+        if imp is VStr(sel):
+            j.t.notes.push(f"tailwind: `important: \"{sel}\"` isn't supported with v4")
+        else:
+            j.x.important = true
+    prefix = text_or(member_or(ev, s.v, "prefix"), "")
+    if prefix != "" and prefix != "undefined":
+        j.t.notes.push("tailwind: `prefix` isn't supported with v4 yet")
+
+# ---------------------------------------------------------------- what plugins call
+
+# A CSS-in-JS object's rules, as v4 writes them (numbers without a unit).
+fn nodes4(v: V) [tw.Node]:
+    out: [tw.Node] = []
+    if v is VArr(items):
+        for x in items:
+            for n in nodes4(x):
+                out.push(n)
+    if v is VObj(ks, vs):
+        for i, k in ks:
+            name = kebab3(k) if not k.starts_with("--") else k
+            match vs[i]:
+                VObj(k2, v2):
+                    out.push(tw.Node(tw.BLOCK, k, "", nodes4(vs[i])) if len(k2) > 0 or not k.starts_with("@") else tw.Node(tw.LINE, k, "", []))
+                VArr(items):
+                    for x in items:
+                        if scalar4(x):           # (a list's name stays as it's written)
+                            out.push(tw.Node(tw.DECL, k, text3(x), []))
+                        else:
+                            out.push(tw.Node(tw.BLOCK, k, "", nodes4(x)))
+                VStr(s):
+                    if s == "@slot":
+                        out.push(tw.Node(tw.BLOCK, k, "", [tw.Node(tw.LINE, "@slot", "", [])]))
+                    else:
+                        out.push(tw.Node(tw.DECL, name, s, []))
+                VNum(x):
+                    out.push(tw.Node(tw.DECL, name, number_text(x), []))
+                VBool(b):
+                    if b:
+                        out.push(tw.Node(tw.DECL, name, "true", []))
+                _:
+                    pass
+    return out
+
+fn plugin_call4(j: mut Js4, e: int, name: str, a: [V]):
+    match name:
+        "addBase":
+            for n in nodes4(cfg_arg(a, 0)):
+                j.x.base.push(n)
+        "addUtilities" | "addComponents":
+            utilities4(&j, cfg_arg(a, 0))
+        "matchUtilities" | "matchComponents":
+            o = cfg_arg(a, 1)
+            ev = j.t.evals[e]
+            types = texts(member_or(ev, o, "type"))
+            vals: {str: V} = {}
+            given = member_or(ev, o, "values")
+            if "color" in types:
+                for w in ["inherit|inherit", "transparent|transparent", "current|currentcolor"]:
+                    k = w.find("|")
+                    vals[w[..k]] = V.VStr(w[k + 1..])
+                flat3(given, "", &vals)
+            elif given is VObj(ks, vs):
+                for i, k in ks:
+                    vals[k] = vs[i]
+            neg = truth(member_or(ev, o, "supportsNegativeValues")) == 1
+            if cfg_arg(a, 0) is VObj(ks, vs):
+                for i, k in ks:
+                    if vs[i] is VFn(id):
+                        add_reg4(&j, Reg4(k, [], e, id, types, vals, member_or(ev, o, "modifiers"), neg))
+        "addVariant":
+            v = cfg_arg(a, 1)
+            if v is VObj(ks, vs):
+                j.x.customs.push(tw.Custom(arg_str(a, 0, ""), nodes4(v), j.order))
+                j.order += tw.PLACE
+            elif len(texts(v)) > 0:
+                at = j.order
+                variant4(&j, arg_str(a, 0, ""), texts(v), at)
+                j.order += tw.PLACE
+            else:
+                j.t.notes.push(f"tailwind: a plugin's variant {arg_str(a, 0, "")}: can't be read; it has no effect")
+        "matchVariant":
+            o = cfg_arg(a, 2)
+            ev = j.t.evals[e]
+            keys: [str] = []
+            vals: [V] = []
+            if member_or(ev, o, "values") is VObj(ks, vs):
+                for turn in 0..2:                # (JavaScript puts whole-number keys first, in order)
+                    for i, k in ks:
+                        if tw.is_whole(k) != (turn == 0):
+                            continue
+                        keys.push(k)
+                        vals.push(vs[i])
+                        at = len(keys) - 1
+                        while turn == 0 and at > 0 and keys[at - 1].to_int(0) > k.to_int(0):
+                            keys[at] = keys[at - 1]
+                            vals[at] = vals[at - 1]
+                            at -= 1
+                        keys[at] = k
+                        vals[at] = vs[i]
+            if cfg_arg(a, 1) is VFn(id):
+                j.matches.push(Match4(arg_str(a, 0, ""), e, id, keys, vals, member_or(ev, o, "sort"), j.order))
+                j.order += tw.PLACE
+        _:
+            j.t.notes.push(f"tailwind: a plugin uses {name}(), which isn't supported")
+
+fn variant4(j: mut Js4, name: str, forms: [str], order: int):
+    kids: [tw.Node] = []
+    for f in forms:
+        if f.find(":merge(") >= 0:               # (v3's own way to group-*: v4 does that itself)
+            return
+        for n in form4(f):
+            kids.push(n)
+    j.x.customs.push(tw.Custom(name, kids, order))
+
+fn form4(f: str) [tw.Node]:
+    if f.trim().ends_with("}"):                  # "@media x { &:hover }"
+        k = f.find("}")
+        return tw.parse(f[..k] + "{@slot}}" + f[k + 1..])
+    return [tw.Node(tw.BLOCK, f.trim(), "", [tw.Node(tw.LINE, "@slot", "", [])])]
+
+fn add_reg4(j: mut Js4, r: Reg4):
+    at = len(j.regs)
+    j.regs.push(r)
+    if r.e < 0:
+        if not (r.name in j.fixed):
+            j.fixed[r.name] = []
+        j.fixed[r.name].push(at)
+        return
+    names = [r.name]
+    if r.neg:
+        names.push("-" + r.name)
+    for n in names:
+        if not (n in j.taking):
+            j.taking[n] = []
+        j.taking[n].push(at)
+
+# {".a, .b:hover": {...}}: what each class gets, with "&" for it.
+fn utilities4(j: mut Js4, v: V):
+    if v is VArr(items):
+        both: [str] = []
+        rules: [V] = []
+        for x in items:
+            if x is VObj(ks, vs):
+                for i, k in ks:
+                    both.push(k)
+                    rules.push(vs[i])
+        utilities4(&j, V.VObj(both, rules))
+        return
+    names: [str] = []
+    made: {str: [tw.Node]} = {}
+    if v is VObj(ks, vs):
+        for i, k in ks:
+            if k.starts_with("@keyframes "):
+                j.x.top.push(tw.Node(tw.BLOCK, k, "", nodes4(vs[i])))
+                continue
+            for one in tw.split_top(k, 44):
+                sel = one.trim()
+                for spot in class_spots3(sel):
+                    if inside_not4(sel[..spot.from_]):
+                        continue
+                    if not (spot.name in made):
+                        names.push(spot.name)
+                        made[spot.name] = []
+                    around = sel[..spot.from_] + "&" + sel[spot.to..]
+                    body = nodes4(vs[i])
+                    if around == "&":
+                        for n in body:
+                            made[spot.name].push(n)
+                    else:
+                        made[spot.name].push(tw.Node(tw.BLOCK, around, "", body))
+    for n in names:
+        add_reg4(&j, Reg4(n, made[n], -1, -1, [], {}, V.VUndef, false))
+
+fn inside_not4(before: str) bool:                # in :not(...) or :nth-child(...)
+    open: [bool] = []
+    for i in 0..len(before):
+        if before.byte(i) == 40:
+            h = before[..i]
+            open.push(h.ends_with(":not") or h.ends_with(":nth-child") or h.ends_with(":nth-last-child"))
+        elif before.byte(i) == 41 and len(open) > 0:
+            open.pop()
+    return true in open
+
+# ---------------------------------------------------------------- the classes and variants in use
+
+fn made4(j: mut Js4, words: [str]):
+    if len(j.regs) == 0:
+        return
+    for w in words:
+        parts = tw.split_top(w, 58)
+        base = parts[len(parts) - 1]
+        if base.ends_with("!"):
+            base = base[..len(base) - 1]
+        elif base.starts_with("!"):
+            base = base[1..]
+        if base == "" or base in j.x.made:
+            continue
+        got: [tw.Utility] = []
+        for x in class4(&j, base):
+            got.push(x)
+        if len(got) > 0:
+            j.x.made[base] = got
+
+fn class4(j: mut Js4, base: str) [tw.Utility]:
+    out: [tw.Utility] = []
+    if base in j.fixed:
+        for k in j.fixed[base]:
+            out.push(tw.Utility(true, j.regs[k].nodes, [], "", base))
+    if len(j.taking) == 0:
+        return out
+    parts = tw.split_top(base, 47)
+    if len(parts) > 2 or parts[0] == "" or len(parts) == 2 and parts[1] == "":
+        return out
+    name = parts[0]
+    m = parts[1] if len(parts) == 2 else ""
+    ends = [len(name)]
+    stop = len(name)
+    b = name.find("[")
+    p = name.find("(")
+    if b >= 0:
+        stop = b
+    if p >= 0 and p < stop:
+        stop = p
+    for i in 1..stop:
+        if name.byte(i) == 45:
+            ends.push(i)
+    for e in ends:
+        root = name[..e]
+        if not (root in j.taking):
+            continue
+        places = j.taking[root]
+        for k in places:
+            r = j.regs[k]
+            nodes = valued4(&j, r, name[e + 1..] if e < len(name) else "", e < len(name), m, root != r.name)
+            if len(nodes) > 0:
+                out.push(tw.Utility(true, nodes, [], "", r.name))
+    return out
+
+fn valued4(j: mut Js4, r: Reg4, rest: str, has: bool, m: str, neg: bool) [tw.Node]:
+    none: [tw.Node] = []
+    v = V.VUndef
+    whole = false                                # the modifier is part of the value: 1/2
+    if not has:
+        if "DEFAULT" in r.vals:
+            v = r.vals["DEFAULT"]
+    else:
+        a = tw.asked(rest)
+        if a.kind == "bad" or rest == "":
+            return none
+        if a.kind != "named":
+            if len(r.types) > 0 and not ("any" in r.types):
+                if a.hint != "":
+                    if not (a.hint in r.types):
+                        return none
+                elif a.kind == "(" or not fits_any4(r.types, a.text):
+                    return none
+            v = V.VStr(a.text)
+        elif m != "" and (rest + "/" + m) in r.vals:
+            v = r.vals[rest + "/" + m]
+            whole = true
+        elif rest in r.vals and rest != "__BARE_VALUE__":
+            v = r.vals[rest]
+        elif "__BARE_VALUE__" in r.vals and tw.is_whole(rest):
+            v = V.VStr(text3(r.vals["__BARE_VALUE__"]).replace("{n}", rest))
+    if is_missing(v):
+        return none
+    mod = V.VNull
+    if m != "":
+        a = tw.asked(m)
+        if a.kind != "named" or text_or(r.mods, "") == "any":
+            mod = V.VStr(a.text)
+        elif r.mods is VObj(ks, vs) and m in ks:
+            mod = member(j.t.evals[r.e], r.mods, m)
+        elif "color" in r.types and is_number3(m):
+            mod = V.VStr(m + "%")
+        elif not whole:
+            return none
+    if "color" in r.types and mod is VStr(s):
+        p = s
+        if is_number3(s):
+            p = number_text(s.to_float(0.0) * 100.0) + "%"
+        if p != "100%":
+            v = V.VStr(f"color-mix(in oklab, {text3(v)} {p}, transparent)")
+    if neg:
+        v = V.VStr(f"calc({text3(v)} * -1)")
+    j.t.evals[r.e].steps = 0
+    j.t.evals[r.e].theme = j.t.theme
+    return nodes4(invoke(&j.t.evals[r.e], r.fn_, [v, V.VObj(["modifier"], [mod])]))
+
+fn fits_any4(types: [str], v: str) bool:
+    for t in types:
+        if tw.fits(t, v):
+            return true
+    return false
+
+# matchVariant's variants are made for the values in use, and put in its order.
+fn variants4(j: mut Js4, words: [str]):
+    if len(j.matches) == 0:
+        return
+    seen: {str: bool} = {}
+    pieces: [str] = []
+    for w in words:
+        if w.find(":") < 0:
+            continue
+        parts = tw.split_top(w, 58)
+        for i in 0..len(parts) - 1:
+            p = parts[i]
+            while true:
+                if p in seen:
+                    break
+                seen[p] = true
+                pieces.push(p)
+                cut = ""
+                for pre in ["group-", "peer-", "has-", "not-", "in-"]:
+                    if p.starts_with(pre):
+                        cut = pre
+                if cut == "":
+                    break
+                p = p[len(cut)..]
+    for k in 0..len(j.matches):
+        one = j.matches[k]
+        names: [str] = []
+        vals: [V] = []
+        ranks: [int] = []
+        for p in pieces:
+            parts = tw.split_top(p, 47)
+            if len(parts) > 2:
+                continue
+            key = "DEFAULT"
+            if parts[0] != one.name:
+                if not parts[0].starts_with(one.name + ("" if one.name == "@" else "-")):
+                    continue
+                key = parts[0][len(one.name) + (0 if one.name == "@" else 1)..]
+            v = V.VUndef
+            rank = len(one.keys)
+            a = tw.asked(key)
+            if a.kind == "named":
+                for i in 0..len(one.keys):
+                    if one.keys[i] == key:
+                        v = one.vals[i]
+                        rank = i
+            elif a.kind != "bad":
+                v = V.VStr(a.text)
+            if not scalar4(v):
+                continue
+            mod = V.VStr(tw.asked(parts[1]).text) if len(parts) == 2 else V.VNull
+            j.t.evals[one.e].steps = 0
+            j.t.evals[one.e].theme = j.t.theme
+            forms = texts(invoke(&j.t.evals[one.e], one.fn_, [v, V.VObj(["modifier"], [mod])]))
+            if len(forms) == 0:
+                continue
+            variant4(&j, p, forms, 0)
+            x = V.VObj(["value", "modifier"], [v, mod])
+            at = len(names)
+            names.push(p)
+            vals.push(x)
+            ranks.push(rank)
+            while at > 0 and before4(&j, one, x, rank, vals[at - 1], ranks[at - 1]):
+                names[at] = names[at - 1]
+                vals[at] = vals[at - 1]
+                ranks[at] = ranks[at - 1]
+                at -= 1
+            names[at] = p
+            vals[at] = x
+            ranks[at] = rank
+        place: {str: int} = {}
+        for i, n in names:
+            place[n] = i
+        for i in 0..len(j.x.customs):
+            n = j.x.customs[i].name
+            if n in place and j.x.customs[i].order == 0:
+                j.x.customs[i].order = one.order + min(place[n], tw.PLACE - 1)
+
+fn before4(j: mut Js4, one: Match4, a: V, ra: int, b: V, rb: int) bool:
+    if one.sort is VFn(id):
+        return number(invoke(&j.t.evals[one.e], id, [a, b])) < 0.0
+    if ra != rb:
+        return ra < rb
+    return text3(member(j.t.evals[one.e], a, "value")) < text3(member(j.t.evals[one.e], b, "value"))
+
+fn print_tailwind4(sheet: str, classes: str, runtime: str):
+    c = Config(tsconfig.dir_of(sheet), ts.opts(), plain_resolver(), false, "", "", runtime)
+    t = tw.load(fs.read(runtime + "/tailwind.txt"))
+    out = tw.compile(t, fs.read(sheet), sheet, fs.read(classes).split("\n"), fn(spec, dir) sheet_at(c, spec, dir), fn(list, th, words, paths) js4(c, sheet, list, th, words, paths))
+    if out.err != "":
+        os.eprint("error: " + out.err)
+    for n in out.notes:
+        os.eprint("note: " + n)
+    print(out.css)

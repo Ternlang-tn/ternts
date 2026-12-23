@@ -1,7 +1,11 @@
-# tests/tailwind3.mjs runs this: SHEET CLASSES js/serve -> the CSS, with the tailwind.config beside SHEET.
+# tests/tailwind3.mjs and tailwind4.mjs run this: SHEET CLASSES js/serve [4] -> the CSS, by Tailwind
+# v3 with the tailwind.config beside SHEET, or by v4.
 import os
 import serve
 
 fn main():
     a = os.args()
-    serve.print_tailwind3(a[1], a[2], a[3])
+    if len(a) > 4:
+        serve.print_tailwind4(a[1], a[2], a[3])
+    else:
+        serve.print_tailwind3(a[1], a[2], a[3])

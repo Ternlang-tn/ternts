@@ -26,7 +26,7 @@ fn tailwind(c: Config, path: str, src: str, classes: [str]) tw.Out:
     if tailwind_of(c, path, src) == 3:
         return tailwind3(c, path, src, classes)
     t = tw.load(fs.read(c.runtime + "/tailwind.txt"))
-    return tw.compile(t, src, path, classes, fn(spec, dir) sheet_at(c, spec, dir))
+    return tw.compile(t, src, path, classes, fn(spec, dir) sheet_at(c, spec, dir), fn(list, th, words, paths) js4(c, path, list, th, words, paths))
 
 fn sheet_at(c: Config, given: str, dir: str) str:
     spec, changed = aliased(c.res.aliases, given)

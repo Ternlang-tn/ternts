@@ -61,8 +61,8 @@ Vite plugins don't run; it names each one it skips when it starts.
 
 Tailwind CSS v4 is built in too: `@theme`, `@utility`, `@custom-variant`, `@apply`, `@source` and the
 rest, with the same rules in the same order as Tailwind's own compiler over its whole class list
-(`tests/tailwind.mjs`). Its JavaScript plugins and configs (`@plugin`, `@config`) and `prefix()`
-aren't supported.
+(`tests/tailwind.mjs`). `@plugin` and `@config` work too, for the same plugins as v3 below and those
+an app writes itself (`tests/tailwind4.mjs`). `prefix()` isn't supported.
 
 So is Tailwind CSS v3, with `tailwind.config.js` (or `.ts`), presets, `@layer`, `@apply`, `theme()`
 and plugins: `tailwindcss-animate`, Tailwind's own four (typography, forms, aspect-ratio,
