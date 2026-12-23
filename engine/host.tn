@@ -43,7 +43,10 @@ struct Host:
     late: {str: str}                 # what the hooks looked at so far that isn't a module: a plugin may remember it
     modules: {str: bool}
     skipped: [Call]                  # answered from the cache, so the running plugins never heard of them
+    told: {str: str}                 # per question, the last call the plugins heard or have waiting in `skipped`
     done: {str: int}                 # the calls so far, per file
+    warmed: int                      # functions in the list on disk (snap.tn)
+    opened: int                      # files loaded before anything was asked
     hist: int
     probed: bool
     files: {str: Known}
@@ -110,7 +113,7 @@ fn checkout_of(root: str) str:
 
 fn new_host(root: str, mode: str, command: str, skip: str, hot: str, dir: str) Host:
     r = fs.realpath(root)
-    h = Host(r, checkout_of(r), [mode, command, skip, hot], "automatic react React.createElement React.Fragment", dir, [], "", false, "", false, false, false, false, false, "", "", {}, [], [], {}, {}, [], {}, 0, false, {}, false, {}, {}, {}, {}, 0, false, -1, 0, 0, 0, "")
+    h = Host(r, checkout_of(r), [mode, command, skip, hot], "automatic react React.createElement React.Fragment", dir, [], "", false, "", false, false, false, false, false, "", "", {}, [], [], {}, {}, [], {}, {}, 0, 0, 0, false, {}, false, {}, {}, {}, {}, 0, false, -1, 0, 0, 0, "")
     if dir != "":
         t = unpack(fs.read(files_at(h)))
         for i in 0..len(t) / 4:
@@ -229,6 +232,8 @@ fn start(h: mut Host):
     h.started = int((time.now() - t0) * 1000.0)
     seen = h.vm[0].seen
     h.vm[0].seen = {}
+    h.vm[0].compiled = []
+    h.opened = len(h.vm[0].srcs)
     if r[0] != "ok":
         h.err = r[1]
         return
@@ -364,6 +369,7 @@ fn look_again(h: mut Host):
 fn save(h: mut Host):
     if h.dir == "":
         return
+    keep_warm(&h)
     if len(h.new_keys) > 0:
         out: [str] = []
         for i in 0..len(h.new_keys):
@@ -445,6 +451,10 @@ fn hear(h: mut Host, c: Call):                   # a load or transform that happ
     h.done[f] = (h.done[f] if f in h.done else 0) ^ x
 
 fn run_live(h: mut Host, op: str, a: str, b: str) [str]:
+    seen = h.vm[0].seen                          # what the call before looked at, whether its answer was kept or not
+    for k, x in seen:
+        if not (k in h.modules) and not k.starts_with("S ") and not k.starts_with("H "):
+            h.late[k] = x
     h.vm[0].seen = {}
     h.vm[0].clock = []
     h.vm[0].diced = false
@@ -454,7 +464,12 @@ fn run_live(h: mut Host, op: str, a: str, b: str) [str]:
         for n in r[2].split("\n"):
             if n != "":
                 h.vm[0].seen["H " + n] = head_hash(h, n)
+    if of_module(op):
+        h.told[op + a] = call_hash(b, r)
     return r
+
+fn call_hash(b: str, r: [str]) str:
+    return short_hash(pack([b]) + pack(r))
 
 fn replay(h: mut Host, file: str):               # tells the running plugins what the cache answered ("": all of it)
     rest: [Call] = []
@@ -499,8 +514,9 @@ fn question(h: mut Host, op: str, a: str, b: str) [str]:
                     out.push(b if x == AS_GIVEN else show_root(h, x))
                 c = Call(op, a, b, out)
                 hear(&h, c)
-                if of_module(op):
-                    h.skipped.push(c)
+                if of_module(op) and not (op + a in h.told and h.told[op + a] == call_hash(b, out)):
+                    h.skipped.push(c)        # (one they heard last needn't be said again)
+                    h.told[op + a] = call_hash(b, out)
                 h.hits += 1
                 return out
     start(&h)
@@ -583,10 +599,6 @@ fn remember(h: mut Host, key: str, any: str, b: str, r: [str], real: bool):
         if keep_answer(&h, any, x):
             h.new_keys.push(any)
             h.new_vals.push(x)
-    seen = h.vm[0].seen
-    for k, x in seen:
-        if not (k in h.modules) and not k.starts_with("S "):
-            h.late[k] = x
 
 # Do this project's transforms depend on the files transformed before? One the cache answered, run now, says.
 fn probe(h: mut Host, a: str):

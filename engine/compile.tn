@@ -1021,6 +1021,8 @@ fn compile_fn(vm: mut Vm, id: int):
         ret_nothing(&vm, &c)
     if vm.throwing:
         return
+    if vm.tracing:
+        vm.compiled.push(id)
     vm.finfo[id * 8] = len(vm.code)
     vm.finfo[id * 8 + 1] = c.maxreg + 1
     vm.finfo[id * 8 + 2] = np

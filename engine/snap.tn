@@ -11,6 +11,7 @@ import fs
 import json
 import math
 import os
+import task
 import time
 
 const SNAPSHOTS = 6                              # projects whose engine is kept
@@ -149,52 +150,73 @@ fn frozen(v: Vm, key: str) str:
     put_text(&o, json.encode(r))
     return o.w.bytes()
 
+struct Part:
+    xs: [int]
+    fine: bool
+
+fn part_at(s: str, at: int, key: str) Part:
+    o = Ice(binary.writer(), s, at, key, false)
+    xs: [int] = []
+    take_ints(&o, &xs)
+    return Part(xs, not o.bad)
+
+fn text_at(s: str, at: int, key: str) str:
+    o = Ice(binary.writer(), s, at, key, false)
+    x = take_text(&o)
+    return x if not o.bad else ""
+
+fn rest_at(s: str, at: int, key: str) [Vm]:      # all but the big arrays
+    n = new_vm()
+    n.heap = []
+    n.chars = []
+    return [n] if json.decode(text_at(s, at, key), &n) else []
+
 fn thawed(s: str, key: str) [Vm]:                # [] when it isn't one, or not for this key
     o = Ice(binary.writer(), s, 0, key, false)
-    n = new_vm()
-    heap = n.heap
-    n.heap = []
-    chars = n.chars
-    n.chars = []
-    stack = n.stack
-    frames = n.frames
+    at: [int] = []                               # where each part starts, all but the first two read by others
+    for i in 0..15:
+        at.push(o.at)
+        skip_part(&o, 1 if i == 0 or i == 12 or i == 14 else 8)
+    if o.bad:
+        return []
+    rest = task.spawn(fn() rest_at(s, at[14], key))
+    src = task.spawn(fn() text_at(s, at[12], key))
+    parts = at[2..12].map(fn(a) task.spawn(fn() part_at(s, a, key)))
+    nums = part_at(s, at[13], key)
+    big = new_vm()
+    heap = big.heap
+    big.heap = []
+    chars = big.chars
+    big.chars = []
+    o.at = 0
     take_bytes(&o, &chars)
     take_ints(&o, &heap)
-    from_: [Ice] = []
-    for i in 0..10:
-        from_.push(o)
-        skip_part(&o, 8)
-    parts: [[int]] = [[]] * 10
-    fine = [false] * 10
-    parallel for i in 0..10:
-        x = from_[i]
-        xs: [int] = []
-        take_ints(&x, &xs)
-        parts[i] = xs
-        fine[i] = not x.bad
-    for f in fine:
-        o.bad = o.bad or not f
-    src = take_text(&o)
-    bits: [int] = []
-    take_ints(&o, &bits)
-    if o.bad or not json.decode(take_text(&o), &n) or o.bad:
+    got = rest.join()
+    text = src.join()
+    p = parts.map(fn(x) x.join())
+    if o.bad or not nums.fine or text == "" or len(got) == 0:
         return []
+    for x in p:
+        if not x.fine:
+            return []
+    n = got[0]
+    got = []
     n.heap = heap
     n.chars = chars
-    n.stack = stack
-    n.frames = frames
-    n.code = parts[0]
-    n.lines = parts[1]
-    n.toks = parts[2]
-    n.tpos = parts[3]
-    n.ic = parts[4]
-    n.wide_ic = parts[5]
-    n.atom_val = parts[6]
-    n.atom_idx = parts[7]
-    n.atom_tab = parts[8]
-    n.finfo = parts[9]
-    n.src = src
-    n.nums = bits.map(fn(x) math.from_bits(x))
+    n.stack = big.stack
+    n.frames = big.frames
+    n.code = p[0].xs
+    n.lines = p[1].xs
+    n.toks = p[2].xs
+    n.tpos = p[3].xs
+    n.ic = p[4].xs
+    n.wide_ic = p[5].xs
+    n.atom_val = p[6].xs
+    n.atom_idx = p[7].xs
+    n.atom_tab = p[8].xs
+    n.finfo = p[9].xs
+    n.src = text
+    n.nums = nums.xs.map(fn(x) math.from_bits(x))
     n.mono -= float(time.mono_ns()) / 1000000.0
     return [n]
 
@@ -216,11 +238,81 @@ fn snap_key(h: mut Host, seen: str) str:
 fn snap_file(h: Host) str:                       # (the engine holds full paths: each checkout has its own)
     return h.dir + "/engines/" + short_hash(h.root + "\0" + h.first)
 
+# What the plugins needed at the project's first start and only got when they were used: files they loaded (Babel
+# leaves a hundred until then) and functions compiled, each as its file and first token. A later start does that
+# before it keeps the engine, so the one that is woken needn't. A wrong one is only work done for nothing.
+fn warm_file(h: Host) str:
+    return h.dir + "/warm/" + h.first
+
+fn source_at(vm: Vm, tok: int) int:
+    lo = 0
+    hi = len(vm.srcs)
+    while hi - lo > 1:
+        mid = (lo + hi) / 2
+        if vm.srcs[mid].tok0 <= tok:
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+fn keep_warm(h: mut Host):
+    if h.dir == "" or h.session == "" or h.woken or len(h.vm) == 0 or len(h.vm[0].compiled) <= h.warmed:
+        return
+    h.warmed = len(h.vm[0].compiled)
+    l: [int] = []
+    for id in h.vm[0].compiled:
+        k = source_at(h.vm[0], h.vm[0].fns[id].start)
+        l.push(k)
+        l.push(h.vm[0].fns[id].start - h.vm[0].srcs[k].tok0)
+    names = h.vm[0].srcs.map(fn(x) hide_root(h, x.name))
+    put_file(warm_file(h), pack([h.session, str(h.opened), pack(names), json.encode(l)]))
+
+fn warm_up(h: mut Host) str:                     # says what was looked at for it
+    t = unpack(fs.read(warm_file(h)))
+    l: [int] = []
+    if len(t) != 4 or t[0] != h.session or not json.decode(t[3], &l):
+        return ""
+    h.warmed = 1 << 60                           # (the list is made)
+    names = unpack(t[2]).map(fn(x) show_root(h, x))
+    late: [str] = []
+    for i in t[1].to_int(0)..len(names):
+        if names[i].starts_with("/") and path_kind(names[i]) == 1:
+            late.push(names[i])
+    h.vm[0].seen = {}
+    _ = ask(&h, "warm", ["\n".join(late)])
+    extra = list_seen(h, h.vm[0].seen)
+    h.vm[0].seen = {}
+    at: {str: int} = {}
+    for x in h.vm[0].srcs:
+        at[x.name] = x.tok0
+    fn_at: {int: int} = {}
+    known = 0
+    for i in 0..len(l) / 2:
+        if l[i * 2] >= len(names) or not (names[l[i * 2]] in at):
+            continue
+        while known < len(h.vm[0].fns):          # (compiling one makes those inside it known)
+            fn_at[h.vm[0].fns[known].start] = known
+            known += 1
+        tok = at[names[l[i * 2]]] + l[i * 2 + 1]
+        if tok in fn_at and h.vm[0].finfo[fn_at[tok] * 8] < 0:
+            compile_fn(&h.vm[0], fn_at[tok])
+            h.vm[0].throwing = false             # (it says so again if it is ever called)
+    h.vm[0].compiled = []
+    return extra
+
+fn looked(h: mut Host, extra: str):              # what later answers depend on too
+    t = unpack(extra)
+    for i in 0..len(t) / 2:
+        if not t[i * 2].starts_with("S "):
+            h.late[show_root(h, t[i * 2])] = show_root(h, t[i * 2 + 1])
+
 # Written the first time a later start needs the engine, not at a project's first: that one shouldn't pay for it.
 fn keep_engine(h: mut Host, seen: str):
+    extra = warm_up(&h)
+    looked(&h, extra)
     collect(&h.vm[0])
-    key = snap_key(&h, seen)
-    put_file(snap_file(h), h.session + frozen(h.vm[0], key))
+    key = snap_key(&h, seen + extra)
+    put_file(snap_file(h), h.session + pack([extra]) + frozen(h.vm[0], key))
     d = h.dir + "/engines"
     names = fs.list(d)
     while len(names) > SNAPSHOTS:                # the oldest goes
@@ -240,8 +332,24 @@ fn wake_engine(h: mut Host) bool:                # the one kept for this session
         return false
     t = unpack(fs.read(h.dir + "/open/" + h.first + "/" + h.session))
     h.now_ = {}
-    if len(t) != 2 or not holds(&h, t[0]):
+    if len(t) != 2:
         return false
-    key = snap_key(&h, t[0])
-    h.vm = thawed(s[n..], key)
+    at = n
+    size = 0
+    while at < len(s) and s.byte(at) >= 48 and s.byte(at) <= 57 and at < n + 12:
+        size = size * 10 + s.byte(at) - 48
+        at += 1
+    at += 1
+    if at + size > len(s):
+        return false
+    extra = s[at..at + size]
+    key = snap_key(&h, t[0] + extra)
+    ice = s[at + size..]
+    vm = task.spawn(fn() thawed(ice, key))       # (while the files are looked at)
+    same = holds(&h, t[0]) and holds(&h, extra)
+    h.vm = vm.join()
+    if not same:
+        h.vm = []
+    if len(h.vm) > 0:
+        looked(&h, extra)
     return len(h.vm) > 0

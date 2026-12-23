@@ -549,21 +549,27 @@ fn broadcast(clients: shared[Clients], msg: str):
     for c in clients.get().all:
         c.out.send(msg)
 
+# The app's file a module is made from; "" for one that a plugin makes up (`/@solid-refresh`) or npm's.
+fn app_file(m: Mod) str:
+    f = disk_path(m.path) if m.user else ""
+    return f if not is_plugged(m.path) or is_file(f) else ""
+
 # The directory all the app's own files are below ("" when that's no closer than the home directory).
 fn common_dir(l: Live, root: str) str:
     d = root
     for m in l.g.mods:
-        if m.user:
-            while d != "" and not m.path.starts_with(d + "/"):
-                d = tsconfig.dir_of(d) if d.find("/") >= 0 and d != "/" else ""
-                if d == "/":
-                    d = ""
+        f = app_file(m)
+        while f != "" and d != "" and not f.starts_with(d + "/"):
+            d = tsconfig.dir_of(d) if d.find("/") >= 0 and d != "/" else ""
+            if d == "/":
+                d = ""
     return "" if d == "" or (os.env("HOME", "") + "/").starts_with(d + "/") else d
 
 fn new_dirs(e: mut events.Events, l: Live, seen: mut {str: bool}):
     for m in l.g.mods:
-        if m.user:
-            d = tsconfig.dir_of(m.path)
+        f = app_file(m)
+        if f != "":
+            d = tsconfig.dir_of(f)
             if not (d in seen):
                 seen[d] = true
                 events.add(&e, d)
