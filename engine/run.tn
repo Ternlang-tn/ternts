@@ -1,0 +1,1321 @@
+# js: the interpreter's loop.
+import math
+
+const FR = 6                         # a frame: return pc, return fp, where the result goes, function, flags, new.target
+const FL_NEW = 1
+const FL_STOP = 2                    # returning from it ends run()
+const FL_GEN = 4
+
+# Generators: [pc, state, function, registers, handlers, where a sent value goes, callee, this, registers...]
+const GN_REGS = 7
+const GS_START = 0
+const GS_PAUSED = 1
+const GS_RUNNING = 2
+const GS_DONE = 3
+
+# Starts a function whose callee, this and arguments are on the stack at `base`.
+fn push_frame(vm: mut Vm, pc: int, fp: int, dst: int, base: int, argc: int, flags: int, target: int) bool:
+    f = vm.heap[(vm.stack[base] & LOW48) + O_DATA]
+    if vm.finfo[f * 8] < 0:
+        compile_fn(&vm, f)
+        if vm.throwing:
+            return false
+    if vm.sp > 9000 or base + 70000 > len(vm.stack):
+        throw_error(&vm, "RangeError", "Maximum call stack size exceeded")
+        return false
+    q = vm.sp * FR
+    vm.frames[q] = pc
+    vm.frames[q + 1] = fp
+    vm.frames[q + 2] = dst
+    vm.frames[q + 3] = f
+    vm.frames[q + 4] = flags
+    vm.frames[q + 5] = target
+    vm.sp += 1
+    argv = vm.finfo[f * 8 + 4]
+    a = UNDEF
+    if argv >= 0:
+        a = array_v(&vm, vm.stack[base + 2..base + 2 + argc])
+    np = vm.finfo[f * 8 + 2]
+    for i in base + 2 + min(argc, np)..base + 2 + vm.finfo[f * 8 + 3]:
+        vm.stack[i] = UNDEF
+    if argv >= 0:
+        vm.stack[base + 2 + argv] = a
+    return true
+
+fn new_this(vm: mut Vm, target: int, class_: int) int:   # the object `new target` makes
+    p = get(&vm, target, K_PROTOTYPE)
+    if not is_obj(p):
+        p = vm.p_object
+    s = root_shape(&vm, p)
+    f = vm.heap[addr(target) + O_DATA]
+    cap = vm.finfo[f * 8 + 6] if class_of(vm, target) == C_FUNC else 4
+    return T_OBJ | new_obj(&vm, s, class_, cap)
+
+# Calls a function from native code.
+fn call_fn(vm: mut Vm, f: int, this: int, args: [int]) int:
+    return invoke(&vm, f, this, args, UNDEF)
+
+fn invoke(vm: mut Vm, f0: int, this0: int, args0: [int], target0: int) int:      # target: for `new`
+    f = f0
+    this = this0
+    args = args0
+    target = target0
+    while is_obj(f) and class_of(vm, f) == C_BOUND:
+        d = vm.heap[addr(f) + O_DATA]
+        args = joined([items_of(vm, vm.heap[d + 2]), args])
+        if target == f:
+            target = vm.heap[d]
+        if target == UNDEF:
+            this = vm.heap[d + 1]
+        f = vm.heap[d]
+    if not is_callable(vm, f):
+        type_error(&vm, f"{describe(&vm, f)} is not a function")
+        return UNDEF
+    if class_of(vm, f) == C_PROXY:
+        return proxy_call(&vm, f, this, args, target)
+    base = vm.free
+    vm.stack[base] = f
+    for i in 0..len(args):
+        vm.stack[base + 2 + i] = args[i]
+    n = len(args)
+    if class_of(vm, f) == C_NATIVE:
+        vm.stack[base + 1] = this
+        vm.free = base + 2 + n
+        r = native(&vm, vm_native(vm, f), this, base + 2, n, f, target)
+        vm.free = base
+        return r
+    id = vm.heap[addr(f) + O_DATA]
+    kind = vm.finfo[id * 8 + 5]
+    if target != UNDEF:
+        this = HOLE if kind & F_DERIVED != 0 else new_this(&vm, target, C_OBJECT)
+    elif kind & F_CTOR != 0:
+        class_call(&vm, f)
+        return UNDEF
+    vm.stack[base + 1] = this
+    if kind & (F_GEN | F_ASYNC) != 0:
+        r = start_gen(&vm, base, n)
+        vm.free = base
+        return r
+    pc = vm.pc
+    if not push_frame(&vm, 0, 0, 0, base, n, FL_STOP | (FL_NEW if target != UNDEF else 0), target):
+        return UNDEF
+    first = vm.finfo[id * 8]
+    r = run(&vm, first, base + 2)
+    vm.free = base
+    vm.pc = pc
+    return r
+
+fn vm_native(vm: Vm, f: int) int:
+    return vm.heap[(f & LOW48) + O_DATA]
+
+fn describe(vm: mut Vm, v: int) str:
+    if is_obj(v):
+        return "object"
+    if is_str(v):
+        return "\"" + text(&vm, v) + "\""
+    return spelled(&vm, v) if v >> 48 != G_SYM else "a symbol"
+
+fn not_callable(vm: mut Vm, pc: int, v: int):    # names the thing that was called, from its tokens
+    vm.pc = pc
+    i = max(vm.lines[pc - 1] - 1, 0)
+    while i > 0 and not op_is(vm, i, 41):
+        i -= 1
+    e = mate(vm, i) if op_is(vm, i, 41) else i
+    a = e - 1
+    while a > 0 and (kind_at(vm, a) == T_NAME and after_dot(vm, a) or op_is(vm, a, 46)):
+        a -= 1
+    what = vm.src[vm.tpos[max(a, 0)] & LOW32..max(vm.tpos[e] & LOW32, vm.tpos[max(a, 0)] & LOW32)]
+    type_error(&vm, f"{what if len(what) < 60 and len(what) > 0 else describe(&vm, v)} is not a function")
+
+fn same_text(vm: mut Vm, a: int, b: int) bool:   # a === b, b a constant: usually an atom's string
+    if b >> 48 != G_STR:
+        return b >> 48 == G_INT and is_num(a) and num_of(a) == num_of(b)
+    if a >> 48 != G_STR:
+        return false
+    x = vm.heap[(a & LOW48) + 3]
+    if x != 0 and vm.heap[a & LOW48] < S_JOIN1:
+        return x == vm.heap[(b & LOW48) + 3]
+    return same_str(&vm, a, b)
+
+fn class_call(vm: mut Vm, f: int):
+    id = vm.fns[vm.heap[addr(f) + O_DATA]].name
+    s = atom_text(&vm, id)
+    type_error(&vm, f"Class constructor {s} cannot be invoked without 'new'")
+
+# ---------------------------------------------------------------- generators and async functions
+
+fn start_gen(vm: mut Vm, base: int, argc: int) int:
+    f = vm.stack[base]
+    id = vm.heap[addr(f) + O_DATA]
+    if not push_frame(&vm, 0, 0, 0, base, argc, 0, UNDEF):
+        return UNDEF
+    vm.sp -= 1
+    n = vm.finfo[id * 8 + 1]
+    g = alloc(&vm, GN_REGS + 2 + n)
+    vm.heap[g] = vm.finfo[id * 8]
+    vm.heap[g + 1] = GS_START
+    vm.heap[g + 2] = id
+    vm.heap[g + 3] = n
+    vm.heap[g + 4] = 0
+    vm.heap[g + 5] = -1
+    vm.heap[g + 6] = UNDEF
+    for i in 0..n + 2:
+        vm.heap[g + GN_REGS + i] = vm.stack[base + i]
+    p = vm.p_gen
+    kind = vm.finfo[id * 8 + 5]
+    if kind & F_ASYNC == 0:
+        q = get(&vm, f, K_PROTOTYPE)
+        if is_obj(q):
+            p = q
+    o = new_of(&vm, p, C_GEN)
+    put(&vm, addr(o) + O_DATA, g)
+    if kind & F_PARAMS != 0:                     # its defaults and patterns run now, and may throw
+        vm.free = max(vm.free, base + 2 + n)
+        resume(&vm, o, 0, UNDEF)
+        if vm.throwing:
+            return UNDEF
+        put(&vm, g + 1, GS_START)
+        put(&vm, g + 5, -1)
+    if kind & F_ASYNC == 0:
+        return o
+    a = atom(&vm, "%async" if kind & F_GEN == 0 else "%asyncgen")
+    w = vm.global
+    h = get(&vm, w, a)
+    return call_fn(&vm, h, UNDEF, [o])           # (prelude.js: a promise, stepping the generator)
+
+# Runs a generator to its next yield. mode: 0 next, 1 throw, 2 return. (done, value); vm.throwing on a throw.
+fn resume(vm: mut Vm, o: int, mode: int, v: int) (bool, int):
+    g = vm.heap[addr(o) + O_DATA]
+    state = vm.heap[g + 1]
+    if state == GS_RUNNING:
+        type_error(&vm, "Generator is already running")
+        return true, UNDEF
+    if state == GS_DONE or (state == GS_START and mode != 0):
+        put(&vm, g + 1, GS_DONE)
+        if mode == 1:
+            vm.error = v
+            vm.throwing = true
+            return true, UNDEF
+        return true, v if mode == 2 else UNDEF
+    base = vm.free
+    n = vm.heap[g + 3]
+    if vm.sp > 9000:
+        throw_error(&vm, "RangeError", "Maximum call stack size exceeded")
+        return true, UNDEF
+    for i in 0..n + 2:
+        vm.stack[base + i] = vm.heap[g + GN_REGS + i]
+    q = vm.sp * FR
+    id = vm.heap[g + 2]
+    vm.frames[q] = 0
+    vm.frames[q + 1] = 0
+    vm.frames[q + 2] = 0
+    vm.frames[q + 3] = id
+    vm.frames[q + 4] = FL_STOP | FL_GEN
+    vm.frames[q + 5] = g
+    vm.sp += 1
+    t = vm.heap[g + 4]
+    if t != 0:
+        for i in 0..vm.heap[t]:
+            vm.tries.push(vm.sp)
+            vm.tries.push(vm.heap[t + 1 + i * 2])
+            vm.tries.push(base + 2)
+            vm.tries.push(vm.heap[t + 2 + i * 2])
+    put(&vm, g + 1, GS_RUNNING)
+    pc = vm.heap[g]
+    dst = vm.heap[g + 5]
+    if dst >= 0:
+        vm.stack[base + 2 + dst] = v
+    keep = vm.pc
+    vm.yielded = false
+    vm.sent = mode
+    start = pc
+    outer = vm.left                              # (this may run inside another generator)
+    vm.left = false
+    if mode == 2:
+        put(&vm, g + 6, v)
+    if mode != 0:
+        # a yield* passes these on to the inner generator; anything else throws (or leaves) here
+        w = vm.code[pc]
+        if not (w & 0xFF == OP_YSTAR and (w >> 24) & 0xFFFF == NOREG):
+            vm.sent = 0
+            start = -1 - pc if mode == 1 else -1
+            vm.error = v if mode == 1 else HOLE
+    r = run(&vm, start, base + 2)
+    vm.free = base
+    vm.pc = keep
+    left = vm.left
+    vm.left = outer
+    if vm.yielded:
+        vm.yielded = false
+        return false, r
+    put(&vm, g + 1, GS_DONE)
+    return true, vm.heap[g + 6] if left and not vm.throwing else r
+
+fn pause(vm: mut Vm, pc: int, fp: int, dst: int):        # keeps a running generator's registers
+    q = (vm.sp - 1) * FR
+    g = vm.frames[q + 5]
+    n = vm.heap[g + 3]
+    for i in 0..n + 2:
+        v = vm.stack[fp - 2 + i]
+        put(&vm, g + GN_REGS + i, v)
+    put(&vm, g, pc)
+    put(&vm, g + 1, GS_PAUSED)
+    put(&vm, g + 5, dst)
+    k = 0
+    while len(vm.tries) > k * 4 and vm.tries[len(vm.tries) - 4 - k * 4] == vm.sp:
+        k += 1
+    t = 0
+    if k > 0:
+        t = alloc(&vm, 1 + k * 2)
+        vm.heap[t] = k
+        for i in 0..k:
+            j = len(vm.tries) - (k - i) * 4
+            vm.heap[t + 1 + i * 2] = vm.tries[j + 1]
+            vm.heap[t + 2 + i * 2] = vm.tries[j + 3]
+        for i in 0..k * 4:
+            vm.tries.pop()
+    put(&vm, g + 4, t)
+    vm.sp -= 1
+    vm.yielded = true
+
+# ---------------------------------------------------------------- iterators
+
+# Makes the iterator for v in register r: an array and a place in it, or an iterator object.
+fn open_iter(vm: mut Vm, r: int, v: int, waits: bool):
+    if v >> 48 == G_OBJ:
+        o = v & LOW48
+        if vm.heap[o + O_META] & 0xFF == C_ARRAY:
+            vm.stack[r] = v
+            vm.stack[r + 1] = small(0)
+            return
+    vm.stack[r + 1] = UNDEF
+    if v == UNDEF or v == NULL:
+        type_error(&vm, f"{spelled(&vm, v)} is not iterable")
+        return
+    k = vm.sym_iter
+    f = UNDEF
+    if waits:
+        k = vm.sym_async
+        f = get(&vm, v, k)
+    if f == UNDEF:
+        k = vm.sym_iter
+        f = get(&vm, v, k)
+    if vm.throwing:
+        return
+    if not is_callable(vm, f):
+        type_error(&vm, f"{describe(&vm, v)} is not iterable")
+        return
+    x = call_fn(&vm, f, v, [])
+    vm.stack[r] = x
+    if k == vm.sym_async:
+        vm.stack[r + 1] = TRUE
+
+fn step_iter(vm: mut Vm, r: int) (bool, int):    # (done, value)
+    v = vm.stack[r]
+    at = vm.stack[r + 1]
+    if at >> 48 == G_INT:
+        o = v & LOW48
+        i = as_int(at)
+        if i >= vm.heap[o + O_EXTRA]:
+            vm.stack[r + 1] = small(0x7FFFFFFF)
+            return true, UNDEF
+        vm.stack[r + 1] = small(i + 1)
+        x = vm.heap[vm.heap[o + O_DATA] + i]
+        return false, x if x != HOLE else UNDEF
+    if v == UNDEF:
+        return true, UNDEF
+    if is_obj(v):
+        c = class_of(vm, v)
+        if c == C_ITER:
+            return iter_next(&vm, v)
+        if c == C_GEN:
+            done, x = resume(&vm, v, 0, UNDEF)
+            return done or vm.throwing, x
+    f = get(&vm, v, K_NEXT)
+    x = call_fn(&vm, f, v, [])
+    if vm.throwing:
+        return true, UNDEF
+    if not is_obj(x):
+        type_error(&vm, "Iterator result is not an object")
+        return true, UNDEF
+    d = get(&vm, x, K_DONE)
+    if truthy(vm, d):
+        return true, UNDEF
+    x = get(&vm, x, K_VALUE)
+    return false, x
+
+fn close_iter(vm: mut Vm, r: int):
+    v = vm.stack[r]
+    if vm.stack[r + 1] >> 48 == G_INT or not is_obj(v) or class_of(vm, v) == C_ITER:
+        return
+    vm.stack[r] = UNDEF
+    a = K_RETURN
+    f = get(&vm, v, a)
+    if is_callable(vm, f):
+        call_fn(&vm, f, v, [])
+
+fn list_of(vm: mut Vm, v: int) [int]:            # everything an iterable gives
+    if is_obj(v) and class_of(vm, v) == C_ARRAY:
+        return items_of(vm, v)
+    out: [int] = []
+    r = vm.free
+    vm.free += 2
+    open_iter(&vm, r, v, false)
+    while not vm.throwing:
+        done, x = step_iter(&vm, r)
+        if done:
+            break
+        out.push(x)
+    vm.free = r
+    return out
+
+# ---------------------------------------------------------------- the loop
+
+# Finds the handler for vm.error in the frames above `stop`: (pc, fp), or (-1, 0) when there is none.
+fn unwind(vm: mut Vm, stop: int) (int, int):
+    n = len(vm.tries)
+    while vm.error == HOLE and n > 0 and vm.tries[n - 4] > stop and vm.tries[n - 1] >> 20 == 0:
+        for i in 0..4:
+            vm.tries.pop()
+        n -= 4
+    if n > 0 and vm.tries[n - 4] > stop:
+        vm.sp = vm.tries[n - 4]
+        pc = vm.tries[n - 3]
+        fp = vm.tries[n - 2]
+        vm.stack[fp + (vm.tries[n - 1] & 0xFFFFF)] = vm.error
+        for i in 0..4:
+            vm.tries.pop()
+        vm.throwing = false
+        return pc, fp
+    while len(vm.tries) > 0 and vm.tries[len(vm.tries) - 4] > stop:
+        for i in 0..4:
+            vm.tries.pop()
+    vm.sp = stop
+    if vm.error == HOLE:                         # a generator told to return
+        vm.left = true
+        vm.throwing = false
+    return -1, 0
+
+fn bin_num(vm: mut Vm, op: int, a: int, b: int) int:
+    if op == OP_ADD:
+        return add(&vm, a, b)
+    return arith(&vm, op, a, b)
+
+fn compare(vm: mut Vm, op: int, a: int, b: int) int:
+    if a >> 48 == G_INT and b >> 48 == G_INT:
+        x = as_int(a)
+        y = as_int(b)
+        match op:
+            OP_LT:
+                return TRUE if x < y else FALSE
+            OP_LE:
+                return TRUE if x <= y else FALSE
+            OP_GT:
+                return TRUE if x > y else FALSE
+            _:
+                return TRUE if x >= y else FALSE
+    return TRUE if less(&vm, op, a, b) else FALSE
+
+# Runs from pc until the frame on top returns (or throws: vm.throwing). A negative pc throws vm.error there.
+fn run(vm: mut Vm, start: int, fp0: int) int:
+    pc = start
+    fp = fp0
+    stop = vm.sp - 1
+    if start < 0:
+        vm.throwing = true
+        vm.pc = -1 - start
+        pc, fp = unwind(&vm, stop)
+        if pc < 0:
+            return UNDEF
+    while true:
+        w = vm.code[pc]
+        pc += 1
+        a = fp + ((w >> 8) & 0xFFFF)
+        b = fp + ((w << 24) >> 48)               # (-1 is `this`)
+        c = w >> 40
+        op = w & 127                             # (every value has a case below, so there is no range check)
+        match op:
+            OP_MOV:
+                vm.stack[a] = vm.stack[b]
+                continue
+            OP_LOADK:
+                vm.stack[a] = vm.consts[c]
+                continue
+            OP_LOADI:
+                vm.stack[a] = T_INT | (c & LOW32)
+                continue
+            OP_LOADV:
+                vm.stack[a] = T_SPC | c
+                continue
+            OP_THIS:
+                vm.stack[a] = vm.stack[fp - 1]
+                continue
+            OP_SETTHIS:
+                vm.stack[fp - 1] = vm.stack[a]
+                continue
+            OP_CALLEE:
+                vm.stack[a] = vm.stack[fp - 2]
+                continue
+            OP_NEWT:
+                vm.stack[a] = vm.frames[(vm.sp - 1) * FR + 5]
+                continue
+            OP_GETE:
+                vm.stack[a] = vm.heap[vm.stack[b] + c]
+                continue
+            OP_SETE:
+                p = vm.stack[b] + c
+                v = vm.stack[a]
+                put(&vm, p, v)
+                continue
+            OP_GETU:
+                e = vm.heap[(vm.stack[fp - 2] & LOW48) + O_EXTRA]
+                for i in fp..b:
+                    e = vm.heap[e]
+                vm.stack[a] = vm.heap[e + c]
+                continue
+            OP_SETU:
+                e = vm.heap[(vm.stack[fp - 2] & LOW48) + O_EXTRA]
+                for i in fp..b:
+                    e = vm.heap[e]
+                v = vm.stack[a]
+                put(&vm, e + c, v)
+                continue
+            OP_ENV:
+                n = b - fp
+                e = vm.top + 1
+                vm.top = e + n + 1
+                vm.heap[e - 1] = (CELL << 48) | (n + 1)
+                vm.heap[e] = vm.stack[fp + c] if c >= 0 else vm.heap[(vm.stack[fp - 2] & LOW48) + O_EXTRA]
+                for i in 1..n + 1:
+                    vm.heap[e + i] = UNDEF
+                vm.stack[a] = e
+                continue
+            OP_ENVCOPY:
+                e = vm.stack[a]
+                q = vm.top + 1
+                vm.top = q + c + 1
+                vm.heap[q - 1] = (CELL << 48) | (c + 1)
+                for i in 0..c + 1:
+                    vm.heap[q + i] = vm.heap[e + i]
+                vm.stack[a] = q
+                continue
+            OP_JMP:
+                pc += c
+                continue
+            OP_JF:
+                v = vm.stack[a]
+                if v == FALSE:
+                    pc += c
+                elif v != TRUE and not truthy(vm, v):
+                    pc += c
+                continue
+            OP_JT:
+                v = vm.stack[a]
+                if v == TRUE:
+                    pc += c
+                elif v != FALSE and truthy(vm, v):
+                    pc += c
+                continue
+            OP_JSEQ:
+                v = vm.stack[a]
+                k = vm.stack[b]
+                if v == k and v != NAN or (v >> 48 != G_INT or k >> 48 != G_INT) and same(&vm, v, k):
+                    pc += c
+                continue
+            OP_JSNE:
+                v = vm.stack[a]
+                k = vm.stack[b]
+                if not (v == k and v != NAN) and ((v >> 48 == G_INT and k >> 48 == G_INT) or not same(&vm, v, k)):
+                    pc += c
+                continue
+            OP_JSEQC:
+                v = vm.stack[a]
+                k = vm.consts[(w >> 24) & 0xFFFF]
+                if v == k or (v >> 48 != G_OBJ and v >> 48 != G_INT and same_text(&vm, v, k)):
+                    pc += c
+                continue
+            OP_JSNEC:
+                v = vm.stack[a]
+                k = vm.consts[(w >> 24) & 0xFFFF]
+                if v != k and (v >> 48 == G_OBJ or v >> 48 == G_INT or not same_text(&vm, v, k)):
+                    pc += c
+                continue
+            OP_SEQC:
+                v = vm.stack[b]
+                k = vm.consts[c]
+                vm.stack[a] = TRUE if v == k or (v >> 48 != G_OBJ and v >> 48 != G_INT and same_text(&vm, v, k)) else FALSE
+                continue
+            OP_SNEC:
+                v = vm.stack[b]
+                k = vm.consts[c]
+                vm.stack[a] = FALSE if v == k or (v >> 48 != G_OBJ and v >> 48 != G_INT and same_text(&vm, v, k)) else TRUE
+                continue
+            OP_ISNULL:
+                vm.stack[a] = TRUE if (vm.stack[b] | 1 == NULL) == (c == 0) else FALSE
+                continue
+            OP_SWITCH:
+                v = vm.stack[a]
+                if v >> 48 == G_STR:
+                    k = vm.heap[(v & LOW48) + 3]
+                    if k == 0 or vm.heap[v & LOW48] >= S_JOIN1:
+                        k = atom_of(&vm, v) + 1
+                    n = vm.cases[c]
+                    i = ((k - 1) * 0x9E3779B1 >> 12) & n
+                    while vm.cases[c + 1 + i * 2] != 0:
+                        if vm.cases[c + 1 + i * 2] == k:
+                            pc += vm.cases[c + 2 + i * 2]
+                            break
+                        i = (i + 1) & n
+                continue
+            OP_JNULL:
+                if vm.stack[a] | 1 == NULL:
+                    pc += c
+                continue
+            OP_JNNULL:
+                if vm.stack[a] | 1 != NULL:
+                    pc += c
+                continue
+            OP_JDEF:
+                if vm.stack[a] != UNDEF:
+                    pc += c
+                continue
+            OP_JNEI:
+                if as_int(vm.stack[a]) != ((w >> 24) & 0xFFFF):
+                    pc += c
+                continue
+            OP_RET | OP_RETU:
+                v = vm.stack[a] if op == OP_RET else UNDEF
+                q = (vm.sp - 1) * FR
+                fl = vm.frames[q + 4]
+                if fl & FL_NEW != 0:
+                    if v >> 48 != G_OBJ:
+                        v = vm.stack[fp - 1]
+                    f = vm.frames[q + 3] * 8 + 6
+                    if v >> 48 == G_OBJ:
+                        n = vm.heap[vm.heap[v & LOW48] + H_COUNT]
+                        if n > vm.finfo[f] and n <= 32:
+                            vm.finfo[f] = n
+                vm.sp -= 1
+                if fl & FL_STOP != 0:
+                    return v
+                pc = vm.frames[q]
+                fp = vm.frames[q + 1]
+                vm.stack[vm.frames[q + 2]] = v
+                continue
+            OP_GET | OP_GETM:
+                k = vm.code[pc]
+                pc += 1
+                v = vm.stack[b]
+                at = k >> 32
+                if v >> 48 == G_OBJ:
+                    o = v & LOW48
+                    if vm.heap[o] == vm.ic[at]:
+                        h = vm.ic[at + 1]
+                        if h == 0:
+                            if op == OP_GETM:
+                                vm.stack[a + 1] = v
+                            vm.stack[a] = vm.heap[vm.heap[o + O_SLOTS] + vm.ic[at + 2]]
+                            continue
+                        if vm.ic[at + 3] == vm.epoch:
+                            if op == OP_GETM:
+                                vm.stack[a + 1] = v
+                            vm.stack[a] = vm.heap[vm.heap[h + O_SLOTS] + vm.ic[at + 2]] if h > 0 else UNDEF
+                            continue
+                    # this place sees many shapes: the cache all places share
+                    x = vm.heap[o] | ((k & LOW32) << 28)
+                    i = ((x * 0x9E3779B97F4A7C15) >>> 51) * 4
+                    if vm.wide_ic[i] == x and vm.wide_ic[i + 3] == vm.epoch:
+                        h = vm.wide_ic[i + 1]
+                        if op == OP_GETM:
+                            vm.stack[a + 1] = v
+                        vm.stack[a] = vm.heap[vm.heap[(h if h > 0 else o) + O_SLOTS] + vm.wide_ic[i + 2]] if h >= 0 else UNDEF
+                        continue
+                elif v >> 48 == G_STR:
+                    if k & LOW32 == K_LENGTH:
+                        vm.stack[a] = small(vm.heap[(v & LOW48) + 1])
+                        continue
+                    if vm.ic[at] == IC_STRING and vm.ic[at + 3] == vm.epoch:
+                        vm.stack[a + 1] = v
+                        vm.stack[a] = vm.heap[vm.heap[vm.ic[at + 1] + O_SLOTS] + vm.ic[at + 2]]
+                        continue
+                vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                vm.pc = pc
+                x = get_as(&vm, v, v, k & LOW32, at)
+                if op == OP_GETM:
+                    vm.stack[a + 1] = v
+                vm.stack[a] = x
+            OP_SETP:
+                k = vm.code[pc]
+                pc += 1
+                v = vm.stack[b]
+                x = vm.stack[a]
+                at = k >> 32
+                if v >> 48 == G_OBJ:
+                    o = v & LOW48
+                    if vm.heap[o] == vm.ic[at]:
+                        t = vm.ic[at + 1]
+                        slot = vm.ic[at + 2]
+                        if t == 0:
+                            p = vm.heap[o + O_SLOTS] + slot
+                            put(&vm, p, x)
+                            continue
+                        if vm.ic[at + 3] == vm.epoch and slot < vm.heap[o + O_META] >> 32 and vm.heap[o + O_META] & (F_FROZEN | F_PROTO) == 0:
+                            put(&vm, o, t)
+                            p = vm.heap[o + O_SLOTS] + slot
+                            put(&vm, p, x)
+                            continue
+                vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                vm.pc = pc
+                set_as(&vm, v, k & LOW32, x, at)
+                if vm.throwing:
+                    forgive(&vm)
+            OP_INIT:
+                k = vm.code[pc]
+                pc += 1
+                o = vm.stack[a] & LOW48
+                x = vm.stack[b]
+                at = k >> 32
+                if vm.heap[o] == vm.ic[at] and vm.ic[at + 2] < vm.heap[o + O_META] >> 32:
+                    t = vm.ic[at + 1]
+                    p = vm.heap[o + O_SLOTS] + vm.ic[at + 2]
+                    put(&vm, o, t)
+                    put(&vm, p, x)
+                    continue
+                key = k & LOW32
+                s = vm.heap[o]
+                if key == vm.a_proto:            # { __proto__: p }
+                    set_proto(&vm, o, x)
+                    continue
+                define(&vm, o, key, x, A_ALL)
+                t = vm.heap[o]
+                if t != s and vm.heap[t + H_DICT] == 0:
+                    vm.ic[at] = s
+                    vm.ic[at + 1] = t
+                    vm.ic[at + 2] = vm.heap[t + H_COUNT] - 1
+                continue
+            OP_GETX:
+                v = vm.stack[b]
+                k = vm.stack[fp + c]
+                if k >> 48 == G_INT and v >> 48 == G_OBJ:
+                    o = v & LOW48
+                    i = as_int(k)
+                    if vm.heap[o + O_META] & 0xFF == C_ARRAY and i >= 0 and i < vm.heap[o + O_EXTRA]:
+                        x = vm.heap[vm.heap[o + O_DATA] + i]
+                        vm.stack[a] = x if x != HOLE else UNDEF
+                        continue
+                vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                vm.pc = pc
+                x = get_item(&vm, v, k)
+                vm.stack[a] = x
+            OP_SETX:
+                vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                vm.pc = pc
+                v = vm.stack[b]
+                k = vm.stack[fp + c]
+                x = vm.stack[a]
+                set_item(&vm, v, k, x)
+                if vm.throwing:
+                    forgive(&vm)
+            OP_CALL | OP_NEW | OP_CALLF:
+                v = vm.stack[b]
+                if op == OP_CALLF:
+                    vm.stack[b + 1] = UNDEF
+                if v >> 48 == G_OBJ:
+                    o = v & LOW48
+                    kind = vm.heap[o + O_META] & 0xFF
+                    if kind == C_FUNC:
+                        fk = vm.finfo[vm.heap[o + O_DATA] * 8 + 5]
+                        fl = 0
+                        t = UNDEF
+                        if op == OP_NEW:
+                            fl = FL_NEW
+                            t = v
+                            vm.free = b + 2 + c
+                            if fk & (F_ARROW | F_METHOD) != 0:
+                                not_callable(&vm, pc, v)
+                                fk = 0
+                            else:
+                                vm.stack[b + 1] = HOLE if fk & F_DERIVED != 0 else new_this(&vm, v, C_OBJECT)
+                        elif fk & F_CTOR != 0:
+                            class_call(&vm, v)
+                            fk = 0
+                        elif fk & (F_GEN | F_ASYNC) != 0:
+                            vm.free = max(b + 2 + c, fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1])
+                            vm.pc = pc
+                            x = start_gen(&vm, b, c)
+                            vm.stack[a] = x
+                            fk = -1
+                        if fk >= 0 and not vm.throwing:
+                            vm.pc = pc
+                            if push_frame(&vm, pc, fp, a, b, c, fl, t):
+                                fp = b + 2
+                                pc = vm.finfo[vm.heap[o + O_DATA] * 8]
+                                continue
+                    elif kind == C_NATIVE:
+                        vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                        vm.pc = pc
+                        id = vm.heap[o + O_DATA]
+                        t = vm.stack[b + 1]
+                        x = native(&vm, id, t, b + 2, c, v, v if op == OP_NEW else UNDEF)
+                        vm.stack[a] = x
+                    elif kind == C_BOUND or kind == C_PROXY and vm.heap[o + O_META] & F_CALL != 0:
+                        vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                        vm.pc = pc
+                        args = vm.stack[b + 2..b + 2 + c]
+                        t = vm.stack[b + 1]
+                        x = invoke(&vm, v, t, args, v if op == OP_NEW else UNDEF)
+                        vm.stack[a] = x
+                    else:
+                        not_callable(&vm, pc, v)
+                else:
+                    not_callable(&vm, pc, v)
+            OP_LTK:
+                v = vm.stack[b]
+                if v >> 48 == G_INT:
+                    vm.stack[a] = TRUE if as_int(v) < c else FALSE
+                    continue
+                x = compare(&vm, OP_LT, v, small(c))
+                vm.stack[a] = x
+            OP_LT | OP_LE | OP_GT | OP_GE:
+                v = vm.stack[b]
+                k = vm.stack[fp + c]
+                if v >> 48 == G_OBJ or k >> 48 == G_OBJ:
+                    vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                x = compare(&vm, op, v, k)
+                vm.stack[a] = x
+            OP_LEK | OP_GTK | OP_GEK:
+                v = vm.stack[b]
+                x = compare(&vm, op - OP_KNUM, v, small(c))
+                vm.stack[a] = x
+            OP_SEQ:
+                v = vm.stack[b]
+                k = vm.stack[fp + c]
+                if v == k and v != NAN:
+                    vm.stack[a] = TRUE
+                elif v >> 48 == G_INT and k >> 48 == G_INT:
+                    vm.stack[a] = FALSE
+                else:
+                    y = same(&vm, v, k)
+                    vm.stack[a] = TRUE if y else FALSE
+                continue
+            OP_SNE:
+                v = vm.stack[b]
+                k = vm.stack[fp + c]
+                y = same(&vm, v, k)
+                vm.stack[a] = FALSE if y else TRUE
+                continue
+            OP_SEQK:
+                v = vm.stack[b]
+                vm.stack[a] = TRUE if v == T_INT | (c & LOW32) else FALSE
+                continue
+            OP_SNEK:
+                v = vm.stack[b]
+                vm.stack[a] = FALSE if v == T_INT | (c & LOW32) else TRUE
+                continue
+            OP_ADD:
+                v = vm.stack[b]
+                k = vm.stack[fp + c]
+                if v >> 48 == G_INT and k >> 48 == G_INT:
+                    vm.stack[a] = int_v(as_int(v) + as_int(k))
+                    continue
+                vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                vm.pc = pc
+                x = add(&vm, v, k)
+                vm.stack[a] = x
+            OP_ADDK:
+                v = vm.stack[b]
+                if v >> 48 == G_INT:
+                    vm.stack[a] = int_v(as_int(v) + c)
+                    continue
+                vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                x = add(&vm, v, small(c))
+                vm.stack[a] = x
+            OP_SUBK:
+                v = vm.stack[b]
+                if v >> 48 == G_INT:
+                    vm.stack[a] = int_v(as_int(v) - c)
+                    continue
+                x = arith(&vm, OP_SUB, v, small(c))
+                vm.stack[a] = x
+            OP_ANDK:
+                v = vm.stack[b]
+                if v >> 48 == G_INT:
+                    vm.stack[a] = small(as_int(v) & c)
+                    continue
+                x = arith(&vm, OP_AND, v, small(c))
+                vm.stack[a] = x
+            OP_INC | OP_DEC:
+                v = vm.stack[b]
+                d = 1 if op == OP_INC else -1
+                if v >> 48 == G_INT:
+                    vm.stack[a] = int_v(as_int(v) + d)
+                    continue
+                if v >> 48 == G_BIG:
+                    x = big_v(&vm, big_add(big_of(vm, v), big_int(d)))
+                    vm.stack[a] = x
+                    continue
+                x = num_v(to_num(&vm, v) + float(d))
+                vm.stack[a] = x
+            OP_NOT:
+                v = vm.stack[b]
+                vm.stack[a] = TRUE if not truthy(vm, v) else FALSE
+                continue
+            OP_GETG:
+                k = vm.code[pc]
+                pc += 1
+                o = vm.global & LOW48
+                at = k >> 32
+                if vm.heap[o] == vm.ic[at]:
+                    vm.stack[a] = vm.heap[vm.heap[o + O_SLOTS] + vm.ic[at + 2]]
+                    continue
+                key = k & LOW32
+                g = vm.global
+                if c == 0 and not has(&vm, g, key):
+                    vm.pc = pc
+                    throw_error(&vm, "ReferenceError", atom_text(&vm, key) + " is not defined")
+                else:
+                    vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                    x = get_as(&vm, g, g, key, at)
+                    vm.stack[a] = x
+            OP_SETG:
+                k = vm.code[pc]
+                pc += 1
+                g = vm.global
+                x = vm.stack[a]
+                vm.pc = pc
+                if vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 5] & F_STRICT != 0 and not has(&vm, g, k & LOW32):
+                    throw_error(&vm, "ReferenceError", atom_text(&vm, k & LOW32) + " is not defined")
+                else:
+                    set(&vm, g, k & LOW32, x)
+                    if vm.throwing:
+                        forgive(&vm)
+            OP_GETA:
+                vm.stack[a] = vm.heap[vm.code[pc] & LOW32]
+                pc += 1
+                continue
+            OP_SETA:
+                p = vm.code[pc] & LOW32
+                v = vm.stack[a]
+                put(&vm, p, v)
+                pc += 1
+                continue
+            OP_SLOPPY:
+                v = vm.stack[fp - 1]
+                if v == UNDEF or v == NULL:
+                    vm.stack[fp - 1] = vm.global
+                elif not is_obj(v) and v != HOLE:
+                    vm.stack[fp - 1] = boxed(&vm, v)
+                continue
+            OP_EVAL:
+                vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                vm.pc = pc
+                v = vm.stack[a]
+                r = b - fp
+                e = vm.stack[b] if r != -1 else vm.heap[(vm.stack[fp - 2] & LOW48) + O_EXTRA]
+                y = vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 5] & F_STRICT != 0
+                t = vm.stack[fp - 1]
+                x = eval_code(&vm, v, c, e, y, t)
+                vm.stack[a] = x
+            OP_WITH:
+                k = vm.code[pc]
+                pc += 1
+                vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                vm.pc = pc
+                v = vm.stack[b]
+                if c == 2:
+                    if v == UNDEF or v == NULL:
+                        type_error(&vm, "Cannot convert undefined or null to object")
+                    else:
+                        vm.stack[a] = boxed(&vm, v)
+                else:
+                    y = has(&vm, v, k & LOW32)
+                    if c == 1:
+                        vm.stack[b] = TRUE if y else FALSE
+                        if y:
+                            x = vm.stack[a]
+                            set(&vm, v, k & LOW32, x)
+                            if vm.throwing:
+                                forgive(&vm)
+                    elif y:
+                        x = get(&vm, v, k & LOW32)
+                        vm.stack[a] = x
+            OP_DEF:
+                o = vm.stack[a]
+                k = vm.stack[b]
+                x = vm.stack[b + 1]
+                key = to_key(&vm, k)
+                attrs = (A_WRITE if c & 4 == 0 else 0) if c & 8 != 0 else A_HIDDEN if c & 4 != 0 else A_ALL
+                if is_obj(x) and class_of(vm, x) == C_FUNC and vm.fns[vm.heap[addr(x) + O_DATA]].name == 0:
+                    make_props(&vm, addr(x))     # (each closure has its own: { [k]: function () {} })
+                    name = vm.atom_val[key]
+                    if name >> 48 == G_SYM:
+                        t = symbol_text(vm, name)
+                        s = text(&vm, t) if c & 8 != 0 else "[" + text(&vm, t) + "]"
+                        name = str_v(&vm, s)
+                    define(&vm, addr(x), K_NAME, name, A_CONFIG)
+                if c & 3 == 0:
+                    define_item(&vm, o, key, x, attrs)
+                elif c & 3 == 1:
+                    define_accessor(&vm, o, key, x, HOLE, attrs)
+                else:
+                    define_accessor(&vm, o, key, HOLE, x, attrs)
+            OP_OBJ:
+                p = vm.p_object
+                s = root_shape(&vm, p)
+                vm.stack[a] = T_OBJ | new_obj(&vm, s, C_OBJECT, c)
+                continue
+            OP_ARR:
+                x = new_array(&vm, c)
+                e = vm.heap[addr(x) + O_DATA]
+                for i in 0..c:
+                    vm.heap[e + i] = vm.stack[b + i]
+                vm.heap[addr(x) + O_EXTRA] = c
+                vm.stack[a] = x
+                continue
+            OP_PUSH:
+                x = vm.stack[b]
+                o = vm.stack[a]
+                array_push(&vm, o, x)
+                continue
+            OP_PUSHALL:
+                vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                vm.pc = pc
+                v = vm.stack[b]
+                o = vm.stack[a]
+                for x in list_of(&vm, v):
+                    array_push(&vm, o, x)
+            OP_ASSIGN:
+                vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                v = vm.stack[b]
+                o = vm.stack[a]
+                copy_props(&vm, o, v, [], true)
+            OP_CLOSURE:
+                r = b - fp
+                e = vm.stack[b] if r != -1 else vm.heap[(vm.stack[fp - 2] & LOW48) + O_EXTRA]
+                vm.stack[a] = new_closure(&vm, c, e)
+                continue
+            OP_CLASS:
+                x = vm.stack[a]
+                make_props(&vm, addr(x))
+                p = get(&vm, x, K_PROTOTYPE)
+                vm.stack[a + 1] = p
+                if b - fp != -1:
+                    h = vm.stack[b]
+                    if h == NULL:
+                        set_proto(&vm, addr(p), NULL)
+                    elif not is_callable(vm, h):
+                        vm.pc = pc
+                        type_error(&vm, "Class extends value is not a constructor")
+                    else:
+                        q = get(&vm, h, K_PROTOTYPE)
+                        set_proto(&vm, addr(p), q)
+                        set_proto(&vm, addr(x), h)
+            OP_INITF:
+                vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                if c == 2:
+                    o = vm.stack[a]
+                    x = vm.stack[b]
+                    define(&vm, addr(o), K_INIT, x, 0)
+                else:
+                    if c == 1:
+                        vm.stack[fp - 1] = vm.stack[a]
+                    f = vm.stack[fp - 2] & LOW48
+                    if vm.fns[vm.heap[f + O_DATA]].cls > 0:
+                        s = vm.heap[f]
+                        k = find_key(&vm, s, K_INIT)
+                        x = vm.heap[vm.heap[f + O_SLOTS] + (k & LOW32)]
+                        v = vm.stack[fp - 1]
+                        vm.pc = pc
+                        call_fn(&vm, x, v, [])
+            OP_CALLV | OP_NEWV:
+                vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                vm.pc = pc
+                v = vm.stack[b]
+                t = vm.stack[b + 1]
+                if not is_callable(vm, v):
+                    not_callable(&vm, pc, v)
+                else:
+                    args = items_of(vm, vm.stack[b + 2])
+                    x = invoke(&vm, v, t, args, v if op == OP_NEWV else UNDEF)
+                    vm.stack[a] = x
+            OP_SUPER | OP_SUPERV:
+                vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                vm.pc = pc
+                v = proto_of(vm, addr(vm.stack[b]))
+                t = vm.frames[(vm.sp - 1) * FR + 5]
+                if t == UNDEF:
+                    t = vm.stack[b]              # (super() in an arrow function)
+                args = items_of(vm, vm.stack[b + 2]) if op == OP_SUPERV else vm.stack[b + 2..b + 2 + c]
+                x = invoke(&vm, v, UNDEF, args, t)
+                vm.stack[a] = x
+            OP_SGET:
+                h = proto_of(vm, addr(vm.stack[fp + c]))
+                k = vm.stack[b]
+                key = to_key(&vm, k)
+                vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                x = UNDEF
+                if is_obj(h):
+                    t = vm.stack[b + 1]
+                    x = get_as(&vm, h, t, key, -1)
+                vm.stack[a] = x
+            OP_THROW:
+                vm.pc = pc
+                vm.error = vm.stack[a]
+                vm.throwing = true
+            OP_TRY:
+                vm.tries.push(vm.sp)
+                vm.tries.push(pc + c)
+                vm.tries.push(fp)
+                vm.tries.push((a - fp) | (((w >> 24) & 0xFFFF) << 20))
+                continue
+            OP_ENDTRY:
+                for i in 0..4:
+                    vm.tries.pop()
+                continue
+            OP_KEYS:
+                v = vm.stack[b]
+                x = new_array(&vm, 4)
+                if v != UNDEF and v != NULL:
+                    if not is_obj(v):
+                        v = boxed(&vm, v)
+                    seen: {int: bool} = {}
+                    deep = false
+                    while is_obj(v):
+                        for k in own_keys(&vm, v, false, false):
+                            if deep and k in seen:
+                                continue
+                            seen[k] = true
+                            y = vm.atom_val[k]
+                            array_push(&vm, x, y)
+                        v = get_proto(&vm, v)
+                        deep = true
+                vm.stack[a] = x
+                vm.stack[a + 1] = small(0)
+            OP_ITER:
+                vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                vm.pc = pc
+                v = vm.stack[b]
+                open_iter(&vm, a, v, c == 1)
+            OP_NEXTJ | OP_NEXTV:
+                vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                vm.pc = pc
+                done, x = step_iter(&vm, a)
+                vm.stack[b] = x
+                if done:
+                    if op == OP_NEXTJ:
+                        pc += c
+                    elif vm.stack[a + 1] >> 48 != G_INT:
+                        vm.stack[a] = UNDEF
+            OP_ANEXT:
+                vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                vm.pc = pc
+                if vm.stack[a + 1] == TRUE:      # an async iterator: next() gives a promise
+                    v = vm.stack[a]
+                    f = get(&vm, v, K_NEXT)
+                    x = call_fn(&vm, f, v, [])
+                    vm.stack[b] = x
+                else:
+                    done, x = step_iter(&vm, a)
+                    vm.stack[b] = x
+                    if done:
+                        vm.stack[a + 1] = HOLE
+            OP_ADONE:
+                vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                vm.pc = pc
+                if vm.stack[a + 1] == HOLE:
+                    pc += c
+                elif vm.stack[a + 1] == TRUE:
+                    v = vm.stack[b]
+                    d = get(&vm, v, K_DONE)
+                    x = get(&vm, v, K_VALUE)
+                    vm.stack[b] = x
+                    if truthy(vm, d):
+                        pc += c
+            OP_REST:
+                vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                x = new_array(&vm, 4)
+                while not vm.throwing:
+                    done, y = step_iter(&vm, a)
+                    if done:
+                        break
+                    array_push(&vm, x, y)
+                if vm.stack[a + 1] >> 48 != G_INT:
+                    vm.stack[a] = UNDEF
+                vm.stack[b] = x
+            OP_CLOSE:
+                vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                close_iter(&vm, a)
+            OP_OBJREST:
+                vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                but: [int] = []
+                for i in 0..c:
+                    k = vm.stack[a + 1 + i]
+                    but.push(to_key(&vm, k))
+                v = vm.stack[b]
+                x = new_object(&vm)
+                copy_props(&vm, x, v, but, true)
+                vm.stack[a] = x
+            OP_CAT:
+                v = vm.stack[fp + c]
+                k = vm.stack[b]
+                if v >> 48 != G_STR:
+                    vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                    vm.pc = pc
+                    v = to_str(&vm, v)
+                x = concat(&vm, k, v)
+                vm.stack[a] = x
+            OP_NEG:
+                v = vm.stack[b]
+                if v >> 48 == G_BIG:
+                    x = big_v(&vm, big_neg(big_of(vm, v)))
+                    vm.stack[a] = x
+                    continue
+                vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                x = num_v(-to_num(&vm, v))
+                vm.stack[a] = x
+            OP_TONUM:
+                v = vm.stack[b]
+                if v >> 48 == G_INT or v >> 48 == G_BIG:
+                    vm.stack[a] = v
+                    continue
+                vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                x = num_v(to_num(&vm, v))
+                vm.stack[a] = x
+            OP_BNOT:
+                v = vm.stack[b]
+                if v >> 48 == G_BIG:
+                    x = big_v(&vm, big_add(big_neg(big_of(vm, v)), Big(true, [1])))
+                    vm.stack[a] = x
+                    continue
+                x = small(~to_i32(&vm, v))
+                vm.stack[a] = x
+            OP_TYPEOF:
+                v = vm.stack[b]
+                vm.stack[a] = vm.type_vals[type_name(vm, v)]
+                continue
+            OP_EQ | OP_NE:
+                v = vm.stack[b]
+                k = vm.stack[fp + c]
+                vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                y = loose(&vm, v, k)
+                vm.stack[a] = TRUE if y == (op == OP_EQ) else FALSE
+            OP_EQK | OP_NEK:
+                v = vm.stack[b]
+                y = loose(&vm, v, small(c))
+                vm.stack[a] = TRUE if y == (op == OP_EQK) else FALSE
+            OP_IN:
+                v = vm.stack[b]
+                o = vm.stack[fp + c]
+                vm.pc = pc
+                if is_str(o) and (len(vm.srcs) < 2 or vm.lines[pc - 1] < vm.srcs[1].tok0):
+                    o = boxed(&vm, o)            # the library's array methods, called on a string
+                if not is_obj(o):
+                    type_error(&vm, "Cannot use 'in' operator to search for a key in a value that is not an object")
+                else:
+                    key = to_key(&vm, v)
+                    y = has(&vm, o, key)
+                    vm.stack[a] = TRUE if y else FALSE
+            OP_INSTOF:
+                vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                vm.pc = pc
+                v = vm.stack[b]
+                o = vm.stack[fp + c]
+                y = instance(&vm, v, o)
+                vm.stack[a] = TRUE if y else FALSE
+            OP_DEL:
+                vm.pc = pc
+                v = vm.stack[b]
+                k = vm.stack[fp + c]
+                key = to_key(&vm, k)
+                y = remove_key(&vm, v, key)
+                vm.stack[a] = TRUE if y else FALSE
+                if vm.throwing:
+                    forgive(&vm)
+            OP_YIELD:
+                v = vm.stack[b]
+                q = (vm.sp - 1) * FR
+                if vm.finfo[vm.frames[q + 3] * 8 + 5] & (F_ASYNC | F_GEN) == F_ASYNC | F_GEN:
+                    vm.waits = c == 1
+                    vm.star = c == 3
+                pause(&vm, pc, fp, a - fp)
+                return v
+            OP_YSTAR:
+                vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                vm.pc = pc
+                if b - fp != -1:                 # begin: a = the iterator, a + 1 = its kind, a + 2 = what was sent
+                    v = vm.stack[b]
+                    open_iter(&vm, a, v, false)
+                    vm.stack[a + 2] = UNDEF
+                    vm.sent = 0
+                else:
+                    mode = vm.sent
+                    vm.sent = 0
+                    v = vm.stack[a]
+                    done = false
+                    x = UNDEF
+                    if vm.stack[a + 1] >> 48 == G_INT:
+                        if mode == 1:
+                            vm.error = vm.stack[a + 2]
+                            vm.throwing = true
+                        else:
+                            done, x = step_iter(&vm, a)
+                    elif is_obj(v) and class_of(vm, v) == C_GEN:
+                        y = vm.stack[a + 2]
+                        done, x = resume(&vm, v, mode, y)
+                    else:
+                        f = get(&vm, v, K_NEXT if mode == 0 else K_THROW if mode == 1 else K_RETURN)
+                        y = vm.stack[a + 2]
+                        r = call_fn(&vm, f, v, [y])
+                        if not vm.throwing:
+                            d = get(&vm, r, K_DONE)
+                            done = truthy(vm, d)
+                            x = get(&vm, r, K_VALUE)
+                    if not vm.throwing:
+                        if not done:
+                            pause(&vm, pc - 1, fp, a - fp + 2)
+                            return x
+                        vm.stack[a] = x
+                        if mode == 2:
+                            g = vm.frames[(vm.sp - 1) * FR + 5]
+                            put(&vm, g + 6, x)
+                            vm.error = HOLE
+                            vm.throwing = true
+            OP_SLICE:
+                v = vm.stack[b]
+                xs = items_of(vm, v)
+                xs = xs[min(c, len(xs))..]
+                vm.stack[a] = array_v(&vm, xs)
+                continue
+            OP_REGEX:
+                p = vm.consts[c]
+                f = vm.consts[c + 1]
+                vm.pc = pc
+                k = as_int(vm.consts[c + 2])
+                x = UNDEF
+                if k >= 0:
+                    x = regexp_of(&vm, k, p)
+                else:
+                    x = new_regexp(&vm, p, f)
+                    if not vm.throwing:
+                        k = vm.heap[addr(x) + O_DATA]
+                        vm.consts[c + 2] = small(k)
+                        vm.lits_new.push(c + 2)
+                vm.stack[a] = x
+            OP_SUB | OP_MUL | OP_DIV | OP_MOD | OP_POW | OP_AND | OP_OR | OP_XOR | OP_SHL | OP_SHR | OP_USHR | 106 | 107 | 108 | 109 | 111 | 112 | 113 | 114 | 115 | 125 | 126 | 127:
+                vm.pc = pc
+                vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                v = vm.stack[b]
+                x = UNDEF
+                if op >= OP_ADD + OP_KNUM:
+                    x = bin_num(&vm, op - OP_KNUM, v, small(c))
+                else:
+                    k = vm.stack[fp + c]
+                    x = bin_num(&vm, op, v, k)
+                vm.stack[a] = x
+            _:
+                pass
+        if vm.throwing:
+            pc, fp = unwind(&vm, stop)
+            if pc < 0:
+                return UNDEF
+    return UNDEF

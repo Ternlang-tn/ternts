@@ -1,0 +1,116 @@
+# The project's own Vite plugins, run by the JavaScript engine in engine/ (no Node). Only for what isn't
+# built in: with no such plugin in the config nothing here starts. Answers are kept on disk, so mostly the
+# engine doesn't start either (engine/host.tn).
+import engine
+import fs
+import task
+import ts
+
+const MARK = "\x01"          # before the path of a module only plugins can read: "\x01/app/a.vue", "\x01virtual:x"
+
+struct Plugins:
+    on: bool
+    hot: bool                                    # they make their own hot updates: this isn't React
+    host: shared[engine.Host]
+
+fn no_plugins() Plugins:
+    return Plugins(false, false, task.shared(engine.new_host("/", "development", "serve", "", "", "")))
+
+# What's built in, by the names the plugins go by.
+const SKIP = "^(vite:react-refresh|vite:react-virtual-preamble|vite:react-swc.*|@tailwindcss/.*|vite-tsconfig-paths|vite-plugin-svgr|vite-plugin-pwa.*|vite-plugin-checker|vite-plugin-ejs|vite-plugin-html.*|vite-plugin-inspect|vite:legacy.*|sitemap|visualizer|sentry.*|vite-plugin-dts.*|vite:dts|vite:compression)$"
+
+fn start_plugins(root: str, o: ts.Opts, unknown: [str], notes: mut [str]) Plugins:
+    host = engine.new_host(root, "development", "serve", SKIP, "hot", engine.cache_dir())
+    host.jsx = ("preserve" if o.jsx == ts.JSX_PRESERVE else "classic" if o.jsx == ts.JSX_REACT else "automatic") + f" {o.jsx_source} {o.jsx_factory} {o.jsx_frag}"
+    p = Plugins(true, false, task.shared(host))
+    err = p.host.update(fn(h) engine.prepare(&h))
+    if err != "":
+        p.on = false
+        notes.extend(unknown)
+        notes.push(f"the config's own plugins don't run here: {err.split("\n")[0]}")
+    p.hot = p.host.update(fn(h) h.hot)
+    return p
+
+fn asked(p: Plugins, op: str, a: str, b: str) [str]:
+    return p.host.update(fn(h) engine.question(&h, op, a, b))
+
+fn is_plugged(path: str) bool:
+    return path.starts_with(MARK)
+
+# The file behind a module's path ("" for one that has none).
+fn disk_path(path: str) str:
+    if not is_plugged(path):
+        return path
+    f = engine.file_of(path[1..])
+    return f if f.starts_with("/") else ""
+
+const OWN_KINDS = [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx", ".jsx", ".css", ".scss", ".sass", ".json", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".ico", ".bmp", ".apng", ".jfif", ".woff", ".woff2", ".ttf", ".otf", ".eot", ".mp3", ".mp4", ".webm", ".ogg", ".wav", ".flac", ".aac", ".opus", ".mov", ".m4a", ".vtt", ".pdf", ".txt", ".webmanifest", ".wasm"]
+
+# Does a file of the app need a plugin to mean anything? (.vue, .mdx, .po, ...)
+fn needs_plugin(path: str) bool:
+    parts = path.split("/")
+    name = parts[len(parts) - 1]
+    if name.find(".") < 0:
+        return false
+    for e in OWN_KINDS:
+        if name.ends_with(e):
+            return false
+    return true
+
+fn has_style(id: str) bool:                      # does the id say it's a stylesheet?
+    for e in [".css", ".scss", ".sass"]:
+        k = id.find(e)
+        if k >= 0 and (k + len(e) == len(id) or id.byte(k + len(e)) == 63 or id.byte(k + len(e)) == 38):
+            return true
+    return false
+
+# The module an import leads to when a plugin says so ("": none does).
+fn plugin_module(p: Plugins, spec: str, from_: str) str:
+    r = asked(p, "resolve", spec, from_[1..] if is_plugged(from_) else from_)
+    if r[0] != "ok" or r[1] == "":
+        return ""
+    id = r[1]
+    if id.starts_with("/") and is_file(id) and not needs_plugin(id):
+        return id
+    return MARK + id
+
+struct Plugged:
+    code: str
+    err: str
+    files: [str]                                 # what else it's made from
+    changed: bool
+
+# A file's source after the plugins' load and transform.
+fn plugged(p: Plugins, path: str) Plugged:
+    id = path[1..] if is_plugged(path) else path
+    r = asked(p, "load", id, "")
+    if r[0] != "ok":
+        return Plugged("", r[1], [], true)
+    f = disk_path(path)
+    src = r[1][1..] if r[1] != "" else fs.read(f) if f != "" and is_file(f) else ""
+    loaded = r[1] != ""
+    if not loaded and (f == "" or not is_file(f)):
+        return Plugged("", "no plugin loads it", [], true)
+    r = asked(p, "serve", id, src)
+    if r[0] != "ok":
+        return Plugged("", r[1], [], true)
+    return Plugged(r[1], "", r[4..], loaded or r[2] != "")
+
+fn save_plugins(c: Config):
+    if c.plugins.on:
+        c.plugins.host.update(fn(h) engine.save(&h))
+
+# The modules without a file whose text is another now that some file changed.
+fn remade(g: mut Graph, c: Config) [int]:
+    out: [int] = []
+    if not c.plugins.on:
+        return out
+    for id in 0..len(g.mods):
+        m = g.mods[id]
+        if m.read and is_plugged(m.path) and not is_file(disk_path(m.path)):
+            t = compile(c, m.path, m.kind, g.classes)
+            if engine.hash_int(t.code) & 0xFFFFFFFFFFFF != m.size:
+                out.push(id)
+    if len(out) > 0:
+        read_from(&g, c, out)
+    return out

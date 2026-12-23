@@ -1,0 +1,577 @@
+# js: a project's plugins, for a dev server or a build. Answers come from the cache on disk while everything
+# they were made from is unchanged (trace.tn keeps that list), and then no JavaScript runs at all: the engine
+# starts at the first question the cache can't answer. Worktrees of one project share the cache: paths are
+# kept relative to the checkout.
+import crypto
+import fs
+import os
+import re
+import time
+
+const ROOT_MARK = "\x01@root@\x01"
+const CACHE_MAX = 268435456          # bytes on disk, over all projects; the least recently used go first
+const CACHE_KEEP = 201326592
+
+struct Call:
+    op, a, b: str                    # "load" id "" / "transform" id code / "resolve" source importer
+    out: [str]                       # what the cache said
+
+struct Known:                        # a file's hash, good while its time and size are the same
+    time, size: int
+    hash: str
+
+struct Host:
+    root: str                        # the project
+    base: str                        # the checkout it is in
+    how: [str]                       # mode, command, plugins to leave out (a regular expression), "hot" for the code that updates a page in place
+    jsx: str                         # how JSX is compiled: automatic, classic or preserve; its source, factory and fragment
+    dir: str                         # the cache; "": none
+    vm: [Vm]                         # empty until it is needed
+    names: str
+    hot: bool                        # the plugins make their own hot updates
+    first: str                       # what names this project's sessions
+    session: str                     # names one state of its config, plugins and environment
+    kept: {str: [str]}               # the session's answers
+    new_keys, new_vals: [str]        # to be saved
+    late: {str: str}                 # what the hooks looked at so far that isn't a module: a plugin may remember it
+    modules: {str: bool}
+    skipped: [Call]                  # answered from the cache, so the running plugins never heard of them
+    done: {str: int}                 # the calls so far, per file
+    hist: int
+    probed: bool
+    files: {str: Known}
+    files_new: bool
+    now_: {str: str}                 # what was looked at already in this run
+    started: int                     # ms the engine took to start, if it did
+    hits, runs, replays: int
+    err: str                         # why the plugins couldn't start
+
+fn pack(xs: [str]) str:
+    out = ""
+    for x in xs:
+        out += str(len(x)) + ":" + x
+    return out
+
+fn unpack(s: str) [str]:
+    out: [str] = []
+    i = 0
+    while i < len(s):
+        n = 0
+        while i < len(s) and s.byte(i) != 58:
+            n = n * 10 + s.byte(i) - 48
+            i += 1
+        i += 1
+        if n < 0 or i + n > len(s):              # cut short
+            return []
+        out.push(s[i..i + n])
+        i += n
+    return out
+
+fn hide_root(h: Host, s: str) str:
+    return s.replace(h.base, ROOT_MARK) if s.contains(h.base) else s
+
+fn show_root(h: Host, s: str) str:
+    return s.replace(ROOT_MARK, h.base) if s.contains(ROOT_MARK) else s
+
+fn cache_dir() str:
+    x = os.env("XDG_CACHE_HOME", "")
+    if x != "":
+        return x + "/ternts"
+    match os.name():
+        "macos":
+            return os.env("HOME", "/tmp") + "/Library/Caches/ternts"
+        "windows":
+            return os.env("LOCALAPPDATA", "C:/Temp") + "/ternts"
+        _:
+            return os.env("HOME", "/tmp") + "/.cache/ternts"
+
+fn checkout_of(root: str) str:
+    d = root
+    while d.contains("/") and d != "/":
+        if fs.exists(d + "/.git"):
+            return d
+        k = len(d) - 1
+        while k > 0 and d.byte(k) != 47:
+            k -= 1
+        d = d[..k]
+    return root
+
+fn new_host(root: str, mode: str, command: str, skip: str, hot: str, dir: str) Host:
+    r = fs.realpath(root)
+    h = Host(r, checkout_of(r), [mode, command, skip, hot], "automatic react React.createElement React.Fragment", dir, [], "", false, "", "", {}, [], [], {}, {}, [], {}, 0, false, {}, false, {}, -1, 0, 0, 0, "")
+    if dir != "":
+        t = unpack(fs.read(files_at(h)))
+        for i in 0..len(t) / 4:
+            h.files[t[i * 4]] = Known(t[i * 4 + 1].to_int(0), t[i * 4 + 2].to_int(0), t[i * 4 + 3])
+        exe = os.executable()
+        h.first = short_hash(pack([file_hash(&h, exe), hide_root(h, r), mode, command, skip, hot, os.env("TZ", "")]))
+    return h
+
+fn files_at(h: Host) str:
+    return h.dir + "/files/" + short_hash(h.base)
+
+fn file_hash(h: mut Host, p: str) str:
+    i = fs.stat(p)
+    if not i.exists or i.is_dir:
+        return ""
+    t = int(i.modified * 1000000.0)
+    if p in h.files:
+        k = h.files[p]
+        if k.time == t and k.size == i.size:
+            return k.hash
+    x = short_hash(fs.read(p))
+    if time.now() - i.modified > 2.0:            # (one written just now may be written again within its time stamp)
+        h.files[p] = Known(t, i.size, x)
+        h.files_new = true
+    return x
+
+fn is_now(h: mut Host, key: str) str:            # what looking again would give
+    if key in h.now_:
+        return h.now_[key]
+    p = key[2..]
+    v = ""
+    match key[..1]:
+        "R":
+            v = file_hash(&h, p)
+        "S":
+            v = str(path_kind(p))
+        "L":
+            v = list_hash(p)
+        "P":
+            v = fs.realpath(p)
+        "E":
+            v = short_hash(os.env(p, "\x01"))
+        "V":
+            v = short_hash("\n".join(env_names(p)))
+        _:
+            a = p.split("\0")
+            r = run_in(a[2], a[3..], a[1], a[0])
+            v = short_hash(str(r.status) + r.out)
+    h.now_[key] = v
+    return v
+
+fn holds(h: mut Host, seen: str) bool:           # is everything it saw still so?
+    t = unpack(seen)
+    for i in 0..len(t) / 2:
+        k = show_root(h, t[i * 2])
+        if is_now(&h, k) != show_root(h, t[i * 2 + 1]):
+            return false
+    return true
+
+fn list_seen(h: Host, seen: {str: str}) str:
+    out: [str] = []
+    for k in seen.keys().sorted():
+        if k.starts_with("S ") and seen[k] == "1" and "R " + k[2..] in seen:
+            continue
+        out.push(hide_root(h, k))
+        out.push(hide_root(h, seen[k]))
+    return pack(out)
+
+# ------------------------------------------------ asking the plugins themselves
+fn ask(h: mut Host, op: str, args: [str]) [str]: # ["ok", ...] or ["error", message]
+    d = h.vm[0].dollar
+    k = atom(&h.vm[0], "host")
+    f = get(&h.vm[0], d, k)
+    p = [str_v(&h.vm[0], op)]
+    for x in args:
+        p.push(str_v(&h.vm[0], x))
+    call_fn(&h.vm[0], f, d, p)
+    if h.vm[0].throwing or not drain(&h.vm[0]):
+        report(&h.vm[0])
+        h.vm[0].throwing = false
+        return ["error", "the plugin host failed"]
+    d = h.vm[0].dollar
+    k = atom(&h.vm[0], "out")
+    v = get(&h.vm[0], d, k)
+    if not is_obj(v):
+        return ["error", "a plugin never answered"]
+    out: [str] = []
+    items = list_like(&h.vm[0], v)
+    for x in items:
+        out.push(to_text(&h.vm[0], x))
+    return out
+
+fn start(h: mut Host):
+    if len(h.vm) > 0 or h.err != "":
+        return
+    t0 = time.now()
+    os.chdir(h.root)
+    h.vm.push(base_vm(false))
+    h.vm[0].tracing = true
+    h.vm[0].random = hash_int(str(time.now()) + str(os.getpid())) | 1
+    r = ask(&h, "open", [h.root, h.how[0], h.how[1], h.how[2], h.how[3]])
+    h.started = int((time.now() - t0) * 1000.0)
+    seen = h.vm[0].seen
+    h.vm[0].seen = {}
+    if r[0] != "ok":
+        h.err = r[1]
+        return
+    h.names = r[1]
+    h.hot = r[2] != ""
+    if h.dir == "":
+        return
+    s = list_seen(h, seen)
+    id = short_hash(h.first + s)
+    if h.session == "":
+        h.session = id
+        put_file(h.dir + "/open/" + h.first + "/" + id, pack([s, h.names, r[2]]))
+        read_session(&h)
+
+fn make_dirs(d: str):
+    if d == "" or fs.exists(d):
+        return
+    k = len(d) - 1
+    while k > 0 and d.byte(k) != 47:
+        k -= 1
+    make_dirs(d[..k])
+    fs.mkdir(d)
+    fs.chmod(d, 0o700)
+
+# Finds the session or starts the engine; why it couldn't, if so.
+fn prepare(h: mut Host) str:
+    if h.session == "" and len(h.vm) == 0:
+        open_session(&h)
+    return h.err
+
+fn put_file(p: str, s: str):                     # whole or not at all
+    k = len(p) - 1
+    while p.byte(k) != 47:
+        k -= 1
+    make_dirs(p[..k])
+    t = p + "." + str(os.getpid()) + ".new"
+    if fs.write(t, s):
+        fs.chmod(t, 0o600)
+        fs.rename(t, p)
+
+fn open_session(h: mut Host):                    # the one whose config, plugins and environment are as now
+    if h.dir == "":
+        start(&h)
+        return
+    d = h.dir + "/open/" + h.first
+    names = fs.list(d)
+    ages: [int] = []
+    for n in names:
+        ages.push(int(fs.stat(d + "/" + n).modified * 1000.0))
+    while len(names) > 0:                        # the newest first
+        b = 0
+        for i in 0..len(names):
+            if ages[i] > ages[b]:
+                b = i
+        t = unpack(fs.read(d + "/" + names[b]))
+        if len(t) == 3 and holds(&h, t[0]):
+            h.session = names[b]
+            h.names = t[1]
+            h.hot = t[2] != ""
+            read_session(&h)
+            return
+        drop(&names, b)
+        drop(&ages, b)
+    start(&h)
+
+fn read_session(h: mut Host):
+    d = h.dir + "/answers/" + h.session
+    l = fs.list(d)
+    for n in l:
+        t = unpack(fs.read(d + "/" + n))
+        for i in 0..len(t) / 2:
+            keep_answer(&h, t[i * 2], t[i * 2 + 1])
+    if len(l) > 8:                               # many small ones into one
+        out: [str] = []
+        for k, v in h.kept:
+            for x in v:
+                out.push(k)
+                out.push(x)
+        put_file(d + "/" + short_hash(str(time.now()) + str(os.getpid())), pack(out))
+        for n in l:
+            fs.remove(d + "/" + n)
+
+fn keep_answer(h: mut Host, k: str, v: str) bool:
+    if k in h.kept:
+        if v in h.kept[k]:
+            return false
+        h.kept[k].push(v)
+    else:
+        h.kept[k] = [v]
+    return true
+
+# Tells the plugins that a file changed; what they send to the page (JSON, a list).
+fn changed(h: mut Host, file: str) str:
+    start(&h)
+    if h.err != "":
+        return "[]"
+    replay(&h, file)
+    r = run_live(&h, "changed", file, "")
+    return r[1] if r[0] == "ok" else "[]"
+
+# Files changed: look again. (What was kept is still right for what it was made from.)
+fn look_again(h: mut Host):
+    h.now_ = {}
+
+fn save(h: mut Host):
+    if h.dir == "":
+        return
+    if len(h.new_keys) > 0:
+        out: [str] = []
+        for i in 0..len(h.new_keys):
+            out.push(h.new_keys[i])
+            out.push(h.new_vals[i])
+        put_file(h.dir + "/answers/" + h.session + "/" + short_hash(str(time.now()) + str(os.getpid())), pack(out))
+        h.new_keys = []
+        h.new_vals = []
+        trim_cache(h.dir)
+    if h.files_new:
+        out: [str] = []
+        for p, k in h.files:
+            for x in [p, str(k.time), str(k.size), k.hash]:
+                out.push(x)
+        put_file(files_at(h), pack(out))
+        h.files_new = false
+
+fn trim_cache(dir: str):
+    a = dir + "/answers"
+    names = fs.list(a)
+    sizes: [int] = []
+    ages: [float] = []
+    all = 0
+    for n in names:
+        s = 0
+        t = 0.0
+        for f in fs.list(a + "/" + n):
+            i = fs.stat(a + "/" + n + "/" + f)
+            s += i.size
+            t = max(t, i.modified)
+        sizes.push(s)
+        ages.push(t)
+        all += s
+    if all <= CACHE_MAX:
+        return
+    while all > CACHE_KEEP and len(names) > 1:
+        b = 0
+        for i in 0..len(names):
+            if ages[i] < ages[b]:
+                b = i
+        fs.remove_all(a + "/" + names[b])
+        all -= sizes[b]
+        drop(&names, b)
+        drop(&sizes, b)
+        drop(&ages, b)
+
+# ------------------------------------------------ questions
+fn drop[T](xs: mut [T], at: int):
+    for i in at..len(xs) - 1:
+        xs[i] = xs[i + 1]
+    xs.pop()
+
+fn file_of(id: str) str:
+    for i in 0..len(id):
+        if id.byte(i) == 63 or id.byte(i) == 35:
+            return id[..i]
+    return id
+
+fn hash_int(s: str) int:
+    x = 0
+    d = crypto.sha256(s)
+    for i in 0..8:
+        x = (x << 8) | d.byte(i)
+    return x
+
+fn hear(h: mut Host, c: Call):                   # a load or transform that happened: later ones may depend on it
+    if c.op == "resolve":
+        return
+    x = hash_int(pack([c.op, hide_root(h, c.a), hide_root(h, c.b)]))
+    k = str(x)
+    if k in h.done:
+        return
+    h.done[k] = 1
+    h.hist = h.hist ^ x
+    f = "f" + file_of(c.a)
+    h.done[f] = (h.done[f] if f in h.done else 0) ^ x
+
+fn run_live(h: mut Host, op: str, a: str, b: str) [str]:
+    h.vm[0].seen = {}
+    h.vm[0].clock = []
+    h.vm[0].diced = false
+    h.runs += 1
+    return ask(&h, op, [a, b, h.jsx])
+
+fn replay(h: mut Host, file: str):               # tells the running plugins what the cache answered ("": all of it)
+    rest: [Call] = []
+    for i in 0..len(h.skipped):
+        c = h.skipped[i]
+        if file != "" and file_of(c.a) != file:
+            rest.push(c)
+            continue
+        h.replays += 1
+        run_live(&h, c.op, c.a, c.b)
+    h.skipped = rest
+
+# One answer. A file's own hooks are taken to depend on what they looked at and on the hooks before them on the
+# same file; a module only plugins know (`virtual:uno.css`) on everything asked before it.
+fn question(h: mut Host, op: str, a: str, b: str) [str]:
+    if h.session == "":
+        open_session(&h)
+    if h.err != "":
+        return ["error", h.err]
+    file = file_of(a)
+    real = op == "resolve" or path_kind(file) == 1
+    if real and op != "resolve":
+        h.modules["R " + file] = true
+    before = 0
+    if op != "resolve":
+        before = h.hist
+        if real:
+            before = h.done["f" + file] if "f" + file in h.done and a != file else 0
+    any = short_hash(pack([op, hide_root(h, a), hide_root(h, b), h.jsx]))
+    key = short_hash(any + str(before))
+    if h.dir != "" and key in h.kept:
+        l = h.kept[key]
+        for i in 0..len(l):
+            t = unpack(l[len(l) - 1 - i])
+            late = h.kept[t[1]][0] if len(t) > 2 and t[1] in h.kept else ""
+            if len(t) > 2 and holds(&h, t[0]) and holds(&h, late):
+                out: [str] = []
+                for x in t[2..]:
+                    out.push(show_root(h, x))
+                c = Call(op, a, b, out)
+                hear(&h, c)
+                if len(h.vm) > 0 or op != "resolve":
+                    h.skipped.push(c)
+                h.hits += 1
+                return out
+    start(&h)
+    if h.err != "":
+        return ["error", h.err]
+    if len(h.skipped) > 0 and op != "resolve":
+        replay(&h, file)
+        if real and not h.probed:
+            probe(&h, a)
+    r = run_live(&h, op, a, b)
+    if not real and len(h.skipped) > 0:          # is it the same without the calls that were skipped?
+        same = false
+        if any in h.kept:
+            same = true
+            for x in h.kept[any]:
+                if x != short_hash(hide_root(h, pack(r))):
+                    same = false
+        if not same:
+            replay(&h, "")
+            r = run_live(&h, op, a, b)
+    hear(&h, Call(op, a, b, []))
+    if h.dir != "" and r[0] == "ok" and not dated(h, r) and (not h.vm[0].diced or steady(&h, key, r)):
+        remember(&h, key, any, r, real)
+    return r
+
+fn dated(h: Host, r: [str]) bool:                # does the time show in it?
+    for t in h.vm[0].clock:
+        for x in r:
+            if x.contains(str(t)):
+                return true
+    return false
+
+# It drew a random number. Each run draws others, so an answer that an earlier run gave too doesn't depend on them.
+fn steady(h: mut Host, key: str, r: [str]) bool:
+    k = "chance " + key
+    x = short_hash(hide_root(h, pack(r)))
+    if k in h.kept:
+        if x in h.kept[k]:
+            return not (x in h.new_vals)
+    keep_answer(&h, k, x)
+    h.new_keys.push(k)
+    h.new_vals.push(x)
+    return false
+
+fn remember(h: mut Host, key: str, any: str, r: [str], real: bool):
+    late = list_seen(h, h.late)
+    late_id = "late " + short_hash(late)
+    if keep_answer(&h, late_id, late):
+        h.new_keys.push(late_id)
+        h.new_vals.push(late)
+    out = [list_seen(h, h.vm[0].seen), late_id]
+    for x in r:
+        out.push(hide_root(h, x))
+    v = pack(out)
+    if keep_answer(&h, key, v):
+        h.new_keys.push(key)
+        h.new_vals.push(v)
+    if not real:
+        x = short_hash(hide_root(h, pack(r)))
+        if keep_answer(&h, any, x):
+            h.new_keys.push(any)
+            h.new_vals.push(x)
+    seen = h.vm[0].seen
+    for k, x in seen:
+        if not (k in h.modules) and not k.starts_with("S "):
+            h.late[k] = x
+
+# Do this project's transforms depend on the files transformed before? One the cache answered, run now, says.
+fn probe(h: mut Host, a: str):
+    h.probed = true
+    b = -1
+    for i in 0..len(h.skipped):
+        c = h.skipped[i]
+        if c.op != "load" and c.op != "resolve" and c.a == file_of(c.a) and len(c.out) > 2 and c.out[2] != "" and (b < 0 or len(c.b) < len(h.skipped[b].b)):
+            b = i
+    if b < 0:
+        return
+    c = h.skipped[b]
+    r = run_live(&h, c.op, c.a, c.b)
+    h.replays += 1
+    if pack(r) != pack(c.out):
+        replay(&h, "")
+    else:
+        drop(&h.skipped, b)
+
+# js --drive ROOT [SKIP]: what viteapp/drive.mjs asks, through the cache.
+fn drive_project():
+    a = os.args()
+    t0 = time.now()
+    h = new_host(a[2], "development", "serve", a[3] if len(a) > 3 else "", "", "" if os.env("JS_CACHE", "") == "none" else os.env("JS_CACHE", cache_dir()))
+    todo: [str] = []
+    po: [str] = []
+    for f in fs.walk(h.root + "/src").sort_by(fn(x) x.replace("/", "\x01")):   # (a directory at a time, as drive.mjs)
+        k = f.split(".")
+        if k[len(k) - 1] in ["js", "cjs", "mjs", "jsx", "cjsx", "mjsx", "ts", "cts", "mts", "tsx", "ctsx", "mtsx", "css", "scss", "json", "po", "vue", "svelte", "md", "mdx", "svg", "yml", "yaml", "html"]:
+            if k[len(k) - 1] == "po":
+                po.push(f)
+            elif not f.contains("locales"):
+                todo.push(f)
+    for f in po:
+        todo.push(f)
+    seen: {str: bool} = {}
+    for f in todo:
+        seen[f] = true
+    ids = re.must("(?:from|import)\\s*\\(?\\s*[\"'`]([^\"'`\\n]+)[\"'`]")
+    i = 0
+    while i < len(todo) and i < 2000:
+        id = todo[i]
+        i += 1
+        r = question(&h, "load", id, "")
+        if r[0] == "ok":
+            r = question(&h, "transform", id, r[1][1..] if r[1] != "" else fs.read(file_of(id)))
+        print("=== " + named(h, id))
+        if r[0] != "ok":
+            print("ERROR " + named(h, r[1]))
+            continue
+        code = r[1]
+        print(named(h, code))
+        for m in ids.find_all(code.replace("\\0", "\0")):
+            x = question(&h, "resolve", m.groups[1], id)
+            if x[0] == "ok" and x[1] != "":
+                print("--> " + named(h, m.groups[1]) + " = " + named(h, x[1]))
+                if not (x[1] in seen) and (x[1].contains("\0") or x[1].contains("?") or x[1].contains("virtual") or not x[1].starts_with("/") or not fs.exists(x[1])):
+                    seen[x[1]] = true
+                    todo.push(x[1])
+    save(&h)
+    os.flush()
+    if h.err != "":
+        os.eprint("plugins: " + h.err)
+        os.exit(1)
+    os.eprint(f"{h.hits} from the cache, {h.runs} run ({h.replays} again), engine " + (f"started in {h.started} ms" if h.started >= 0 else "not started") + f", {int((time.now() - t0) * 1000.0)} ms in all")
+    if os.env("JS_SEEN", "") != "":
+        for f in fs.list(h.dir + "/open/" + h.first):
+            t = unpack(unpack(fs.read(h.dir + "/open/" + h.first + "/" + f))[0])
+            for j in 0..len(t) / 2:
+                os.eprint(t[j * 2] + " " + t[j * 2 + 1])
+
+fn named(h: Host, s: str) str:
+    return s.replace(h.root, "<root>")

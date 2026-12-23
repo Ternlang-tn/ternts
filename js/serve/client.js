@@ -81,22 +81,30 @@
     if (waiting.has(id)) return waiting.get(id);
     const run = async () => {
       const d = defs.get(id), below = new Set(path).add(id);
+      if (d && !mods.has(id)) begin(id, parent).pending = true;   // (what it imports may import it: that's a cycle, not a reason to run it)
       if (d) for (const to of needs(d)) if (!below.has(to)) { if (mustWait(to)) await loadWaiting(to, id, below); else load(to, id); }
-      load(id, parent);
+      if (mods.get(id)?.pending) mods.get(id).pending = false, go(id); else load(id, parent);
       await mods.get(id).running;
     };
-    const p = run().finally(() => waiting.delete(id));
+    const p = run().catch((e) => { if (mods.get(id)?.pending) mods.delete(id); throw e; }).finally(() => waiting.delete(id));
     waiting.set(id, p);
     return p;
   }
   function load(id, parent) {
     let m = mods.get(id);
     if (m) { if (parent !== undefined) m.parents.add(parent); return m.exports; }
-    const d = defs.get(id);
-    if (!d) throw new Error(`module ${id} isn't loaded`);
-    m = { id, exports: {}, parents: new Set(parent === undefined ? [] : [parent]), hot: null, done: false, stars: [] };
+    if (!defs.has(id)) throw new Error(`module ${id} isn't loaded`);
+    begin(id, parent);
+    return go(id);
+  }
+  function begin(id, parent) {
+    const m = { id, exports: {}, parents: new Set(parent === undefined ? [] : [parent]), hot: null, done: false, stars: [] };
     mods.set(id, m);
     byExports.set(m.exports, m);
+    return m;
+  }
+  function go(id) {
+    const m = mods.get(id), d = defs.get(id);
     const need = (spec) => {
       const to = d.deps[spec];
       if (typeof to === 'string') return to;       // an asset: its URL
@@ -191,16 +199,21 @@
   };
 
   // ---- hot updates
+  const kept = new Map(), heard = new Map();     // import.meta.hot.data, by module; .on's callbacks, by event
   function hot(m) {
-    const h = (m.hot = { self: false, on: [], dispose: [], data: {} });
+    if (!kept.has(m.id)) kept.set(m.id, {});
+    const h = (m.hot = { self: false, on: [], dispose: [], heard: [], data: kept.get(m.id) });
     return {
       get data() { return h.data; },
       accept(a, b) {
         if (a === undefined || typeof a === 'function') { h.self = true; if (a) h.on.push(a); }
         else if (b) h.self = false;
       },
+      acceptExports(names, f) { h.self = true; if (f) h.on.push(f); },
       dispose(f) { h.dispose.push(f); },
-      prune() {}, on() {}, off() {}, send() {}, decline() {},
+      on(ev, f) { if (!heard.has(ev)) heard.set(ev, new Set()); heard.get(ev).add(f); h.heard.push([ev, f]); },
+      off(ev, f) { heard.get(ev)?.delete(f); },
+      prune() {}, send() {}, decline() {},
       invalidate() { self.location.reload(); },
     };
   }
@@ -239,6 +252,7 @@
     for (const id of out) {
       const m = mods.get(id);
       for (const f of m.hot.dispose) f(m.hot.data);
+      for (const [ev, f] of m.hot.heard) heard.get(ev).delete(f);
       old.set(id, m);
       mods.delete(id);
     }
@@ -276,6 +290,7 @@
       const msg = JSON.parse(ev.data);
       if (msg.type === 'reload') location.reload();
       else if (msg.type === 'error') overlay(new Error(msg.message));
+      else if (msg.type === 'custom') queue = queue.then(() => { for (const { event, data } of msg.list) for (const f of heard.get(event) || []) f(data); }).catch(overlay);
       else if (msg.type === 'update') {
         queue = queue.then(() => script(`/@u/${msg.ids.join(',')}?v=${msg.version}`)).then(() => { overlay(null); apply(msg.changed); }).catch(overlay);
       }

@@ -34,10 +34,11 @@ struct Opts:
     esdec_pass: bool        # (esdecorators.tn) this source is already the TC39 decorators' rewrite
     esdec_helpers: [str]    # ... and the helpers it uses, in the order first needed
     keep_pprops: bool       # (its first pass) parameter properties stay as written; the second pass places them
+    imports_first: bool     # CommonJS output for a browser: imports below other code run before it, as in an ES module (tsc keeps their place)
     force_module: bool      # moduleDetection force (default under module node16+): every file is a module
 
 fn opts() Opts:
-    return Opts(false, false, false, false, false, JSX_AUTO, "react", "React.createElement", "React.Fragment", "", true, true, false, false, false, false, false, 0, false, false, false, false, [], false, false)
+    return Opts(false, false, false, false, false, JSX_AUTO, "react", "React.createElement", "React.Fragment", "", true, true, false, false, false, false, false, 0, false, false, false, false, [], false, false, false)
 
 # The year ternts lowers to: ESNext (9999) when no target is given; ES2015 at the lowest.
 fn target_of_opts(o: Opts) int:
@@ -145,6 +146,7 @@ fn transpile_src(source: str, o: Opts, pr: Project, file: str) Output:
         p.verbatim = o.verbatim
         p.import_meta_cjs = o.import_meta_cjs
         p.jest_hoist = o.jest_hoist
+        p.imports_first = o.imports_first
         p.always_strict = o.always_strict
         p.target = target_of_opts(o)
         if p.use_define and p.target < 2022:

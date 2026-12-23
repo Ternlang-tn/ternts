@@ -1,0 +1,49 @@
+# js: what a plugin looked at outside itself. A cached answer is only as good as the list of things it came
+# from, so the engine writes that list itself: every file read, looked for or listed, every environment
+# variable, every command. Nothing has to be declared, by a plugin or by us.
+#   "R path" a file's hash    "S path" 0 nothing, 1 file, 2 directory    "L dir" its names' hash
+#   "P path" its real path    "E name" a variable's hash    "V prefix" the names of those that start so
+#   "C dir\0cmd\0args..." its output's hash
+import crypto
+import fs
+import os
+
+fn short_hash(s: str) str:
+    return crypto.hex(crypto.sha256(s)[..16])
+
+fn full_path(vm: Vm, p: str) str:
+    return p if p.starts_with("/") or p.byte(min(1, len(p) - 1)) == 58 else vm.cwd if p == "" or p == "." else vm.cwd + "/" + p
+
+fn list_hash(dir: str) str:
+    return short_hash("\n".join(fs.list(dir).sorted()))
+
+fn saw(vm: mut Vm, kind: str, path: str, value: str):          # the first look counts: later ones may see our own writes
+    k = kind + " " + full_path(vm, path)
+    if not (k in vm.seen):
+        vm.seen[k] = value
+
+fn saw_file(vm: mut Vm, path: str, text_: str):
+    if vm.tracing:
+        saw(&vm, "R", path, short_hash(text_))
+
+fn saw_kind(vm: mut Vm, path: str, kind: int):
+    if vm.tracing:
+        saw(&vm, "S", path, str(kind))
+
+fn made(vm: mut Vm, path: str):                                # it wrote this: the next run is right only if it's still so
+    if vm.tracing:
+        p = full_path(vm, path)
+        i = fs.stat(p)
+        if i.is_dir:
+            vm.seen["S " + p] = "2"
+        elif i.exists:
+            vm.seen["R " + p] = short_hash(fs.read(p))
+        else:
+            vm.seen["S " + p] = "0"
+
+fn env_names(prefix: str) [str]:
+    out: [str] = []
+    for l in os.run("env", ["-0"]).out.split("\0"):
+        if l.contains("=") and l.starts_with(prefix):
+            out.push(l.split("=")[0])
+    return out.sorted()

@@ -1,0 +1,508 @@
+# BigInts of any size. In the heap: [sign (1: negative), digits..., ] behind a count; a digit is 30 bits.
+import crypto
+import math
+
+const DIGIT = 30
+const DMASK = 0x3FFFFFFF
+
+struct Big:
+    neg: bool
+    d: [int]                         # the lowest first; none for zero
+
+fn big_trim(x: mut Big):
+    while len(x.d) > 0 and x.d[len(x.d) - 1] == 0:
+        x.d.pop()
+    if len(x.d) == 0:
+        x.neg = false
+
+fn big_of(vm: Vm, v: int) Big:
+    p = v & LOW48
+    n = vm.heap[p]
+    return Big(vm.heap[p + 1] == 1, vm.heap[p + 2..p + 2 + n])
+
+fn big_v(vm: mut Vm, x: Big) int:
+    n = len(x.d)
+    p = alloc(&vm, n + 2)
+    vm.heap[p] = n
+    vm.heap[p + 1] = 1 if x.neg else 0
+    for i in 0..n:
+        vm.heap[p + 2 + i] = x.d[i]
+    return T_BIG | p
+
+fn big_int(n: int) Big:
+    x = Big(n < 0, [])
+    if n < 0 and -n < 0:                         # the least int
+        x.d = [0, 0, 8]
+        return x
+    m = -n if n < 0 else n
+    while m > 0:
+        x.d.push(m & DMASK)
+        m = m >> DIGIT
+    return x
+
+fn mag_cmp(a: [int], b: [int]) int:
+    if len(a) != len(b):
+        return 1 if len(a) > len(b) else -1
+    i = len(a) - 1
+    while i >= 0:
+        if a[i] != b[i]:
+            return 1 if a[i] > b[i] else -1
+        i -= 1
+    return 0
+
+fn mag_add(a: [int], b: [int]) [int]:
+    out: [int] = []
+    c = 0
+    for i in 0..max(len(a), len(b)):
+        c += (a[i] if i < len(a) else 0) + (b[i] if i < len(b) else 0)
+        out.push(c & DMASK)
+        c = c >> DIGIT
+    if c > 0:
+        out.push(c)
+    return out
+
+fn mag_sub(a: [int], b: [int]) [int]:            # a >= b
+    out: [int] = []
+    c = 0
+    for i in 0..len(a):
+        c += a[i] - (b[i] if i < len(b) else 0)
+        out.push(c & DMASK)
+        c = c >> DIGIT
+    return out
+
+fn big_cmp(a: Big, b: Big) int:
+    if a.neg != b.neg:
+        return -1 if a.neg else 1
+    c = mag_cmp(a.d, b.d)
+    return -c if a.neg else c
+
+fn big_add(a: Big, b: Big) Big:
+    out = Big(a.neg, [])
+    if a.neg == b.neg:
+        out.d = mag_add(a.d, b.d)
+    elif mag_cmp(a.d, b.d) >= 0:
+        out.d = mag_sub(a.d, b.d)
+    else:
+        out.d = mag_sub(b.d, a.d)
+        out.neg = b.neg
+    big_trim(&out)
+    return out
+
+fn big_neg(a: Big) Big:
+    return Big(not a.neg and len(a.d) > 0, a.d)
+
+fn big_mul(a: Big, b: Big) Big:
+    out = Big(a.neg != b.neg, [0] * (len(a.d) + len(b.d)))
+    for i in 0..len(a.d):
+        c = 0
+        for j in 0..len(b.d):
+            c += out.d[i + j] + a.d[i] * b.d[j]
+            out.d[i + j] = c & DMASK
+            c = c >> DIGIT
+        if len(b.d) > 0:
+            out.d[i + len(b.d)] = c
+    big_trim(&out)
+    return out
+
+fn mag_shl(a: [int], n: int) [int]:
+    out = [0] * (n / DIGIT)
+    s = n % DIGIT
+    c = 0
+    for x in a:
+        c |= x << s
+        out.push(c & DMASK)
+        c = c >> DIGIT
+    if c > 0:
+        out.push(c)
+    return out
+
+# Division by one digit, or bit by bit from the top (dividing by more than 2^30 is rare).
+fn mag_div(a: [int], b: [int]) ([int], [int]):
+    q = [0] * len(a)
+    if len(b) == 1:
+        r = 0
+        i = len(a) - 1
+        while i >= 0:
+            r = (r << DIGIT) | a[i]
+            q[i] = r / b[0]
+            r = r % b[0]
+            i -= 1
+        return q, [r]
+    r: [int] = []
+    i = len(a) * DIGIT - 1
+    while i >= 0:
+        r = mag_shl(r, 1)
+        bit = (a[i / DIGIT] >> (i % DIGIT)) & 1
+        if bit == 1:
+            if len(r) == 0:
+                r.push(0)
+            r[0] = r[0] | 1
+        while len(r) > 0 and r[len(r) - 1] == 0:
+            r.pop()
+        if mag_cmp(r, b) >= 0:
+            r = mag_sub(r, b)
+            while len(r) > 0 and r[len(r) - 1] == 0:
+                r.pop()
+            q[i / DIGIT] = q[i / DIGIT] | (1 << (i % DIGIT))
+        i -= 1
+    return q, r
+
+fn big_divmod(a: Big, b: Big) (Big, Big):        # toward zero
+    if mag_cmp(a.d, b.d) < 0:
+        return Big(false, []), a
+    x, y = mag_div(a.d, b.d)
+    q = Big(a.neg != b.neg, x)
+    r = Big(a.neg, y)
+    big_trim(&q)
+    big_trim(&r)
+    return q, r
+
+fn big_shift(a: Big, n: int) Big:                # left; right (rounding down) when n < 0
+    if n >= 0:
+        out = Big(a.neg, mag_shl(a.d, n))
+        big_trim(&out)
+        return out
+    k = -n
+    out = Big(a.neg, [])
+    lost = false
+    for i in 0..min(k / DIGIT, len(a.d)):
+        if a.d[i] != 0:
+            lost = true
+    s = k % DIGIT
+    for i in k / DIGIT..len(a.d):
+        if i == k / DIGIT and a.d[i] & ((1 << s) - 1) != 0:
+            lost = true
+        up = a.d[i + 1] if i + 1 < len(a.d) else 0
+        out.d.push(((a.d[i] >> s) | (up << (DIGIT - s))) & DMASK)
+    big_trim(&out)
+    if a.neg and lost:
+        out = big_add(out, Big(true, [1]))
+    return out
+
+fn big_twos(a: Big, n: int) [int]:               # n digits of two's complement
+    out: [int] = []
+    c = 1
+    for i in 0..n:
+        x = a.d[i] if i < len(a.d) else 0
+        if a.neg:
+            c += (~x) & DMASK
+            x = c & DMASK
+            c = c >> DIGIT
+        out.push(x)
+    return out
+
+fn big_bits(op: int, a: Big, b: Big) Big:
+    n = max(len(a.d), len(b.d)) + 1
+    x = big_twos(a, n)
+    y = big_twos(b, n)
+    z: [int] = []
+    for i in 0..n:
+        z.push(x[i] & y[i] if op == OP_AND else x[i] | y[i] if op == OP_OR else x[i] ^ y[i])
+    out = Big(false, z)
+    if z[n - 1] >> (DIGIT - 1) == 1:             # negative: its magnitude
+        out.d = big_twos(Big(true, z), n)
+        out.neg = true
+    big_trim(&out)
+    return out
+
+fn big_text(a: Big, base: int) str:
+    if len(a.d) == 0:
+        return "0"
+    # several digits at a time
+    chunk = base
+    k = 1
+    while chunk * base < DMASK:
+        chunk *= base
+        k += 1
+    d = a.d
+    parts: [str] = []
+    while len(d) > 0:
+        q, r = mag_div(d, [chunk])
+        x = r[0]
+        s = ""
+        for i in 0..k:
+            s = "0123456789abcdefghijklmnopqrstuvwxyz"[x % base..x % base + 1] + s
+            x = x / base
+        parts.push(s)
+        d = q
+        while len(d) > 0 and d[len(d) - 1] == 0:
+            d.pop()
+    out = "".join(parts.reversed())
+    i = 0
+    while i + 1 < len(out) and out.byte(i) == 48:
+        i += 1
+    return ("-" if a.neg else "") + out[i..]
+
+fn big_parse(text_: str) Option[Big]:            # "12", "-12", "0x1f", "1_000"
+    s = text_.trim()
+    neg = false
+    base = 10
+    if s.starts_with("-") or s.starts_with("+"):
+        neg = s.starts_with("-")
+        s = s[1..]
+    if len(s) > 2 and s.byte(0) == 48:
+        c = s.byte(1) | 32
+        base = 16 if c == 120 else 8 if c == 111 else 2 if c == 98 else 10
+        if base != 10:
+            s = s[2..]
+    d: [int] = []
+    for i in 0..len(s):
+        c = s.byte(i)
+        if c == 95:
+            continue
+        x = c - 48 if c >= 48 and c <= 57 else (c | 32) - 87
+        if x < 0 or x >= base:
+            return None
+        for j in 0..len(d):
+            x += d[j] * base
+            d[j] = x & DMASK
+            x = x >> DIGIT
+        if x > 0:
+            d.push(x)
+    out = Big(neg, d)
+    big_trim(&out)
+    return Some(out)
+
+fn big_from_float(x: float) Big:                 # of a whole number
+    b = math.bits(abs(x))
+    e = (b >> 52) - 1075
+    m = (b & 0xFFFFFFFFFFFFF) | (1 << 52)
+    if x == 0.0:
+        return Big(false, [])
+    out = big_shift(big_int(m), e)
+    out.neg = x < 0.0 and len(out.d) > 0
+    return out
+
+fn big_float(a: Big) float:
+    n = len(a.d)
+    if n <= 2:
+        m = 0
+        for i in 0..n:
+            m |= a.d[i] << (i * DIGIT)
+        return -float(m) if a.neg else float(m)
+    return big_text(a, 10).to_float(0.0)         # (parsing rounds correctly)
+
+fn big_same(vm: Vm, a: int, b: int) bool:
+    p = a & LOW48
+    q = b & LOW48
+    if vm.heap[p] != vm.heap[q] or vm.heap[p + 1] != vm.heap[q + 1]:
+        return false
+    for i in 0..vm.heap[p]:
+        if vm.heap[p + 2 + i] != vm.heap[q + 2 + i]:
+            return false
+    return true
+
+fn big_op(vm: mut Vm, op: int, a: int, b: int) int:
+    x = big_of(vm, a)
+    y = big_of(vm, b)
+    r = Big(false, [])
+    match op:
+        OP_ADD:
+            r = big_add(x, y)
+        OP_SUB:
+            r = big_add(x, big_neg(y))
+        OP_MUL:
+            r = big_mul(x, y)
+        OP_DIV | OP_MOD:
+            if len(y.d) == 0:
+                throw_error(&vm, "RangeError", "Division by zero")
+                return UNDEF
+            q, m = big_divmod(x, y)
+            r = q if op == OP_DIV else m
+        OP_AND | OP_OR | OP_XOR:
+            r = big_bits(op, x, y)
+        OP_SHL | OP_SHR:
+            n = int(big_float(y))
+            r = big_shift(x, n if op == OP_SHL else -n)
+        OP_USHR:
+            type_error(&vm, "BigInts have no unsigned right shift, use >> instead")
+            return UNDEF
+        _:
+            if y.neg:
+                throw_error(&vm, "RangeError", "Exponent must be non-negative")
+                return UNDEF
+            r = big_int(1)
+            n = int(big_float(y))
+            while n > 0:
+                if n & 1 == 1:
+                    r = big_mul(r, x)
+                n = n >> 1
+                if n > 0:
+                    x = big_mul(x, x)
+    return big_v(&vm, r)
+
+# ---------------------------------------------------------------- typed arrays
+# Views of the text arena: data is the first byte, extra the length in elements, the kind in the flags.
+
+const E_U8 = 0
+const E_I8 = 1
+const E_CLAMPED = 2
+const E_U16 = 3
+const E_I16 = 4
+const E_U32 = 5
+const E_I32 = 6
+const E_F32 = 7
+const E_F64 = 8
+const E_I64 = 9
+const E_U64 = 10
+const E_BUFFER = 11
+const E_SHIFT = 16
+
+fn elem_kind(vm: Vm, o: int) int:
+    return (vm.heap[o + O_META] >> E_SHIFT) & 15
+
+fn elem_size(kind: int) int:
+    match kind:
+        E_U16 | E_I16:
+            return 2
+        E_U32 | E_I32 | E_F32:
+            return 4
+        E_F64 | E_I64 | E_U64:
+            return 8
+        _:
+            return 1
+
+fn elem_get(vm: mut Vm, o: int, i: int) int:     # (i is inside)
+    p = vm.heap[o + O_DATA]
+    k = elem_kind(vm, o)
+    if k == E_U8:
+        return small(int(vm.chars[p + i]))
+    n = elem_size(k)
+    x = 0
+    for j in 0..n:
+        x |= int(vm.chars[p + i * n + j]) << (j * 8)
+    match k:
+        E_I8:
+            return small((x << 56) >> 56)
+        E_I16:
+            return small((x << 48) >> 48)
+        E_U32:
+            return int_v(x)
+        E_I32:
+            return small(x)
+        E_F32:
+            return num_v(f32_float(x))
+        E_F64:
+            return num_v(math.from_bits(x))
+        E_I64:
+            return big_v(&vm, big_int(x))
+        E_U64:
+            if x < 0:
+                return big_v(&vm, big_add(big_int(x), Big(false, [0, 0, 16])))
+            return big_v(&vm, big_int(x))
+        _:
+            return small(x)
+
+fn elem_set(vm: mut Vm, o: int, i: int, v: int):
+    k = elem_kind(vm, o)
+    n = elem_size(k)
+    x = 0
+    match k:
+        E_I64 | E_U64:
+            if v >> 48 != G_BIG:
+                type_error(&vm, "Cannot convert a number to a BigInt")
+                return
+            d = big_twos(big_of(vm, v), 3)
+            x = d[0] | (d[1] << 30) | (d[2] << 60)
+        E_F64:
+            x = math.bits(to_num(&vm, v))
+        E_F32:
+            f = to_num(&vm, v)
+            x = float_f32(f)
+        E_CLAMPED:
+            f = to_num(&vm, v)
+            x = 0 if not (f > 0.0) else 255 if f > 255.0 else int(f)
+            if f > 0.0 and f < 255.0 and (f - float(x) > 0.5 or f - float(x) == 0.5 and x & 1 == 1):
+                x += 1
+        _:
+            x = to_i32(&vm, v)
+    p = vm.heap[o + O_DATA] + i * n
+    if i < 0 or i >= vm.heap[o + O_EXTRA]:
+        return
+    for j in 0..n:
+        poke(&vm, p + j, x >> (j * 8))
+
+fn f32_float(b: int) float:                      # a 32-bit float's bits
+    e = (b >> 23) & 255
+    m = b & 0x7FFFFF
+    x = 0.0
+    if e == 255:
+        x = math.from_bits(0x7FF << 52 | m << 29)
+    elif e == 0:
+        x = float(m) * math.pow(2.0, -149.0)
+    else:
+        x = math.from_bits((e + 896) << 52 | m << 29)
+    return -x if (b >> 31) & 1 == 1 else x
+
+fn float_f32(x: float) int:                      # to the nearest, ties to even
+    b = math.bits(x)
+    s = (b >>> 63) << 31
+    e = ((b >> 52) & 0x7FF) - 896
+    m = b & 0xFFFFFFFFFFFFF
+    if e == 0x7FF - 896:
+        return s | 0x7F800000 | (0x400000 if m != 0 else 0)
+    if e < -23:
+        return s
+    if e <= 0:
+        m = m | (1 << 52)
+        k = 30 - e
+        r = m >> k
+        rest = m & ((1 << k) - 1)
+        half = 1 << (k - 1)
+        return s | (r + (1 if rest > half or rest == half and r & 1 == 1 else 0))
+    r = (e << 23) | (m >> 29)
+    rest = m & 0x1FFFFFFF
+    if rest > 0x10000000 or rest == 0x10000000 and r & 1 == 1:
+        r += 1
+    return s | (0x7F800000 if r >= 0x7F800000 else r)
+
+const MD5_K = [0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1, 0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391]
+const MD5_S = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21]
+
+# MD5, for the plugins that name things by it.
+fn md5(s: str) str:
+    n = len(s)
+    size = (n + 8) / 64 * 64 + 64
+    m = [0] * (size / 4)
+    for i in 0..n:
+        m[i / 4] = m[i / 4] | (s.byte(i) << (8 * (i % 4)))
+    m[n / 4] = m[n / 4] | (128 << (8 * (n % 4)))
+    m[size / 4 - 2] = (n * 8) & 0xFFFFFFFF
+    m[size / 4 - 1] = (n * 8) >> 32
+    h = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476]
+    for at in 0..size / 64:
+        a = h[0]
+        b = h[1]
+        c = h[2]
+        d = h[3]
+        for i in 0..64:
+            f = 0
+            g = 0
+            if i < 16:
+                f = (b & c) | ((b ^ 0xFFFFFFFF) & d)
+                g = i
+            elif i < 32:
+                f = (d & b) | ((d ^ 0xFFFFFFFF) & c)
+                g = (5 * i + 1) % 16
+            elif i < 48:
+                f = b ^ c ^ d
+                g = (3 * i + 5) % 16
+            else:
+                f = c ^ (b | (d ^ 0xFFFFFFFF))
+                g = (7 * i) % 16
+            x = (a + f + MD5_K[i] + m[at * 16 + g]) & 0xFFFFFFFF
+            k = MD5_S[i / 16 * 4 + i % 4]
+            a = d
+            d = c
+            c = b
+            b = (b + ((x << k) | (x >> (32 - k)))) & 0xFFFFFFFF
+        h[0] = (h[0] + a) & 0xFFFFFFFF
+        h[1] = (h[1] + b) & 0xFFFFFFFF
+        h[2] = (h[2] + c) & 0xFFFFFFFF
+        h[3] = (h[3] + d) & 0xFFFFFFFF
+    hex = ""
+    for x in h:
+        for i in 0..4:
+            v = (x >> (8 * i)) & 255
+            hex += "0123456789abcdef"[v >> 4..(v >> 4) + 1] + "0123456789abcdef"[v & 15..(v & 15) + 1]
+    return crypto.unhex(hex)

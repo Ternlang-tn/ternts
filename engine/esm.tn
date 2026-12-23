@@ -1,0 +1,201 @@
+# js: ES modules. A module's exported variables live at fixed places in the heap, made before it runs, so
+# an imported name is read straight from there and always has the current value.
+
+const F_ESM = 8192                   # an ES module's body: stops once its functions exist, then at every await
+
+fn blank_tokens(vm: mut Vm, a: int, b: int):     # they become ";"
+    for i in a..b:
+        vm.toks[i] = (vm.toks[i] & NL) | T_OP | (59 << 8)
+
+fn push_name(vm: mut Vm, s: int, name: int, kind: int, reg: int):
+    k = len(vm.scopes[s].names)
+    if k == 12:
+        for i in 0..12:
+            n = vm.scopes[s].names[i]
+            vm.scopes[s].index[n] = i
+    vm.scopes[s].names.push(name)
+    if k >= 12:
+        vm.scopes[s].index[name] = k
+    vm.scopes[s].kinds.push(kind)
+    vm.scopes[s].regs.push(reg)
+
+fn new_place(vm: mut Vm) int:
+    p = vm.places
+    if p == FIRST:
+        throw_error(&vm, "RangeError", "too many exported variables")
+        return 16
+    vm.places = p + 1
+    put(&vm, p, UNDEF)
+    return p
+
+fn word_of(vm: Vm, i: int) int:                  # a name or a string: its text
+    return vm.atom_val[val_at(vm, i)]
+
+# { a, b as c } at i: pairs (what it is called there, here).
+fn name_list(vm: mut Vm, i: int) [int]:
+    out: [int] = []
+    as_ = atom(&vm, "as")
+    j = i + 1
+    while j < mate(vm, i):
+        if op_is(vm, j, 44):
+            j += 1
+            continue
+        out.push(val_at(vm, j))
+        if kw_is(vm, j + 1, as_):
+            j += 2
+        out.push(val_at(vm, j))
+        j += 1
+    return out
+
+# Reads a module: [function, scope, imports, exports, others' exports, what `export *` names, every module it asks for].
+# imports: from, name there (null: everything), name here. exports: name, place. others': name, from, name there.
+fn load_esm(vm: mut Vm, name: str, src: str) int:
+    first = tokenize(&vm, name, src)
+    if vm.throwing:
+        return UNDEF
+    end = len(vm.toks) - 1
+    from_ = atom(&vm, "from")
+    with_ = K_WITH
+    assert_ = atom(&vm, "assert")
+    as_ = atom(&vm, "as")
+    default_ = atom(&vm, "%default")
+    imports: [int] = []
+    exports: [int] = []
+    others: [int] = []
+    stars: [int] = []
+    asks: [int] = []
+    vm.scopes.push(Scope(-1, false, 0, -1, [], [], [], 0, {}))
+    s = len(vm.scopes) - 1
+    mine: [int] = []                             # name outside, name here
+    i = first
+    while i < end:
+        t = vm.toks[i]
+        k = t & 15
+        if k == T_HEAD:
+            while kind_at(vm, i) == T_HEAD:
+                i = mate(vm, i)
+            i += 1
+            continue
+        if k == T_OP and (t >> 8 == 40 or t >> 8 == 91 or t >> 8 == 123):
+            i = mate(vm, i) + 1
+            continue
+        if k != T_NAME or after_dot(vm, i) or op_is(vm, i + 1, 58):
+            i += 1
+            continue
+        w = t >> 8
+        a = i
+        if w == K_IMPORT and not op_is(vm, i + 1, 40) and not op_is(vm, i + 1, 46):
+            i += 1
+            got: [int] = []
+            while kind_at(vm, i) != T_TEXT and i < end:
+                if op_is(vm, i, 42):
+                    got.push(NULL)
+                    got.push(val_at(vm, i + 2))
+                    i += 3
+                elif op_is(vm, i, 123):
+                    l = name_list(&vm, i)
+                    for x in 0..len(l) / 2:
+                        got.push(vm.atom_val[l[x * 2]])
+                        got.push(l[x * 2 + 1])
+                    i = mate(vm, i) + 1
+                elif op_is(vm, i, 44):
+                    i += 1
+                elif kw_is(vm, i, from_) and kind_at(vm, i + 1) == T_TEXT:
+                    i += 1
+                else:
+                    got.push(vm.atom_val[K_DEFAULT])
+                    got.push(val_at(vm, i))
+                    i += 1
+            spec = word_of(vm, i)
+            asks.push(spec)
+            for x in 0..len(got) / 2:
+                append(&imports, [spec, got[x * 2], vm.atom_val[got[x * 2 + 1]]])
+            i += 1
+        elif w == K_EXPORT:
+            i += 1
+            if op_is(vm, i, 42):
+                what = -1
+                if kw_is(vm, i + 1, as_):
+                    what = word_of(vm, i + 2)
+                    i += 2
+                i += 2
+                spec = word_of(vm, i)
+                asks.push(spec)
+                if what == -1:
+                    stars.push(spec)
+                else:
+                    append(&others, [what, spec, NULL])
+                i += 1
+            elif op_is(vm, i, 123):
+                l = name_list(&vm, i)
+                i = mate(vm, i) + 1
+                if kw_is(vm, i, from_):
+                    spec = word_of(vm, i + 1)
+                    asks.push(spec)
+                    for x in 0..len(l) / 2:
+                        append(&others, [vm.atom_val[l[x * 2 + 1]], spec, vm.atom_val[l[x * 2]]])
+                    i += 2
+                else:
+                    for x in 0..len(l) / 2:
+                        append(&mine, [l[x * 2 + 1], l[x * 2]])
+            else:
+                default = kw_is(vm, i, K_DEFAULT)
+                if default:
+                    i += 1
+                j = i + 1 if kw_is(vm, i, K_ASYNC) else i
+                if kw_is(vm, j, K_FUNCTION) or kw_is(vm, j, K_CLASS):
+                    j += 1
+                    if op_is(vm, j, 42):
+                        j += 1
+                    if default and (kind_at(vm, j) != T_NAME or kw_is(vm, j, K_EXTENDS)):
+                        j = 0
+                    else:
+                        x = val_at(vm, j)
+                        append(&mine, [K_DEFAULT if default else x, x])
+                elif not default:
+                    names: [int] = []
+                    declared(vm, i + 1, &names)
+                    for x in names:
+                        append(&mine, [x, x])
+                else:
+                    j = 0
+                if default and j == 0:           # %default = ...
+                    append(&mine, [K_DEFAULT, default_])
+                    vm.toks[a] = (vm.toks[a] & NL) | T_NAME | (default_ << 8)
+                    vm.toks[a + 1] = T_OP | (61 << 8)
+                else:
+                    blank_tokens(&vm, a, i)
+                continue
+        else:
+            i += 1
+            continue
+        if (kw_is(vm, i, with_) or kw_is(vm, i, assert_)) and op_is(vm, i + 1, 123):
+            i = mate(vm, i + 1) + 1
+        blank_tokens(&vm, a, i)
+    for x in 0..len(mine) / 2:
+        here = mine[x * 2 + 1]
+        moved_on = false                         # export { a } of something imported
+        for y in 0..len(imports) / 3:
+            if imports[y * 3 + 2] == vm.atom_val[here]:
+                append(&others, [vm.atom_val[mine[x * 2]], imports[y * 3], imports[y * 3 + 1]])
+                moved_on = true
+        if moved_on:
+            continue
+        k = find_in(vm.scopes[s], here)
+        if k < 0:
+            p = new_place(&vm)
+            push_name(&vm, s, here, 6, p)
+            k = len(vm.scopes[s].names) - 1
+        exports.push(vm.atom_val[mine[x * 2]])
+        exports.push(small(vm.scopes[s].regs[k]))
+    kind = F_MODULE | F_STRICT | F_ESM | F_GEN | F_PARAMS
+    k = atom(&vm, "<module>")
+    vm.fns.push(Fn(-1, k, 0, first, end, kind, s, 0, 0, 0, first, 0, 0, -1))
+    for x in [-1, 0, 0, 0, -1, kind, 4, 0]:
+        vm.finfo.push(x)
+    f = new_closure(&vm, len(vm.fns) - 1, 0)
+    out = [f, small(s)]
+    for l in [imports, exports, others, stars, asks]:
+        v = array_v(&vm, l)
+        out.push(v)
+    return array_v(&vm, out)

@@ -1,0 +1,986 @@
+# js: regular expressions, matched by backtracking as the language defines them.
+
+const X_END = 0
+const X_CHAR = 1
+const X_ANY = 2                      # not a newline
+const X_ALL = 3
+const X_SET = 4                      # ranges, negated, 4 words of bits for 0-255, lo hi ...
+const X_SPLIT = 5                    # tries the first way, then the second
+const X_JMP = 6
+const X_SAVE = 7
+const X_BOL = 8
+const X_EOL = 9
+const X_WORD = 10
+const X_NWORD = 11
+const X_REF = 12
+const X_LOOK = 13                    # negated, behind, length; the body follows
+const X_RUN = 14                     # least, most, greedy, length: a one-character body, repeated
+const X_MARK = 15
+const X_CHECK = 16                   # fails when nothing was matched since the mark
+const X_RESET = 17
+const X_COUNT = 19                   # a counted loop starts: its slot (then where the last turn began)
+const X_LOOP = 20                    # slot, least, most, greedy, how far the way out is
+const X_ENTER = 21                   # one more turn
+const UNROLL = 256                   # words of copies up to which a repeat is written out
+
+const RF_G = 1
+const RF_I = 2
+const RF_M = 4
+const RF_S = 8
+const RF_U = 16
+const RF_Y = 32
+const RF_D = 64
+const RF_V = 128                     # sets of characters with operators, as `u` otherwise
+
+struct Rx:
+    s: [int]
+    i: int
+    flags: int
+    groups: int
+    marks: int
+    names: [str]
+    nums: [int]
+    bad: str
+    back: bool                       # in a lookbehind, which matches from its end to its start
+
+fn rx_parse(units: [int], flags: int) (Prog, [str], str):
+    r = Rx(units, 0, flags, 1, 0, [], [], "", false)
+    body = rx_alt(&r)
+    code = joined([[X_SAVE, 0], body, [X_SAVE, 1, X_END]])
+    if r.i < len(r.s) and r.bad == "":
+        r.bad = "Unmatched ')'"
+    # names used before their group is known: numbers are looked up now
+    i = 0
+    while i < len(code):
+        if code[i] == X_REF and code[i + 1] < 0:
+            code[i + 1] = r.nums[-1 - code[i + 1]] if -1 - code[i + 1] < len(r.nums) else 0
+        i += rx_size(code, i)
+    first: [int] = []
+    if flags & RF_I == 0:
+        first = rx_first(code)
+    return Prog(code, r.groups, flags, r.nums, first, flags & RF_M == 0 and rx_fixed(code, 0)), r.names, r.bad
+
+# Does every way begin with ^ ? Then only the text's start can match.
+fn rx_fixed(code: [int], from_: int) bool:
+    i = from_
+    while true:
+        match code[i]:
+            X_SAVE | X_MARK | X_RESET:
+                i += rx_size(code, i)
+            X_JMP:
+                i += 2 + code[i + 1]
+            X_BOL:
+                return true
+            X_SPLIT:
+                return rx_fixed(code, i + 3 + code[i + 1]) and rx_fixed(code, i + 3 + code[i + 2])
+            _:
+                return false
+    return false
+
+fn rx_size(code: [int], i: int) int:
+    match code[i]:
+        X_CHAR | X_JMP | X_SAVE | X_REF | X_MARK | X_CHECK | X_COUNT | X_ENTER:
+            return 2
+        X_LOOP:
+            return 6
+        X_SPLIT | X_RESET:
+            return 3
+        X_SET:
+            return 7 + code[i + 1] * 2
+        X_LOOK:
+            return 4
+        X_RUN:
+            return 5
+        _:
+            return 1
+
+# Which bytes can a match start with? Empty when anything can.
+fn rx_first(code: [int]) [int]:
+    out = [0] * 256
+    todo = [0]
+    seen = 0
+    while len(todo) > 0:
+        i = todo.pop()
+        seen += 1
+        if seen > 300:
+            return []
+        match code[i]:
+            X_SAVE | X_MARK | X_COUNT | X_ENTER:
+                todo.push(i + 2)
+            X_LOOP:
+                todo.push(i + 6)
+                if code[i + 2] == 0:
+                    todo.push(i + 6 + code[i + 5])
+            X_RESET:
+                todo.push(i + 3)
+            X_JMP:
+                todo.push(i + 2 + code[i + 1])
+            X_SPLIT:
+                todo.push(i + 3 + code[i + 1])
+                todo.push(i + 3 + code[i + 2])
+            X_CHAR:
+                if code[i + 1] < 256:
+                    out[code[i + 1]] = 1
+            X_SET:
+                for c in 0..256:
+                    if (code[i + 3 + (c >> 6)] >> (c & 63)) & 1 == 1:
+                        out[c] = 1
+            X_RUN:
+                todo.push(i + 5)
+                if code[i + 1] == 0:
+                    todo.push(i + 5 + code[i + 4])
+            X_BOL | X_WORD | X_NWORD:            # (they take nothing: what follows still starts it)
+                todo.push(i + 1)
+            _:
+                return []
+    return out
+
+fn rx_alt(r: mut Rx) [int]:
+    a = rx_seq(&r)
+    if r.i >= len(r.s) or r.s[r.i] != 124:
+        return a
+    parts = [a]                                  # laid out in one go: some patterns have thousands of these
+    total = len(a)
+    while r.i < len(r.s) and r.s[r.i] == 124:
+        r.i += 1
+        b = rx_seq(&r)
+        total += len(b) + 5
+        parts.push(b)
+    out: [int] = []
+    for k, x in parts:
+        if k + 1 < len(parts):
+            append(&out, [X_SPLIT, 0, len(x) + 2])
+        append(&out, x)
+        if k + 1 < len(parts):
+            append(&out, [X_JMP, total - len(out) - 2])
+    return out
+
+fn rx_seq(r: mut Rx) [int]:
+    out: [int] = []
+    while r.i < len(r.s) and r.s[r.i] != 124 and r.s[r.i] != 41 and r.bad == "":
+        t = rx_term(&r)
+        if r.back:
+            append(&t, out)
+            out = t
+        else:
+            append(&out, t)
+    return out
+
+fn rx_group(r: Rx, n: int, body: [int]) [int]:   # keeps where group n starts and ends
+    if r.back:
+        return joined([[X_SAVE, n * 2 + 1], body, [X_SAVE, n * 2]])
+    return joined([[X_SAVE, n * 2], body, [X_SAVE, n * 2 + 1]])
+
+fn rx_at(r: Rx, k: int) int:
+    return r.s[r.i + k] if r.i + k < len(r.s) else -1
+
+fn rx_term(r: mut Rx) [int]:
+    c = r.s[r.i]
+    g0 = r.groups
+    atom_: [int] = []
+    match c:
+        94:
+            r.i += 1
+            return [X_BOL]
+        36:
+            r.i += 1
+            return [X_EOL]
+        40:
+            r.i += 1
+            if rx_at(r, 0) == 63:
+                d = rx_at(r, 1)
+                e = rx_at(r, 2)
+                if d == 58:
+                    r.i += 2
+                    atom_ = rx_alt(&r)
+                elif d == 61 or d == 33 or (d == 60 and (e == 61 or e == 33)):
+                    behind = d == 60
+                    neg = (e if behind else d) == 33
+                    r.i += 3 if behind else 2
+                    old = r.back
+                    r.back = behind
+                    body = rx_alt(&r)
+                    r.back = old
+                    body.push(X_END)
+                    atom_ = joined([[X_LOOK, 1 if neg else 0, 1 if behind else 0, len(body)], body])
+                elif d == 60:
+                    r.i += 2
+                    name = rx_name(&r)
+                    n = r.groups
+                    r.groups += 1
+                    r.names.push(name)
+                    r.nums.push(n)
+                    body = rx_alt(&r)
+                    atom_ = rx_group(r, n, body)
+                else:
+                    r.bad = "Invalid group"
+                    return []
+            else:
+                n = r.groups
+                r.groups += 1
+                body = rx_alt(&r)
+                atom_ = rx_group(r, n, body)
+            if rx_at(r, 0) != 41:
+                r.bad = "Unterminated group"
+                return []
+            r.i += 1
+        46:
+            r.i += 1
+            atom_ = [X_ALL if r.flags & RF_S != 0 else X_ANY]
+        91:
+            atom_ = rx_class(&r)
+        92:
+            d = rx_at(r, 1)
+            if d == 98 or d == 66:
+                r.i += 2
+                return [X_WORD if d == 98 else X_NWORD]
+            if d >= 49 and d <= 57:
+                r.i += 1
+                n = 0
+                while rx_at(r, 0) >= 48 and rx_at(r, 0) <= 57:
+                    n = n * 10 + rx_at(r, 0) - 48
+                    r.i += 1
+                atom_ = [X_REF, n]
+            elif d == 107 and rx_at(r, 2) == 60:
+                r.i += 3
+                name = rx_name(&r)
+                k = -1
+                for j in 0..len(r.names):
+                    if r.names[j] == name:
+                        k = r.nums[j]
+                atom_ = [X_REF, max(k, 0)]
+            else:
+                ranges, x = rx_escape(&r)
+                if x >= 0:
+                    atom_ = [X_CHAR, rx_fold(x) if r.flags & RF_I != 0 else x]
+                    if x > 0xFFFF and r.flags & RF_U == 0:
+                        atom_ = [X_CHAR, 0xD800 + ((x - 0x10000) >> 10), X_CHAR, 0xDC00 + (x & 1023)]
+                        if r.back:
+                            atom_ = [X_CHAR, 0xDC00 + (x & 1023), X_CHAR, 0xD800 + ((x - 0x10000) >> 10)]
+                else:
+                    atom_ = rx_set(ranges, false, r.flags)
+        _:
+            if c == 42 or c == 43 or c == 63:
+                r.bad = "Nothing to repeat"
+                return []
+            r.i += 1
+            d = c
+            if r.flags & RF_U != 0 and c >= 0xD800 and c < 0xDC00 and rx_at(r, 0) >= 0xDC00:
+                d = 0x10000 + ((c - 0xD800) << 10) + (rx_at(r, 0) - 0xDC00)
+                r.i += 1
+            atom_ = [X_CHAR, rx_fold(d) if r.flags & RF_I != 0 else d]
+    # how often
+    c = rx_at(r, 0)
+    least = 1
+    most = 1
+    if c == 42:
+        least = 0
+        most = -1
+        r.i += 1
+    elif c == 43:
+        most = -1
+        r.i += 1
+    elif c == 63:
+        least = 0
+        r.i += 1
+    elif c == 123:
+        k = r.i + 1
+        n = 0
+        any = false
+        while k < len(r.s) and r.s[k] >= 48 and r.s[k] <= 57:
+            n = n * 10 + r.s[k] - 48
+            k += 1
+            any = true
+        m = n
+        if any and k < len(r.s) and r.s[k] == 44:
+            k += 1
+            m = -1
+            while k < len(r.s) and r.s[k] >= 48 and r.s[k] <= 57:
+                m = max(m, 0) * 10 + r.s[k] - 48
+                k += 1
+        if not any or k >= len(r.s) or r.s[k] != 125:
+            return atom_
+        least = n
+        most = m
+        r.i = k + 1
+    else:
+        return atom_
+    greedy = true
+    if rx_at(r, 0) == 63:
+        greedy = false
+        r.i += 1
+    one = (atom_[0] == X_ANY or atom_[0] == X_ALL or atom_[0] == X_CHAR or atom_[0] == X_SET) and rx_size(atom_, 0) == len(atom_)
+    if one and r.flags & RF_U != 0 and atom_[0] != X_CHAR:      # characters past 0xFFFF take two units
+        one = false
+    if one and atom_[0] == X_CHAR and atom_[1] > 0xFFFF:
+        one = false
+    if one:
+        return joined([[X_RUN, least, most, 1 if greedy else 0, len(atom_)], atom_])
+    if r.groups > g0:
+        atom_ = joined([[X_RESET, g0, r.groups], atom_])
+    if max(least, most) * len(atom_) > UNROLL:
+        m = r.marks
+        r.marks += 2
+        n = len(atom_) + 4
+        return joined([[X_COUNT, m, X_LOOP, m, least, most, 1 if greedy else 0, n, X_ENTER, m], atom_, [X_JMP, -(n + 6)]])
+    out: [int] = []
+    for i in 0..least:
+        append(&out, atom_)
+    if most < 0:
+        m = r.marks
+        r.marks += 1
+        body = joined([[X_MARK, m], atom_, [X_CHECK, m]])
+        n = len(body) + 2
+        return joined([out, [X_SPLIT, 0, n] if greedy else [X_SPLIT, n, 0], body, [X_JMP, -(n + 3)]])
+    rest = most - least
+    tail: [int] = []
+    for i in 0..rest:                            # (a(a(a)?)?)?
+        body = joined([atom_, tail])
+        tail = joined([[X_SPLIT, 0, len(body)] if greedy else [X_SPLIT, len(body), 0], body])
+    return joined([out, tail])
+
+fn rx_name(r: mut Rx) str:
+    out = ""
+    while rx_at(r, 0) >= 0 and rx_at(r, 0) != 62:
+        utf8(&out, rx_at(r, 0))
+        r.i += 1
+    r.i += 1
+    return out
+
+const DIGITS = [48, 57]
+const WORDS = [48, 57, 65, 90, 95, 95, 97, 122]
+const SPACES = [9, 13, 32, 32, 160, 160, 5760, 5760, 8192, 8202, 8232, 8233, 8239, 8239, 8287, 8287, 12288, 12288, 65279, 65279]
+
+fn rx_invert(a: [int]) [int]:
+    out: [int] = []
+    at = 0
+    for i in 0..len(a) / 2:
+        if a[i * 2] > at:
+            out.push(at)
+            out.push(a[i * 2] - 1)
+        at = a[i * 2 + 1] + 1
+    out.push(at)
+    out.push(0x10FFFF)
+    return out
+
+# An escape at "\": (ranges, -1) for a class like \d, or ([], the character).
+fn rx_escape(r: mut Rx) ([int], int):
+    c = rx_at(r, 1)
+    r.i += 2
+    none: [int] = []
+    match c:
+        100:
+            return DIGITS, -1
+        68:
+            return rx_invert(DIGITS), -1
+        119:
+            return WORDS, -1
+        87:
+            return rx_invert(WORDS), -1
+        115:
+            return SPACES, -1
+        83:
+            return rx_invert(SPACES), -1
+        110:
+            return none, 10
+        116:
+            return none, 9
+        114:
+            return none, 13
+        102:
+            return none, 12
+        118:
+            return none, 11
+        48:
+            return none, 0
+        99:
+            x = rx_at(r, 0)
+            r.i += 1
+            return none, x & 31
+        120:
+            a = hex_of(rx_at(r, 0)) if rx_at(r, 0) >= 0 else -1
+            b = hex_of(rx_at(r, 1)) if rx_at(r, 1) >= 0 else -1
+            if a < 0 or b < 0:
+                return none, 120
+            r.i += 2
+            return none, a * 16 + b
+        117:
+            if rx_at(r, 0) == 123 and r.flags & RF_U != 0:
+                r.i += 1
+                x = 0
+                while rx_at(r, 0) != 125 and rx_at(r, 0) >= 0:
+                    x = x * 16 + hex_of(rx_at(r, 0))
+                    r.i += 1
+                r.i += 1
+                return none, x
+            x = 0
+            for k in 0..4:
+                h = hex_of(rx_at(r, k)) if rx_at(r, k) >= 0 else -1
+                if h < 0:
+                    return none, 117
+                x = x * 16 + h
+            r.i += 4
+            if r.flags & RF_U != 0 and x >= 0xD800 and x < 0xDC00 and rx_at(r, 0) == 92 and rx_at(r, 1) == 117:
+                y = 0
+                for k in 2..6:
+                    y = y * 16 + hex_of(max(rx_at(r, k), 0))
+                r.i += 6
+                x = 0x10000 + ((x - 0xD800) << 10) + (y - 0xDC00)
+            return none, x
+        112 | 80:
+            if r.flags & RF_U != 0 and rx_at(r, 0) == 123:
+                name = ""
+                r.i += 1
+                while rx_at(r, 0) != 125 and rx_at(r, 0) >= 0:
+                    utf8(&name, rx_at(r, 0))
+                    r.i += 1
+                r.i += 1
+                a = property(name)
+                if len(a) == 0:
+                    r.bad = "Invalid property name"
+                return a if c == 112 else rx_invert(a), -1
+            return none, c
+        _:
+            return none, c
+    return none, c
+
+struct Chars:                        # what a set matches: characters, and strings of them (with `v`)
+    ranges: [int]
+    strings: [[int]]
+
+fn rx_chars(r: mut Rx) Chars:                    # [...] with `v`, at the "["
+    r.i += 1
+    neg = rx_at(r, 0) == 94
+    if neg:
+        r.i += 1
+    out = Chars([], [])
+    op = 0
+    first = true
+    while rx_at(r, 0) != 93:
+        if rx_at(r, 0) < 0:
+            r.bad = "Unterminated character class"
+            return out
+        if not first and (rx_at(r, 0) == 38 or rx_at(r, 0) == 45) and rx_at(r, 1) == rx_at(r, 0):
+            op = rx_at(r, 0)
+            r.i += 2
+        x = Chars([], [])
+        if rx_at(r, 0) == 91:
+            x = rx_chars(&r)
+        elif rx_at(r, 0) == 92 and rx_at(r, 1) == 113 and rx_at(r, 2) == 123:
+            r.i += 3
+            s: [int] = []
+            while rx_at(r, 0) >= 0:
+                if rx_at(r, 0) == 124 or rx_at(r, 0) == 125:
+                    if len(s) == 1:
+                        append(&x.ranges, [s[0], s[0]])
+                    else:
+                        x.strings.push(s)
+                    s = []
+                    r.i += 1
+                    if r.s[r.i - 1] == 125:
+                        break
+                    continue
+                none: [int] = []
+                s.push(rx_class_char(&r, &none))
+        else:
+            lo = rx_class_char(&r, &x.ranges)
+            if lo >= 0:
+                hi = lo
+                if rx_at(r, 0) == 45 and rx_at(r, 1) != 45:
+                    r.i += 1
+                    hi = rx_class_char(&r, &x.ranges)
+                append(&x.ranges, [lo, hi])
+        if op == 0:
+            append(&out.ranges, x.ranges)
+            for s in x.strings:
+                out.strings.push(s)
+        else:
+            a = rx_tidy(out.ranges)
+            b = rx_tidy(x.ranges)
+            if op == 38:                         # both: not (not a or not b)
+                a = rx_invert(a)
+                append(&a, rx_invert(b))
+                out.ranges = rx_invert(rx_tidy(a))
+            else:
+                a = rx_invert(a)
+                append(&a, b)
+                out.ranges = rx_invert(rx_tidy(a))
+            keep: [[int]] = []
+            for s in out.strings:
+                if (s in x.strings) == (op == 38):
+                    keep.push(s)
+            out.strings = keep
+        first = false
+    r.i += 1
+    if neg:
+        out.ranges = rx_invert(rx_tidy(out.ranges))
+    return out
+
+fn rx_tidy(a: [int]) [int]:                      # sorted, touching ones joined
+    keys: [int] = []
+    for i in 0..len(a) / 2:
+        if a[i * 2 + 1] >= a[i * 2]:
+            keys.push((a[i * 2] << 32) | a[i * 2 + 1])
+    out: [int] = []
+    for k in keys.sorted():
+        lo = k >> 32
+        hi = k & 0xFFFFFFFF
+        if len(out) > 0 and lo <= out[len(out) - 1] + 1:
+            out[len(out) - 1] = max(out[len(out) - 1], hi)
+        else:
+            out.push(lo)
+            out.push(hi)
+    return out
+
+fn rx_class(r: mut Rx) [int]:
+    if r.flags & RF_V != 0:
+        x = rx_chars(&r)
+        out = rx_set(rx_tidy(x.ranges), false, r.flags)
+        order: [int] = []
+        for i, s in x.strings:
+            order.push((len(s) << 32) | (len(x.strings) - i))
+        for k in order.sorted():                 # the longest string first, single characters last
+            s = x.strings[len(x.strings) - (k & 0xFFFFFFFF)]
+            one: [int] = []
+            for c in s if not r.back else s.reversed():
+                append(&one, [X_CHAR, rx_fold(c) if r.flags & RF_I != 0 else c])
+            out = joined([[X_SPLIT, 0, len(one) + 2], one, [X_JMP, len(out)], out])
+        return out
+    r.i += 1
+    neg = rx_at(r, 0) == 94
+    if neg:
+        r.i += 1
+    ranges: [int] = []
+    while rx_at(r, 0) != 93:
+        if rx_at(r, 0) < 0:
+            r.bad = "Unterminated character class"
+            return []
+        lo = rx_class_char(&r, &ranges)
+        if lo < 0:
+            continue
+        if rx_at(r, 0) == 45 and rx_at(r, 1) != 93 and rx_at(r, 1) >= 0:
+            r.i += 1
+            hi = rx_class_char(&r, &ranges)
+            if hi < 0:
+                append(&ranges, [lo, lo, 45, 45])
+            else:
+                append(&ranges, [lo, hi])
+        else:
+            append(&ranges, [lo, lo])
+    r.i += 1
+    return rx_set(ranges, neg, r.flags)
+
+fn rx_class_char(r: mut Rx, ranges: mut [int]) int:
+    c = rx_at(r, 0)
+    if c == 92:
+        if rx_at(r, 1) == 98:
+            r.i += 2
+            return 8
+        a, x = rx_escape(&r)
+        if x < 0:
+            append(&ranges, a)
+        return x
+    r.i += 1
+    if r.flags & RF_U != 0 and c >= 0xD800 and c < 0xDC00 and rx_at(r, 0) >= 0xDC00:
+        c = 0x10000 + ((c - 0xD800) << 10) + (rx_at(r, 0) - 0xDC00)
+        r.i += 1
+    return c
+
+fn rx_set(ranges: [int], neg: bool, flags: int) [int]:
+    bits = [0, 0, 0, 0]
+    for c in 0..256:
+        yes = rx_in(ranges, c)
+        if not yes and flags & RF_I != 0:
+            yes = rx_in(ranges, rx_fold(c)) or rx_in(ranges, rx_upper(c))
+        if yes != neg:
+            bits[c >> 6] |= 1 << (c & 63)
+    return joined([[X_SET, len(ranges) / 2, 1 if neg else 0], bits, ranges])
+
+fn rx_in(ranges: [int], c: int) bool:
+    for i in 0..len(ranges) / 2:
+        if c >= ranges[i * 2] and c <= ranges[i * 2 + 1]:
+            return true
+    return false
+
+fn rx_fold(c: int) int:                          # to lower case, for letters with a simple partner
+    if c < 128:
+        return c + 32 if c >= 65 and c <= 90 else c
+    if (c >= 192 and c <= 222 and c != 215) or (c >= 913 and c <= 939) or (c >= 1040 and c <= 1071):
+        return c + 32
+    if c >= 1024 and c <= 1039:
+        return c + 80
+    if (c >= 256 and c <= 311) or (c >= 330 and c <= 375) or (c >= 1120 and c <= 1279) or (c >= 7680 and c <= 7935):
+        return c | 1
+    return c
+
+fn rx_upper(c: int) int:
+    if c < 128:
+        return c - 32 if c >= 97 and c <= 122 else c
+    if (c >= 224 and c <= 254 and c != 247) or (c >= 945 and c <= 971 and c != 962) or (c >= 1072 and c <= 1103):
+        return c - 32
+    if c >= 1104 and c <= 1119:
+        return c - 80
+    if c == 255:
+        return 376
+    if (c >= 256 and c <= 311) or (c >= 330 and c <= 375) or (c >= 1120 and c <= 1279) or (c >= 7680 and c <= 7935):
+        return c & ~1
+    return c
+
+# Does the one-character instruction at pc accept c?
+fn rx_one(code: [int], pc: int, c: int, icase: bool) bool:
+    match code[pc]:
+        X_CHAR:
+            return c == code[pc + 1] or (icase and rx_fold(c) == code[pc + 1])
+        X_ANY:
+            return c != 10 and c != 13 and c != 0x2028 and c != 0x2029
+        X_ALL:
+            return true
+        _:
+            if c < 256:
+                return (code[pc + 3 + (c >> 6)] >> (c & 63)) & 1 == 1
+            yes = false
+            for i in 0..code[pc + 1]:
+                lo = code[pc + 7 + i * 2]
+                hi = code[pc + 8 + i * 2]
+                if (c >= lo and c <= hi) or (icase and ((rx_fold(c) >= lo and rx_fold(c) <= hi) or (rx_upper(c) >= lo and rx_upper(c) <= hi))):
+                    yes = true
+                    break
+            return yes != (code[pc + 2] == 1)
+    return false
+
+fn is_word(c: int) bool:
+    return (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or c == 95 or (c >= 97 and c <= 122)
+
+fn try_later(bt: mut [int], sp: mut int, pc: int, at: int, least: int):
+    if len(bt) < sp + 3:
+        for i in 0..24:
+            bt.push(0)
+    bt[sp] = pc
+    bt[sp + 1] = at
+    bt[sp + 2] = least
+    sp += 3
+
+# Matches prog at `start` in the flat string p; caps gets the groups' ends.
+fn rx_run(vm: Vm, prog: Prog, pc0: int, p: int, start: int, dir: int, caps: mut [int], bt: mut [int]) bool:      # dir -1: from right to left, in a lookbehind
+    n = vm.heap[p + 1]
+    wide = vm.heap[p] == S_TWO
+    off = vm.heap[p + 2]
+    icase = prog.flags & RF_I != 0
+    uni = prog.flags & RF_U != 0 and wide
+    marks = prog.groups * 2
+    pc = pc0
+    at = start
+    sp = 0                                       # bt up to here: what to try next: (pc, at, least), or (-1 - slot, its old value, 0)
+    while true:
+        ok = true
+        match prog.code[pc]:
+            X_END:
+                return true
+            X_CHAR | X_ANY | X_ALL | X_SET:
+                if dir < 0:
+                    if at <= 0:
+                        ok = false
+                    else:
+                        c = unit(vm, p, at - 1)
+                        at -= 1
+                        if uni and c >= 0xDC00 and c < 0xE000 and at > 0 and unit(vm, p, at - 1) >= 0xD800 and unit(vm, p, at - 1) < 0xDC00:
+                            c = 0x10000 + ((unit(vm, p, at - 1) - 0xD800) << 10) + (c - 0xDC00)
+                            at -= 1
+                        ok = rx_one(prog.code, pc, c, icase)
+                        pc += rx_size(prog.code, pc)
+                elif at >= n:
+                    ok = false
+                else:
+                    c = int(vm.chars[off + at]) if not wide else unit(vm, p, at)
+                    w = 1
+                    if uni and c >= 0xD800 and c < 0xDC00 and at + 1 < n and unit(vm, p, at + 1) >> 10 == 55:
+                        c = 0x10000 + ((c - 0xD800) << 10) + (unit(vm, p, at + 1) - 0xDC00)
+                        w = 2
+                    if prog.code[pc] == X_CHAR and not icase:
+                        ok = c == prog.code[pc + 1]
+                    else:
+                        ok = rx_one(prog.code, pc, c, icase)
+                    at += w
+                    pc += rx_size(prog.code, pc)
+            X_RUN:
+                least = prog.code[pc + 1]
+                most = prog.code[pc + 2]
+                greedy = prog.code[pc + 3] == 1
+                body = pc + 5
+                next_ = body + prog.code[pc + 4]
+                k = 0
+                e = at
+                lim = most if most >= 0 else n + 1
+                if not greedy:
+                    lim = least
+                while dir < 0 and k < lim and e > 0 and rx_one(prog.code, body, unit(vm, p, e - 1), icase):
+                    e -= 1
+                    k += 1
+                if dir > 0 and not wide and prog.code[body] == X_SET:
+                    end = min(n, e + min(lim, n))
+                    while e < end:
+                        c = int(vm.chars[off + e])
+                        if (prog.code[body + 3 + (c >> 6)] >> (c & 63)) & 1 == 0:
+                            break
+                        e += 1
+                    k = e - at
+                    lim = k
+                while dir > 0 and k < lim and e < n:
+                    c = int(vm.chars[off + e]) if not wide else unit(vm, p, e)
+                    if not rx_one(prog.code, body, c, icase):
+                        break
+                    e += 1
+                    k += 1
+                if k < least:
+                    ok = false
+                else:
+                    if greedy:
+                        if k > least:
+                            try_later(&bt, &sp, next_, e - dir, at + least * dir)
+                    elif most < 0 or k < most:
+                        try_later(&bt, &sp, -1000000 - pc, e, k)
+                    at = e
+                    pc = next_
+            X_SPLIT:
+                try_later(&bt, &sp, pc + 3 + prog.code[pc + 2], at, at)
+                pc += 3 + prog.code[pc + 1]
+            X_JMP:
+                pc += 2 + prog.code[pc + 1]
+            X_SAVE:
+                s = prog.code[pc + 1]
+                try_later(&bt, &sp, -1 - s, caps[s], 0)
+                caps[s] = at
+                pc += 2
+            X_MARK:
+                s = marks + prog.code[pc + 1]
+                while len(caps) <= s:
+                    caps.push(-1)
+                try_later(&bt, &sp, -1 - s, caps[s], 0)
+                caps[s] = at
+                pc += 2
+            X_COUNT:
+                s = marks + prog.code[pc + 1]
+                while len(caps) <= s + 1:
+                    caps.push(-1)
+                try_later(&bt, &sp, -1 - s, caps[s], 0)
+                caps[s] = 0
+                pc += 2
+            X_ENTER:
+                s = marks + prog.code[pc + 1]
+                for x in [s, s + 1]:
+                    try_later(&bt, &sp, -1 - x, caps[x], 0)
+                caps[s] += 1
+                caps[s + 1] = at
+                pc += 2
+            X_LOOP:
+                s = marks + prog.code[pc + 1]
+                k = caps[s]
+                least = prog.code[pc + 2]
+                most = prog.code[pc + 3]
+                out = pc + 6 + prog.code[pc + 5]
+                if k > least and caps[s + 1] == at:
+                    ok = false                   # a turn that matched nothing
+                elif k < least:
+                    pc += 6
+                elif most >= 0 and k >= most:
+                    pc = out
+                else:
+                    greedy = prog.code[pc + 4] == 1
+                    try_later(&bt, &sp, out if greedy else pc + 6, at, at)
+                    pc = pc + 6 if greedy else out
+            X_CHECK:
+                ok = caps[marks + prog.code[pc + 1]] != at
+                pc += 2
+            X_RESET:
+                for s in prog.code[pc + 1] * 2..prog.code[pc + 2] * 2:
+                    if caps[s] >= 0:
+                        try_later(&bt, &sp, -1 - s, caps[s], 0)
+                        caps[s] = -1
+                pc += 3
+            X_BOL:
+                ok = at == 0 or (prog.flags & RF_M != 0 and line_end(unit(vm, p, at - 1)))
+                pc += 1
+            X_EOL:
+                ok = at == n or (prog.flags & RF_M != 0 and line_end(unit(vm, p, at)))
+                pc += 1
+            X_WORD | X_NWORD:
+                x = at > 0 and is_word(unit(vm, p, at - 1))
+                y = at < n and is_word(unit(vm, p, at))
+                ok = (x != y) == (prog.code[pc] == X_WORD)
+                pc += 1
+            X_REF:
+                g = prog.code[pc + 1]
+                a = caps[g * 2] if g < prog.groups else -1
+                b = caps[g * 2 + 1] if g < prog.groups else -1
+                if a >= 0 and b >= 0:
+                    from_ = at if dir > 0 else at - (b - a)
+                    ok = from_ >= 0 and from_ + b - a <= n
+                    i = 0
+                    while ok and i < b - a:
+                        x = unit(vm, p, a + i)
+                        y = unit(vm, p, from_ + i)
+                        ok = x == y or icase and rx_fold(x) == rx_fold(y)
+                        i += 1
+                    at = from_ + b - a if dir > 0 else from_
+                pc += 2
+            X_LOOK:
+                neg = prog.code[pc + 1] == 1
+                sub = caps
+                inner: [int] = []
+                yes = rx_run(vm, prog, pc + 4, p, at, -1 if prog.code[pc + 2] == 1 else 1, &sub, &inner)
+                ok = yes != neg
+                if ok and not neg:
+                    for s in 0..prog.groups * 2:
+                        if sub[s] != caps[s]:
+                            try_later(&bt, &sp, -1 - s, caps[s], 0)
+                            caps[s] = sub[s]
+                pc += 4 + prog.code[pc + 3]
+            _:
+                return false
+        if ok:
+            continue
+        while true:
+            if sp == 0:
+                return false
+            sp -= 3
+            pc = bt[sp]
+            at = bt[sp + 1]
+            least = bt[sp + 2]
+            if pc >= 0:
+                if at != least and dir > 0 and not wide and not icase and prog.code[pc] == X_CHAR:
+                    c = prog.code[pc + 1]        # a run gives back up to where what follows it can start
+                    while at > least and (at >= n or int(vm.chars[off + at]) != c):
+                        at -= 1
+                if at != least:
+                    try_later(&bt, &sp, pc, at - dir, least)
+                break
+            if pc <= -1000000:                   # a lazy run takes one more
+                q = -1000000 - pc
+                if at < n if dir > 0 else at > 0:
+                    c = unit(vm, p, at if dir > 0 else at - 1)
+                    if rx_one(prog.code, q + 5, c, icase):
+                        if prog.code[q + 2] < 0 or least + 1 < prog.code[q + 2]:
+                            try_later(&bt, &sp, pc, at + dir, least + 1)
+                        at += dir
+                        pc = q + 5 + prog.code[q + 4]
+                        break
+                continue
+            caps[-1 - pc] = at
+    return false
+
+fn new_regexp(vm: mut Vm, src: int, flags: int) int:
+    fs_ = text(&vm, flags)
+    key = fs_ + "/" + text(&vm, src)
+    id = vm.reg_cache.get(key, -1)
+    if id < 0:
+        f = 0
+        for ch in fs_:
+            k = "gimsuydv".find(ch)
+            if k < 0:
+                throw_error(&vm, "SyntaxError", f"Invalid flags supplied to RegExp constructor '{fs_}'")
+                return UNDEF
+            f |= 1 << k
+            if k == 7:
+                f |= RF_U
+        p = flat(&vm, src)
+        units: [int] = []
+        for i in 0..vm.heap[p + 1]:
+            units.push(unit(vm, p, i))
+        prog, names, bad = rx_parse(units, f)
+        if bad != "":
+            throw_error(&vm, "SyntaxError", f"Invalid regular expression: /{text(&vm, src)}/: {bad}")
+            return UNDEF
+        both: [int] = []
+        for i in 0..len(names):
+            a = atom(&vm, names[i])
+            both.push(a)
+            both.push(prog.names[i])
+        prog.names = both
+        id = len(vm.regs)
+        vm.regs.push(prog)
+        vm.reg_cache[key] = id
+        vm.regs_new.push(key)
+    return regexp_of(&vm, id, src)
+
+fn regexp_of(vm: mut Vm, id: int, src: int) int:
+    proto = vm.p_regexp
+    o = new_of(&vm, proto, C_REGEXP)
+    put(&vm, addr(o) + O_DATA, id)
+    put(&vm, addr(o) + O_EXTRA, src)
+    k = vm.a_last
+    define(&vm, addr(o), k, small(0), A_WRITE)
+    return o
+
+# Finds the first match from `start`: the groups' ends, or empty. (`sticky`: only at `start`)
+fn rx_find(vm: mut Vm, id: int, s: int, start: int, sticky: bool) [int]:
+    p = flat(&vm, s)
+    n = vm.heap[p + 1]
+    at = start
+    size = vm.regs[id].groups * 2
+    pre = len(vm.regs[id].first) == 256 and not sticky and vm.heap[p] == S_ONE
+    off = vm.heap[p + 2]
+    if vm.regs[id].fixed:
+        if at > 0 or pre and (n == 0 or vm.regs[id].first[int(vm.chars[off])] == 0):
+            return []
+    caps = [-1] * size
+    bt: [int] = []
+    while at <= n:
+        if pre:
+            while at < n and vm.regs[id].first[int(vm.chars[off + at])] == 0:
+                at += 1
+            if at == n:
+                return []
+        if rx_run(vm, vm.regs[id], 0, p, at, 1, &caps, &bt):
+            return caps[..size]
+        for i in 0..len(caps):
+            caps[i] = -1
+        if sticky or vm.regs[id].fixed:
+            return []
+        at += 1
+        if vm.regs[id].flags & RF_U != 0 and at < n and vm.heap[p] == S_TWO and unit(vm, p, at) >= 0xDC00 and unit(vm, p, at) < 0xE000 and unit(vm, p, at - 1) >= 0xD800 and unit(vm, p, at - 1) < 0xDC00:
+            at += 1
+    return []
+
+fn line_end(c: int) bool:
+    return c == 10 or c == 13 or c == 0x2028 or c == 0x2029
+
+fn append(a: mut [int], b: [int]):
+    for x in b:
+        a.push(x)
+
+fn joined(xs: [[int]]) [int]:
+    out: [int] = []
+    for x in xs:
+        append(&out, x)
+    return out
+
+fn property(name: str) [int]:                    # the ranges of \\p{name}
+    out: [int] = []
+    want = name
+    for w in ["General_Category=", "gc="]:
+        if name.starts_with(w):
+            want = name[len(w)..]
+    if want.starts_with("sc="):
+        want = "Script=" + want[3..]
+    if want.starts_with("scx="):
+        want = "Script_Extensions=" + want[4..]
+    k = want.find("=")
+    short = ("sc" if want.starts_with("Script=") else "scx") + want[k..] if k > 0 else want
+    if want == "Any":
+        return [0, 0x10FFFF]
+    if want == "ASCII":
+        return [0, 127]
+    for line in PROPS.split(";"):
+        a = line.split(" ")
+        if a[0] != want and a[1] != short:
+            continue
+        at = 0
+        for i in 2..len(a):
+            x = 0
+            for k in 0..len(a[i]):
+                d = a[i].byte(k)
+                x = x * 36 + (d - 48 if d < 58 else d - 87)
+            at += x
+            out.push(at if i % 2 == 0 else at - 1)
+        break
+    return out

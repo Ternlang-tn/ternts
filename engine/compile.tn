@@ -1,0 +1,3420 @@
+# js: tokens -> bytecode, one function at a time, when it is first called. There is no tree: the
+# partner of every bracket is known, so what a tree would be needed for (is this an arrow function?
+# a pattern being assigned to? which variables do inner functions use?) is a look ahead.
+#
+# An instruction is a word: op | a << 8 | b << 24 | c << 40 (c signed). a and b are mostly registers.
+
+# Fn.kind
+const F_ARROW = 1
+const F_ASYNC = 2
+const F_GEN = 4
+const F_METHOD = 8                   # can't be called with `new`
+const F_CTOR = 16
+const F_DERIVED = 32
+const F_EXPR = 64                    # an arrow whose body is an expression
+const F_MODULE = 128
+const F_FIELDS = 256                 # sets a class's fields
+const F_STATIC = 512
+const F_STRICT = 1024
+const F_PARAMS = 2048                # a generator with defaults or patterns: they run when it is called
+const F_EVAL = 4096                  # eval's code: gives the last statement's value
+
+const NOREG = 0xFFFF
+
+const OP_MOV = 0
+const OP_LOADK = 1                   # a = consts[c]
+const OP_LOADI = 2                   # a = c
+const OP_LOADV = 3                   # a = undefined, null, false, true, hole: c
+const OP_THIS = 4
+const OP_SETTHIS = 5
+const OP_CALLEE = 6
+const OP_NEWT = 7
+const OP_GETE = 8                    # a = cell in register b, place c
+const OP_SETE = 9
+const OP_GETU = 10                   # a = b cells up from the function's own, place c
+const OP_SETU = 11
+const OP_ENV = 12                    # a = a new cell of b places, inside the one in register c (-1: the function's)
+const OP_ENVCOPY = 13
+const OP_GETG = 14                   # a = global (next word: key | cache << 32); c: 1 for typeof
+const OP_SETG = 15
+const OP_JMP = 16
+const OP_JF = 17
+const OP_JT = 18
+const OP_JNULL = 19                  # null or undefined
+const OP_JNNULL = 20
+const OP_JDEF = 21                   # not undefined
+const OP_JNEI = 22                   # a isn't the small number b
+const OP_RET = 23
+const OP_GET = 24                    # a = b.key (next word)
+const OP_SETP = 25                   # b.key = a
+const OP_GETM = 26                   # a = b.key, a + 1 = b
+const OP_GETX = 27                   # a = b[c]
+const OP_SETX = 28                   # b[c] = a
+const OP_INIT = 29                   # a.key = b, in a literal
+const OP_DEF = 30                    # a[b] = b + 1; c: 0 value, 1 getter, 2 setter, + 4 hidden
+const OP_OBJ = 31
+const OP_ARR = 32                    # a = [b ... c of them]
+const OP_PUSH = 33
+const OP_PUSHALL = 34
+const OP_ASSIGN = 35
+const OP_CLOSURE = 36
+const OP_CLASS = 37                  # a: constructor, a + 1: prototype, b: what it extends
+const OP_INITF = 38
+const OP_CALL = 39                   # a = b(...): b callee, b + 1 this, c arguments after them
+const OP_NEW = 40
+const OP_CALLV = 41                  # the arguments are an array at b + 2
+const OP_NEWV = 42
+const OP_SUPER = 43
+const OP_SUPERV = 44
+const OP_SGET = 45                   # a = super[b] with c: home
+const OP_THROW = 46
+const OP_TRY = 47
+const OP_ENDTRY = 48
+const OP_KEYS = 49
+const OP_ITER = 50
+const OP_NEXTJ = 51                  # b = the iterator at a's next value, or jump c
+const OP_NEXTV = 52
+const OP_REST = 53
+const OP_CLOSE = 54
+const OP_OBJREST = 55
+const OP_CAT = 56
+const OP_NOT = 57
+const OP_NEG = 58
+const OP_TONUM = 59
+const OP_BNOT = 60
+const OP_TYPEOF = 61
+const OP_INC = 62
+const OP_DEC = 63
+# binary: a = b op c; + 64: c is a small number
+const OP_ADD = 64
+const OP_SUB = 65
+const OP_MUL = 66
+const OP_DIV = 67
+const OP_MOD = 68
+const OP_POW = 69
+const OP_AND = 70
+const OP_OR = 71
+const OP_XOR = 72
+const OP_SHL = 73
+const OP_SHR = 74
+const OP_USHR = 75
+const OP_LT = 76
+const OP_LE = 77
+const OP_GT = 78
+const OP_GE = 79
+const OP_EQ = 80
+const OP_NE = 81
+const OP_SEQ = 82
+const OP_SNE = 83
+const OP_IN = 84
+const OP_INSTOF = 85
+const OP_DEL = 86
+const OP_YIELD = 87                  # a = yield b; c: 1 for await
+const OP_YSTAR = 88
+const OP_SLICE = 91                  # a = b's elements from c on
+const OP_REGEX = 92
+const OP_KNUM = 40                   # added to a binary op
+const OP_ADDK = 104
+const OP_SUBK = 105
+const OP_ANDK = 110
+const OP_ANEXT = 93                 # for await: b = what a's next() gave, to wait for
+const OP_ADONE = 94                 # b = its value; jumps when it was the last
+const OP_RETU = 95                 # return undefined
+const OP_CALLF = 96                # a call with no `this`
+const OP_ISNULL = 97               # a = b == null (c = 1: != null)
+const OP_SEQC = 98                 # a = b === constant c
+const OP_SNEC = 99
+const OP_JSEQ = 100                # jumps: a === b
+const OP_JSNE = 101
+const OP_JSEQC = 102               # a === constant b
+const OP_JSNEC = 103
+const OP_SWITCH = 124              # goes to the case for a string; c: its table in vm.cases
+const OP_LTK = 116
+const OP_LEK = 117
+const OP_GTK = 118
+const OP_GEK = 119
+const OP_EQK = 120
+const OP_NEK = 121
+const OP_SEQK = 122
+const OP_GETA = 90                   # a = the variable at a fixed place in the heap (the next word)
+const OP_SETA = 89
+const OP_SLOPPY = 125                # `this` as sloppy code sees it: never undefined or a primitive
+const OP_EVAL = 126                  # a = eval(a) in scope c, whose cell is in b
+const OP_WITH = 127                  # c 0: a = b.key when b has it; 1: b.key = a, b = whether it did; 2: a = Object(b)
+const OP_SNEK = 123
+
+const R_NONE = 0
+const R_PROP = 1                     # obj.key
+const R_ITEM = 2                     # obj[reg]
+
+struct Leave:
+    kind: int                        # 0 break, 1 continue, 2 return
+    target: int
+
+struct Ctl:
+    kind: int                        # 0 loop, 1 switch, 2 labelled block, 3 try, 4 for-of's iterator, 5 finally
+    labels: [int]
+    breaks, conts: [int]
+    reg: int
+    outs: [Leave]
+
+struct Cc:
+    i: int                           # the token being read
+    fn_: int
+    kind: int
+    scope: int
+    nreg, maxreg: int
+    code, lines: [int]
+    last: int                        # where the last instruction starts
+    label: int                       # a jump lands here: the code before it can't be changed
+    ctl: [Ctl]
+    ret: int                         # the register a return through `finally` keeps its value in
+    nested: {int: bool}              # names inner functions use
+    r_kind, r_obj, r_key: int        # a member not read yet (it may be assigned)
+    labels: [int]
+    failed: bool
+    owned: [bool]                    # registers that hold variables
+    result: int                      # eval's value so far, or -1
+
+# ---------------------------------------------------------------- tokens
+
+fn kind_at(vm: Vm, i: int) int:
+    return vm.toks[i] & 15
+
+fn val_at(vm: Vm, i: int) int:
+    return vm.toks[i] >> 8
+
+fn op_is(vm: Vm, i: int, op: int) bool:
+    t = vm.toks[i]
+    return t & 15 == T_OP and t >> 8 == op
+
+fn kw_is(vm: Vm, i: int, kw: int) bool:
+    t = vm.toks[i]
+    return t & 15 == T_NAME and t >> 8 == kw
+
+fn nl_at(vm: Vm, i: int) bool:
+    return vm.toks[i] & NL != 0
+
+fn mate(vm: Vm, i: int) int:
+    return vm.tpos[i] >> 32
+
+fn after_dot(vm: Vm, i: int) bool:
+    if i == 0:
+        return false
+    t = vm.toks[i - 1]
+    return t & 15 == T_OP and (t >> 8 == 46 or t >> 8 == O_QDOT)
+
+# One past an assignment expression that starts at i.
+fn expr_end(vm: Vm, start: int) int:
+    i = start
+    asks = 0
+    value = false                                # the token before ends a value
+    while true:
+        t = vm.toks[i]
+        k = t & 15
+        v = t >> 8
+        if k == T_EOF:
+            return i
+        if k == T_OP:
+            if v == 40 or v == 91 or v == 123:
+                if v == 40 and op_is(vm, mate(vm, i) + 1, O_ARROW):
+                    i = arrow_end(vm, mate(vm, i) + 2)
+                    if asks == 0 or not op_is(vm, i, 58):        # (c ? (x) => 1 : 2 goes on)
+                        return i
+                    value = true
+                    continue
+                if v == 123 and value and t & NL != 0:
+                    return i
+                i = mate(vm, i) + 1
+                value = true
+                continue
+            if v == 41 or v == 93 or v == 125 or v == 59 or v == 44:
+                return i
+            if v == 58:
+                if asks == 0:
+                    return i
+                asks -= 1
+            elif v == 63:
+                asks += 1
+            elif v == O_INC or v == O_DEC:
+                if value and t & NL != 0:
+                    return i
+                i += 1
+                continue
+            elif value and t & NL != 0 and (v == 33 or v == 126):
+                return i
+            value = false
+            i += 1
+            continue
+        if k == T_HEAD:
+            if v == 1:
+                return i
+            while k == T_HEAD:
+                i = mate(vm, i)
+                k = kind_at(vm, i)
+            i += 1
+            value = true
+            continue
+        if k == T_TPL and vm.src.byte(vm.tpos[i] & LOW32) == 125:
+            return i
+        if k == T_NAME and not after_dot(vm, i):
+            if value and t & NL != 0 and (v == K_FUNCTION or v == K_CLASS or op_is(vm, i + 1, O_ARROW)):
+                return i
+            if v == K_FUNCTION or v == K_CLASS:
+                i = skip_fn(vm, i)
+                value = true
+                continue
+            if op_is(vm, i + 1, O_ARROW):
+                i = arrow_end(vm, i + 2)
+                if asks == 0 or not op_is(vm, i, 58):
+                    return i
+                value = true
+                continue
+            if value and (v == K_IN or v == K_INSTANCEOF):
+                value = false
+                i += 1
+                continue
+            if value and v == K_OF:
+                return i
+            if v == K_NEW or v == K_TYPEOF or v == K_VOID or v == K_DELETE or v == K_AWAIT or v == K_YIELD:
+                if value:
+                    return i
+                i += 1
+                continue
+        if value and k != T_TPL and not after_dot(vm, i):
+            return i
+        value = true
+        i += 1
+    return i
+
+fn arrow_end(vm: Vm, i: int) int:
+    if op_is(vm, i, 123):
+        return mate(vm, i) + 1
+    return expr_end(vm, i)
+
+fn class_open(vm: Vm, i: int) int:               # the "{" of the class at i
+    j = i + 1
+    while not op_is(vm, j, 123):
+        j = mate(vm, j) + 1 if op_is(vm, j, 40) or op_is(vm, j, 91) else j + 1
+    return j
+
+# One past the function or class that starts at token i, or 0 when none does.
+fn skip_fn(vm: Vm, i: int) int:
+    t = vm.toks[i]
+    if t & 15 == T_NAME:
+        v = t >> 8
+        if v == K_FUNCTION or v == K_CLASS:
+            if after_dot(vm, i) or op_is(vm, i + 1, 58) or (v == K_CLASS and (op_is(vm, i + 1, 40) or op_is(vm, i + 1, 44) or op_is(vm, i + 1, 61))):
+                return 0
+            if v == K_CLASS:
+                return mate(vm, class_open(vm, i)) + 1
+            j = i + 1
+            while not op_is(vm, j, 40):
+                j += 1
+            return mate(vm, mate(vm, j) + 1) + 1
+        if op_is(vm, i + 1, O_ARROW):
+            return arrow_end(vm, i + 2)
+        return 0
+    if t & 15 == T_OP and t >> 8 == 40:
+        m = mate(vm, i) + 1
+        if op_is(vm, m, O_ARROW):
+            return arrow_end(vm, m + 1)
+        if op_is(vm, m, 123) and i > 0:
+            p = vm.toks[i - 1]
+            k = p & 15
+            w = p >> 8
+            if k == T_TEXT or k == T_NUM or k == T_PRIV or (k == T_OP and w == 93) or (k == T_NAME and not (w == K_IF or w == K_FOR or w == K_WHILE or w == K_SWITCH or w == K_CATCH or w == K_WITH)):
+                return mate(vm, m) + 1
+    return 0
+
+# The names inner functions of tokens a to b mention: variables with these names live in the heap.
+fn nested_names(vm: Vm, a: int, b: int) {int: bool}:
+    out: {int: bool} = {}
+    i = a
+    while i < b:
+        e = skip_fn(vm, i)
+        if e == 0:
+            if kw_is(vm, i, K_EVAL) and op_is(vm, i + 1, 40) and not after_dot(vm, i):
+                out[-1] = true                   # its code may use anything
+            i += 1
+            continue
+        while i < e:
+            t = vm.toks[i]
+            if t & 15 == T_NAME and not after_dot(vm, i):
+                out[t >> 8] = true
+                if t >> 8 == K_EVAL and op_is(vm, i + 1, 40):
+                    out[-1] = true
+            i += 1
+    return out
+
+fn inner(c: Cc, name: int) bool:                 # may an inner function use it?
+    return name in c.nested or len(c.nested) > 0 and -1 in c.nested or name == K_IMPORTF and K_IMPORT in c.nested
+
+# The names a pattern at i binds; returns the token after it.
+fn pattern_names(vm: Vm, start: int, out: mut [int]) int:
+    i = start
+    if not op_is(vm, i, 91) and not op_is(vm, i, 123):
+        out.push(val_at(vm, i))
+        return i + 1
+    end = mate(vm, i)
+    object = op_is(vm, i, 123)
+    i += 1
+    while i < end:
+        if op_is(vm, i, 44):
+            i += 1
+            continue
+        if op_is(vm, i, O_DOTS):
+            i += 1
+        elif object:
+            if op_is(vm, i, 91):
+                i = mate(vm, i) + 2              # [key]: target
+            elif op_is(vm, i + 1, 58):
+                i += 2
+        i = pattern_names(vm, i, &out)
+        if op_is(vm, i, 61):
+            i = expr_end(vm, i + 1)
+    return end + 1
+
+fn declared(vm: Vm, start: int, out: mut [int]):         # after var / let / const
+    i = start
+    while true:
+        i = pattern_names(vm, i, &out)
+        if op_is(vm, i, 61):
+            i = expr_end(vm, i + 1)
+        if not op_is(vm, i, 44):
+            return
+        i += 1
+
+fn vars_in(vm: Vm, a: int, b: int, out: mut [int]):      # `var`s of a function's body, at any depth
+    i = a
+    while i < b:
+        e = skip_fn(vm, i)
+        if e > 0:
+            i = e
+            continue
+        if kw_is(vm, i, K_VAR) and not after_dot(vm, i) and not op_is(vm, i + 1, 58):
+            declared(vm, i + 1, &out)
+        i += 1
+
+fn starts_statement(vm: Vm, i: int, first: int) bool:
+    if i == first:
+        return true
+    t = vm.toks[i - 1]
+    v = t >> 8
+    if t & 15 == T_OP and (v == 59 or v == 125 or v == 123):
+        return true
+    return nl_at(vm, i) and not (t & 15 == T_OP and not (v == 41 or v == 93 or v == O_INC or v == O_DEC))
+
+# let, const, class and function declarations directly in tokens a to b.
+fn block_names(vm: Vm, a: int, b: int, names: mut [int], funcs: mut [int]):
+    i = a
+    while i < b:
+        t = vm.toks[i]
+        if t & 15 == T_NAME and not after_dot(vm, i):
+            v = t >> 8
+            if v == K_CONST or (v == K_LET and (kind_at(vm, i + 1) == T_NAME or op_is(vm, i + 1, 91) or op_is(vm, i + 1, 123))):
+                if starts_statement(vm, i, a) or op_is(vm, i - 1, 58):
+                    declared(vm, i + 1, &names)
+            elif (v == K_FUNCTION or (v == K_ASYNC and kw_is(vm, i + 1, K_FUNCTION) and not nl_at(vm, i + 1))) and (starts_statement(vm, i, a) or op_is(vm, i - 1, 58)):
+                j = i + 1 if v == K_FUNCTION else i + 2
+                if op_is(vm, j, 42):
+                    j += 1
+                if kind_at(vm, j) == T_NAME:
+                    names.push(val_at(vm, j))
+                    funcs.push(i)
+                    i = skip_fn(vm, i if v == K_FUNCTION else i + 1)
+                    continue
+            elif v == K_CLASS and starts_statement(vm, i, a) and kind_at(vm, i + 1) == T_NAME:
+                names.push(val_at(vm, i + 1))
+        e = skip_fn(vm, i)
+        if e > 0:
+            i = e
+        elif t & 15 == T_OP and (t >> 8 == 40 or t >> 8 == 91 or t >> 8 == 123):
+            i = mate(vm, i) + 1
+        else:
+            i += 1
+
+# Does the expression at i change a variable? (Then values read from registers before it are copied.)
+fn changes(vm: Vm, i: int, b: int) bool:
+    if b - i > 400:
+        return true
+    for k in i..b:
+        t = vm.toks[k]
+        if t & 15 == T_OP and (t >> 8 == 61 or t >> 8 == O_INC or t >> 8 == O_DEC or t >> 8 >= O_SET):
+            return true
+        if t & 15 == T_NAME and (t >> 8 == K_AWAIT or t >> 8 == K_YIELD):
+            return true
+    return false
+
+# ---------------------------------------------------------------- code
+
+fn emit(vm: Vm, c: mut Cc, op: int, a: int, b: int, x: int):
+    c.last = len(c.code)
+    c.code.push(op | (a << 8) | (b << 24) | (x << 40))
+    c.lines.push(c.i)
+
+fn emit_key(vm: mut Vm, c: mut Cc, op: int, a: int, b: int, x: int, key: int):
+    emit(vm, &c, op, a, b, x)
+    at = len(vm.ic)
+    for z in 0..4:
+        vm.ic.push(-1)
+    c.code.push(key | (at << 32))
+    c.lines.push(c.i)
+
+fn jump(vm: Vm, c: mut Cc, op: int, a: int) int:
+    emit(vm, &c, op, a, 0, 0)
+    return len(c.code) - 1
+
+fn land(c: mut Cc, at: int):                     # the jump at `at` comes here
+    c.code[at] = (c.code[at] & 0xFFFFFFFFFF) | ((len(c.code) - at - 1) << 40)
+    c.label = len(c.code)
+
+fn land_all(c: mut Cc, at: [int]):
+    for j in at:
+        land(&c, j)
+
+fn jump_to(vm: Vm, c: mut Cc, op: int, a: int, to: int):
+    emit(vm, &c, op, a, 0, to - len(c.code) - 1)
+
+fn temp(c: mut Cc) int:
+    r = c.nreg
+    c.nreg += 1
+    c.maxreg = max(c.maxreg, c.nreg)
+    if r < len(c.owned):
+        c.owned[r] = false
+    return r
+
+fn is_var(c: Cc, r: int) bool:
+    return r < len(c.owned) and c.owned[r]
+
+fn into(c: mut Cc, dst: int) int:
+    return dst if dst >= 0 else temp(&c)
+
+fn move(vm: Vm, c: mut Cc, dst: int, src: int):
+    if dst == src:
+        return
+    # the value was just made in a temporary: make it here instead
+    if c.last >= 0 and c.label <= c.last and src >= c.nreg - 1 and not is_var(c, src):
+        w = c.code[c.last]
+        op = w & 0xFF
+        if (w >> 8) & 0xFFFF == src and makes(op) and not (op == OP_GETM):
+            c.code[c.last] = (w & ~0xFFFF00) | (dst << 8)
+            return
+    emit(vm, &c, OP_MOV, dst, src, 0)
+
+fn makes(op: int) bool:                          # does the instruction only write register a, at its end?
+    if op >= OP_ADD and op < OP_ANEXT or (op >= OP_ADDK and op < OP_SWITCH):
+        return op != OP_YSTAR and op != OP_SETA
+    match op:
+        OP_MOV | OP_LOADK | OP_LOADI | OP_LOADV | OP_THIS | OP_CALLEE | OP_GETE | OP_GETU | OP_GETG | OP_GET | OP_GETX | OP_ARR | OP_OBJ | OP_CLOSURE | OP_CALL | OP_NEW | OP_CALLF | OP_ISNULL | OP_SEQC | OP_SNEC | OP_CALLV | OP_NEWV | OP_CAT | OP_NOT | OP_NEG | OP_TONUM | OP_BNOT | OP_TYPEOF | OP_INC | OP_DEC | OP_NEWT:
+            return true
+        _:
+            return false
+    return false
+
+fn load_const(vm: mut Vm, c: mut Cc, dst: int, v: int):
+    if v >> 48 == G_INT and as_int(v) > -8000000 and as_int(v) < 8000000:
+        emit(vm, &c, OP_LOADI, dst, 0, as_int(v))
+        return
+    if v >> 48 == G_SPC:
+        emit(vm, &c, OP_LOADV, dst, 0, v & 7)
+        return
+    vm.consts.push(v)
+    emit(vm, &c, OP_LOADK, dst, 0, len(vm.consts) - 1)
+
+fn const_atom(vm: mut Vm, a: int) int:           # the constant for an atom's string
+    k = vm.const_of.get(a, -1)
+    if k < 0:
+        k = len(vm.consts)
+        v = vm.atom_val[a]
+        vm.consts.push(v)
+        vm.const_of[a] = k
+    return k
+
+fn const_value(vm: mut Vm, v: int) int:
+    k = vm.const_of.get(v, -1)
+    if k < 0:
+        k = len(vm.consts)
+        vm.consts.push(v)
+        vm.const_of[v] = k
+    return k
+
+fn load_atom(vm: mut Vm, c: mut Cc, dst: int, a: int):
+    v = vm.atom_val[a]
+    if v >> 48 == G_STR:
+        k = const_atom(&vm, a)
+        emit(vm, &c, OP_LOADK, dst, 0, k)
+        return
+    load_const(&vm, &c, dst, v)
+
+fn fail_at(vm: mut Vm, c: mut Cc, what: str):
+    if not c.failed:
+        c.failed = true
+        p = vm.tpos[c.i] & LOW32
+        near = vm.src[p..min(p + 30, len(vm.src))].split("\n")[0]
+        js_error(&vm, p, f"{what} at `{near}`")
+    c.i = vm.fns[c.fn_].finish
+
+fn need(vm: mut Vm, c: mut Cc, op: int):
+    if op_is(vm, c.i, op):
+        c.i += 1
+    else:
+        fail_at(&vm, &c, f"expected `{chr(op & 127)}`")
+
+# ---------------------------------------------------------------- scopes
+
+fn new_scope(vm: mut Vm, c: Cc, parent: int) int:
+    vm.scopes.push(Scope(parent, false, 0, c.fn_, [], [], [], 0, {}))
+    return len(vm.scopes) - 1
+
+fn find_in(s: Scope, name: int) int:
+    if len(s.names) > 12:
+        return s.index.get(name, -1)
+    for i in 0..len(s.names):
+        if s.names[i] == name:
+            return i
+    return -1
+
+fn add_name(vm: mut Vm, c: mut Cc, scope: int, name: int, reg: int, captured: bool):
+    k = len(vm.scopes[scope].names)
+    if k == 12:
+        for i in 0..12:
+            n = vm.scopes[scope].names[i]
+            vm.scopes[scope].index[n] = i
+    vm.scopes[scope].names.push(name)
+    if k >= 12:
+        vm.scopes[scope].index[name] = k
+    if captured:
+        vm.scopes[scope].kinds.push(1)
+        vm.scopes[scope].regs.push(vm.scopes[scope].count + 1)
+        vm.scopes[scope].count += 1
+        vm.scopes[scope].env = true
+    else:
+        vm.scopes[scope].kinds.push(0)
+        r = reg if reg >= 0 else temp(&c)
+        vm.scopes[scope].regs.push(r)
+        while len(c.owned) <= r:
+            c.owned.push(false)
+        c.owned[r] = true
+
+fn add_here(vm: mut Vm, c: mut Cc, name: int, reg: int, captured: bool):
+    s = c.scope
+    add_name(&vm, &c, s, name, reg, captured)
+
+# Declares names in the current scope; those that inner functions use go to its cell.
+fn declare(vm: mut Vm, c: mut Cc, names: [int]):
+    for n in names:
+        if find_in(vm.scopes[c.scope], n) < 0:
+            hidden = inner(c, n)
+            add_here(&vm, &c, n, -1, hidden)
+
+fn parent_cell(vm: Vm, c: Cc, scope: int) int:   # the register of the nearest cell in this function
+    s = scope
+    while s >= 0 and vm.scopes[s].fn_ == c.fn_:
+        if vm.scopes[s].env:
+            return vm.scopes[s].cell
+        s = vm.scopes[s].parent
+    return -1
+
+fn make_cell(vm: mut Vm, c: mut Cc):
+    s = c.scope
+    if not vm.scopes[s].env:
+        return
+    r = temp(&c)
+    up = parent_cell(vm, c, vm.scopes[s].parent)
+    vm.scopes[s].cell = r
+    emit(vm, &c, OP_ENV, r, vm.scopes[s].count, up)
+
+# (0, register), (1, cell register, place), (2, cells up, place) or (3) for a global
+fn lookup(vm: Vm, c: Cc, name: int) (int, int, int):      # (5): in a `with`, so it depends
+    return lookup_in(vm, c, name, 0)
+
+fn withs_of(vm: Vm, c: Cc, name: int) [int]:     # the `with`s around that may have it, inside out
+    out: [int] = []
+    s = c.scope
+    while s >= 0 and find_in(vm.scopes[s], name) < 0:
+        if len(vm.scopes[s].names) > 0 and vm.scopes[s].names[0] in vm.withs:
+            out.push(vm.scopes[s].names[0])
+        s = vm.scopes[s].parent
+    return out
+
+fn lookup_in(vm: Vm, c: Cc, name: int, skip: int) (int, int, int):
+    s = c.scope
+    up = 0
+    while s >= 0:
+        k = find_in(vm.scopes[s], name)
+        own = vm.scopes[s].fn_ == c.fn_
+        if k >= 0:
+            if vm.scopes[s].kinds[k] >= 6:       # a module's: 6, or 7 when imported
+                return vm.scopes[s].kinds[k], vm.scopes[s].regs[k], 0
+            if vm.scopes[s].kinds[k] == 0:
+                return (0, vm.scopes[s].regs[k], 0) if own else (4, 0, 0)
+            if own:
+                return 1, vm.scopes[s].cell, vm.scopes[s].regs[k]
+            return 2, up, vm.scopes[s].regs[k]
+        if skip == 0 and len(vm.withs) > 0 and len(vm.scopes[s].names) > 0 and vm.scopes[s].names[0] in vm.withs and not (name in vm.withs):
+            return 5, 0, 0
+        if not own and vm.scopes[s].env:
+            up += 1
+        s = vm.scopes[s].parent
+    return 3, 0, 0
+
+fn load_name(vm: mut Vm, c: mut Cc, name: int, dst: int, soft: bool) int:
+    k, a, b = lookup(vm, c, name)
+    if k == 5:                                   # outside every `with` first; then each that has it overrules
+        r = into(&c, dst)
+        keep = c.nreg
+        ws = withs_of(vm, c, name)
+        k, a, b = lookup_in(vm, c, name, 1)
+        load_at(&vm, &c, name, r, true, k, a, b)
+        for i in 0..len(ws):
+            t = temp(&c)
+            load_name(&vm, &c, ws[len(ws) - 1 - i], t, false)
+            emit_key(&vm, &c, OP_WITH, r, t, 0, name)
+            c.nreg = keep
+        return r
+    return load_at(&vm, &c, name, dst, soft, k, a, b)
+
+fn load_at(vm: mut Vm, c: mut Cc, name: int, dst: int, soft: bool, k: int, a: int, b: int) int:
+    if k == 0:
+        if dst < 0:
+            return a
+        emit(vm, &c, OP_MOV, dst, a, 0)
+        return dst
+    r = into(&c, dst)
+    if k == 1:
+        emit(vm, &c, OP_GETE, r, a, b)
+    elif k == 2:
+        emit(vm, &c, OP_GETU, r, a, b)
+    elif k >= 6:
+        emit_key(&vm, &c, OP_GETA, r, 0, 0, a)
+    elif k == 4:
+        fail_at(&vm, &c, f"a variable a closure needs wasn't kept ({atom_text(&vm, name)})")
+    elif name == K_UNDEFINED:
+        emit(vm, &c, OP_LOADV, r, 0, 0)
+    else:
+        emit_key(&vm, &c, OP_GETG, r, 0, 1 if soft else 0, name)
+    return r
+
+fn store_name(vm: mut Vm, c: mut Cc, name: int, r: int):
+    k, a, b = lookup(vm, c, name)
+    if k == 5:
+        keep = c.nreg
+        done: [int] = []
+        for w in withs_of(vm, c, name):
+            t = temp(&c)
+            load_name(&vm, &c, w, t, false)
+            emit_key(&vm, &c, OP_WITH, r, t, 1, name)
+            done.push(jump(vm, &c, OP_JT, t))
+            c.nreg = keep
+        k, a, b = lookup_in(vm, c, name, 1)
+        store_at(&vm, &c, name, r, k, a, b)
+        land_all(&c, done)
+        return
+    store_at(&vm, &c, name, r, k, a, b)
+
+fn store_at(vm: mut Vm, c: mut Cc, name: int, r: int, k: int, a: int, b: int):
+    if k == 0:
+        move(vm, &c, a, r)
+    elif k == 1:
+        emit(vm, &c, OP_SETE, r, a, b)
+    elif k == 2:
+        emit(vm, &c, OP_SETU, r, a, b)
+    elif k == 6:
+        emit_key(&vm, &c, OP_SETA, r, 0, 0, a)
+    elif k == 7:
+        t = temp(&c)
+        n = atom(&vm, "%const")              # (reading it throws)
+        emit_key(&vm, &c, OP_GETG, t, 0, 0, n)
+        c.nreg = t
+    else:
+        emit_key(&vm, &c, OP_SETG, r, 0, 0, name)
+
+fn atom_text(vm: mut Vm, a: int) str:
+    v = vm.atom_val[a]
+    if v >> 48 == G_SYM:
+        v = symbol_text(vm, v)
+        if v == UNDEF:
+            return "Symbol()"
+    return text(&vm, v)
+
+# ---------------------------------------------------------------- functions
+
+fn is_strict(vm: mut Vm, start: int) bool:       # does the body at `start` say "use strict"?
+    i = start
+    while kind_at(vm, i) == T_TEXT:
+        if vm.src[vm.tpos[i] & LOW32..].starts_with("\"use strict\"") or vm.src[vm.tpos[i] & LOW32..].starts_with("'use strict'"):
+            return true
+        i += 1
+        if op_is(vm, i, 59):
+            i += 1
+    return false
+
+fn add_fn(vm: mut Vm, c: Cc, name: int, params: int, body: int, finish: int, kind0: int, start: int) int:
+    kind = kind0 | (c.kind & (F_STRICT | F_STATIC) if kind0 & F_ARROW != 0 else c.kind & F_STRICT)
+    if body > 0 and kind & (F_EXPR | F_FIELDS) == 0 and is_strict(&vm, body + 1):
+        kind |= F_STRICT
+    if kind & F_GEN != 0 and op_is(vm, params, 40):
+        for i in params + 1..mate(vm, params):
+            if op_is(vm, i, 61) or op_is(vm, i, 91) or op_is(vm, i, 123):
+                kind |= F_PARAMS
+                break
+    vm.fns.push(Fn(-1, name, params, body, finish, kind, c.scope, 0, 0, param_count(vm, params, kind), start, 0, 0, -1))
+    for x in [-1, 0, 0, 0, -1, kind, 4, 0]:
+        vm.finfo.push(x)
+    return len(vm.fns) - 1
+
+fn param_count(vm: Vm, params: int, kind: int) int:      # its `length`: up to the first default or rest
+    if params <= 0 or kind & (F_FIELDS | F_MODULE) != 0:
+        return 0
+    if not op_is(vm, params, 40):
+        return 1
+    n = 0
+    i = params + 1
+    end = mate(vm, params)
+    while i < end:
+        if op_is(vm, i, O_DOTS):
+            return n
+        i = mate(vm, i) + 1 if op_is(vm, i, 91) or op_is(vm, i, 123) else i + 1
+        if op_is(vm, i, 61):
+            return n
+        n += 1
+        i += 1
+    return n
+
+fn closure(vm: mut Vm, c: mut Cc, dst: int, f: int):
+    up = parent_cell(vm, c, c.scope)
+    emit(vm, &c, OP_CLOSURE, dst, up & 0xFFFF, f)
+
+# `function` (or `async function`) at c.i; leaves c.i after it.
+fn function_at(vm: mut Vm, c: mut Cc, dst: int, own_name: bool) int:
+    start = c.i
+    kind = 0
+    if kw_is(vm, c.i, K_ASYNC):
+        kind = F_ASYNC
+        c.i += 1
+    c.i += 1
+    if op_is(vm, c.i, 42):
+        kind |= F_GEN
+        c.i += 1
+    name = 0
+    scope = c.scope
+    if not op_is(vm, c.i, 40):
+        name = val_at(vm, c.i)
+        c.i += 1
+    body = mate(vm, c.i) + 1
+    f = add_fn(&vm, c, name, c.i, body, mate(vm, body) + 1, kind, start)
+    if own_name and name != 0:
+        vm.fns[f].cls = -name                    # its own name is a variable inside it
+    r = into(&c, dst)
+    c.i = mate(vm, body) + 1
+    closure(&vm, &c, r, f)
+    return r
+
+fn arrow_at(vm: mut Vm, c: mut Cc, dst: int) int:
+    start = c.i
+    kind = F_ARROW
+    if kw_is(vm, c.i, K_ASYNC) and not op_is(vm, c.i + 1, O_ARROW):
+        kind |= F_ASYNC
+        c.i += 1
+    params = c.i
+    body = mate(vm, c.i) + 2 if op_is(vm, c.i, 40) else c.i + 2
+    if not op_is(vm, body, 123):
+        kind |= F_EXPR
+    end = arrow_end(vm, body)
+    f = add_fn(&vm, c, 0, params, body, end, kind, start)
+    r = into(&c, dst)
+    c.i = end
+    closure(&vm, &c, r, f)
+    return r
+
+fn is_arrow(vm: Vm, i: int) bool:
+    j = i + 1 if kw_is(vm, i, K_ASYNC) and not nl_at(vm, i + 1) and (kind_at(vm, i + 1) == T_NAME or op_is(vm, i + 1, 40)) else i
+    if op_is(vm, j, 40):
+        return op_is(vm, mate(vm, j) + 1, O_ARROW)
+    return kind_at(vm, j) == T_NAME and op_is(vm, j + 1, O_ARROW)
+
+fn compile_fn(vm: mut Vm, id: int):
+    f = vm.fns[id]
+    c = Cc(f.params, id, f.kind, -1, 0, 0, [], [], -1, 0, [], -1, {}, 0, 0, 0, [], false, [], -1)
+    from_ = f.params if f.params > 0 else f.body
+    if f.kind & F_FIELDS != 0:
+        c.nested = nested_names(vm, f.body + 1, f.finish - 1)
+    elif f.params > 0 and op_is(vm, f.params, 40):       # (its own "(..) {" isn't an inner method)
+        c.nested = nested_names(vm, f.params + 1, mate(vm, f.params))
+        for k, yes in nested_names(vm, mate(vm, f.params) + 1, f.finish):
+            c.nested[k] = true
+    else:
+        c.nested = nested_names(vm, from_, f.finish)
+    c.scope = new_scope(&vm, c, f.scope)
+    # parameters: argument i arrives in register i
+    names: [int] = []
+    starts: [int] = []
+    rest = -1
+    if f.kind & (F_MODULE | F_EVAL | F_ESM) == F_MODULE:
+        for w in ["exports", "require", "module", "__filename", "__dirname", "%import"]:
+            names.push(atom(&vm, w))
+    elif f.kind & F_FIELDS == 0 and f.params > 0:
+        if op_is(vm, f.params, 40):
+            i = f.params + 1
+            while i < mate(vm, f.params):
+                if op_is(vm, i, O_DOTS):
+                    rest = i + 1
+                    break
+                starts.push(i)
+                simple = kind_at(vm, i) == T_NAME
+                names.push(val_at(vm, i) if simple else -1)
+                i = i + 1 if simple else mate(vm, i) + 1
+                if op_is(vm, i, 61):
+                    i = expr_end(vm, i + 1)
+                i += 1
+        else:
+            names.push(val_at(vm, f.params))
+            starts.push(f.params)
+    np = len(names)
+    c.nreg = np
+    all = f.kind & F_ARROW == 0 and (-1 in c.nested or mentions(vm, from_, f.finish, K_ARGUMENTS)) or (f.body == 0 and f.kind & F_DERIVED != 0)
+    argv = -1
+    if rest >= 0 or all:
+        argv = temp(&c)
+    c.maxreg = c.nreg
+    for i in 0..np:
+        n = names[i]
+        if n >= 0 and find_in(vm.scopes[c.scope], n) < 0:
+            hidden = inner(c, n)
+            add_here(&vm, &c, n, i, hidden)
+    extra: [int] = []
+    for s in starts:
+        if kind_at(vm, s) != T_NAME:
+            pattern_names(vm, s, &extra)
+    if rest >= 0:
+        pattern_names(vm, rest, &extra)
+    if f.kind & F_ARROW == 0:
+        if inner(c, K_THIS) or inner(c, K_SUPER):
+            add_here(&vm, &c, K_THIS, -1, true)
+        if all:
+            extra.push(K_ARGUMENTS)
+    funcs: [int] = []
+    block = f.kind & (F_EXPR | F_FIELDS) == 0 and f.body > 0
+    if block:
+        a = f.body + 1 if f.kind & F_MODULE == 0 else f.body
+        b = f.finish - 1 if f.kind & F_MODULE == 0 else f.finish
+        if f.kind & (F_EVAL | F_STRICT) != F_EVAL:
+            vars_in(vm, a, b, &extra)
+        elif f.scope >= 0:                       # sloppy eval: its variables are the caller's, or new ones here
+            vars: [int] = []
+            vars_in(vm, a, b, &vars)
+            for v in vars:
+                k, x, y = lookup(vm, c, v)
+                if k == 3:
+                    extra.push(v)
+        block_names(vm, a, b, &extra, &funcs)
+        if f.kind & (F_EVAL | F_STRICT) == F_EVAL and f.scope < 0:
+            keep: [int] = []
+            names2: [int] = []
+            for i in funcs:                      # functions are global then
+                pattern_names(vm, fn_name_at(vm, i), &names2)
+            for v in extra:
+                if not (v in names2):
+                    keep.push(v)
+            extra = keep
+    if f.kind & F_ESM != 0:                      # what it exports has a place already
+        kept: [int] = []
+        for v in extra:
+            if find_in(vm.scopes[f.scope], v) < 0:
+                kept.push(v)
+        extra = kept
+    if f.cls < 0:
+        extra.push(-f.cls)
+    has_name = f.cls < 0 and find_in(vm.scopes[c.scope], -f.cls) < 0
+    before = len(extra) - 1 if f.cls < 0 else len(extra)
+    for i in 0..before:
+        if f.cls < 0 and extra[i] == -f.cls:
+            has_name = false
+    declare(&vm, &c, extra)
+    fill = c.nreg
+    make_cell(&vm, &c)
+    if f.kind & (F_STRICT | F_ARROW | F_MODULE | F_FIELDS | F_CTOR) == 0 and (inner(c, K_THIS) or mentions(vm, from_, f.finish, K_THIS)):
+        emit(vm, &c, OP_SLOPPY, 0, 0, 0)
+    if (inner(c, K_THIS) or inner(c, K_SUPER)) and f.kind & F_ARROW == 0 and f.kind & F_DERIVED == 0:
+        r = temp(&c)
+        emit(vm, &c, OP_THIS, r, 0, 0)
+        store_name(&vm, &c, K_THIS, r)
+        c.nreg -= 1
+    if has_name:
+        r = temp(&c)
+        emit(vm, &c, OP_CALLEE, r, 0, 0)
+        store_name(&vm, &c, -f.cls, r)
+        c.nreg -= 1
+    if all:
+        store_name(&vm, &c, K_ARGUMENTS, argv)
+    if f.kind & F_MODULE != 0:
+        for i in 0..np:
+            if inner(c, names[i]):
+                store_name(&vm, &c, names[i], i)
+    for i in 0..len(starts):
+        s = starts[i]
+        simple = kind_at(vm, s) == T_NAME
+        c.i = s + 1 if simple else mate(vm, s) + 1
+        if op_is(vm, c.i, 61) and f.params != s:
+            j = jump(vm, &c, OP_JDEF, i)
+            c.i += 1
+            t = temp(&c)
+            assign_named(&vm, &c, t, names[i])
+            emit(vm, &c, OP_MOV, i, t, 0)
+            c.nreg = t
+            land(&c, j)
+        if not simple:
+            c.i = s
+            bind(&vm, &c, i)
+        elif inner(c, names[i]):
+            store_name(&vm, &c, names[i], i)
+    if rest >= 0:
+        t = temp(&c)
+        emit(vm, &c, OP_SLICE, t, argv, np)
+        c.i = rest
+        bind(&vm, &c, t)
+        c.nreg = t
+    if f.kind & (F_PARAMS | F_ESM) == F_PARAMS:
+        t = temp(&c)
+        emit(vm, &c, OP_YIELD, t, t, 2)
+        c.nreg = t
+    if f.kind & F_CTOR != 0 and f.kind & F_DERIVED == 0:
+        emit(vm, &c, OP_INITF, 0, 0, 0)
+    if f.kind & F_EVAL != 0:
+        t = temp(&c)
+        c.result = t
+        emit(vm, &c, OP_LOADV, t, 0, 0)
+    c.i = f.body
+    if f.kind & F_FIELDS != 0:
+        fields(&vm, &c, f.kind & F_STATIC != 0)
+        emit(vm, &c, OP_LOADV, into(&c, -1), 0, 0)
+        emit(vm, &c, OP_RET, c.nreg - 1, 0, 0)
+    elif f.body == 0:                            # a constructor nobody wrote
+        if f.kind & F_DERIVED != 0:
+            b = temp(&c)
+            temp(&c)
+            temp(&c)
+            load_name(&vm, &c, K_CTOR, b, false)
+            emit(vm, &c, OP_MOV, b + 2, argv, 0)
+            emit(vm, &c, OP_SUPERV, b, b, 0)
+            emit(vm, &c, OP_INITF, b, 0, 1)
+        ret_nothing(&vm, &c)
+    elif f.kind & F_EXPR != 0:
+        r = expr(&vm, &c, -1)
+        emit(vm, &c, OP_RET, r, 0, 0)
+    else:
+        if f.kind & F_MODULE == 0:
+            c.i += 1
+        end = f.finish - 1 if f.kind & F_MODULE == 0 else f.finish
+        hoist(&vm, &c, funcs)
+        if f.kind & F_ESM != 0:
+            t = temp(&c)
+            emit(vm, &c, OP_YIELD, t, t, 2)
+            c.nreg = t
+        while c.i < end and not c.failed:
+            statement(&vm, &c)
+        c.i = min(c.i, len(vm.toks) - 1)
+        if c.result >= 0:
+            r = c.result
+            emit(vm, &c, OP_RET, r, 0, 0)
+        ret_nothing(&vm, &c)
+    if vm.throwing:
+        return
+    vm.finfo[id * 8] = len(vm.code)
+    vm.finfo[id * 8 + 1] = c.maxreg + 1
+    vm.finfo[id * 8 + 2] = np
+    vm.finfo[id * 8 + 3] = fill
+    vm.finfo[id * 8 + 4] = argv
+    vm.fns[id].code = len(vm.code)
+    vm.fns[id].regs = len(c.code)                # (its size)
+    vm.fns_new.push(id)
+    for w in c.code:
+        vm.code.push(w)
+    for l in c.lines:
+        vm.lines.push(l)
+
+fn mentions(vm: Vm, a: int, b: int, name: int) bool:     # outside inner functions, except arrows
+    if a <= 0:
+        return true                              # (a constructor nobody wrote passes its arguments on)
+    i = a
+    while i < b:
+        t = vm.toks[i]
+        if t & 15 == T_NAME:
+            v = t >> 8
+            if v == name and not after_dot(vm, i):
+                return true
+            if v == K_FUNCTION:
+                e = skip_fn(vm, i)
+                if e > 0:
+                    i = e
+                    continue
+        i += 1
+    return false
+
+fn ret_nothing(vm: mut Vm, c: mut Cc):
+    if c.kind & F_DERIVED != 0:
+        derived_this(&vm, &c)
+    emit(vm, &c, OP_RETU, 0, 0, 0)
+
+fn derived_this(vm: mut Vm, c: mut Cc):          # an arrow may have called super()
+    if inner(c, K_SUPER):
+        r = load_name(&vm, &c, K_THIS, -1, false)
+        emit(vm, &c, OP_SETTHIS, r, 0, 0)
+        c.nreg -= 1
+
+fn fn_name_at(vm: Vm, start: int) int:           # the token that names the function declared at `start`
+    i = start
+    while not op_is(vm, i + 1, 40):
+        i += 1
+    return i
+
+fn emit_word(vm: Vm, c: mut Cc):                 # the second word of an instruction that has no key
+    c.code.push(0)
+    c.lines.push(c.i)
+
+fn hoist(vm: mut Vm, c: mut Cc, funcs: [int]):
+    keep = c.i
+    for i in funcs:
+        c.i = i
+        r = temp(&c)
+        j = i + 1
+        if kw_is(vm, i, K_ASYNC):
+            j += 1
+        if op_is(vm, j, 42):
+            j += 1
+        function_at(&vm, &c, r, false)
+        store_name(&vm, &c, val_at(vm, j), r)
+        c.nreg = r
+    c.i = keep
+
+# ---------------------------------------------------------------- statements
+
+fn semi(vm: Vm, c: mut Cc):
+    if op_is(vm, c.i, 59):
+        c.i += 1
+
+fn block_scope(vm: mut Vm, c: mut Cc, a: int, b: int) int:       # returns the scope to go back to
+    names: [int] = []
+    funcs: [int] = []
+    block_names(vm, a, b, &names, &funcs)
+    old = c.scope
+    if len(names) > 0:
+        c.scope = new_scope(&vm, c, old)
+        declare(&vm, &c, names)
+        make_cell(&vm, &c)
+        hoist(&vm, &c, funcs)
+    return old
+
+fn block(vm: mut Vm, c: mut Cc):                 # at "{"
+    end = mate(vm, c.i)
+    regs = c.nreg
+    old = block_scope(&vm, &c, c.i + 1, end)
+    c.i += 1
+    while c.i < end and not c.failed:
+        statement(&vm, &c)
+    c.i = max(c.i, end + 1)
+    c.scope = old
+    c.nreg = regs
+
+fn new_ctl(kind: int, labels: [int], reg: int) Ctl:
+    return Ctl(kind, labels, [], [], reg, [])
+
+fn statement(vm: mut Vm, c: mut Cc):
+    t = vm.toks[c.i]
+    k = t & 15
+    v = t >> 8
+    regs = c.nreg
+    if k == T_OP:
+        if v == 123:
+            block(&vm, &c)
+            return
+        if v == 59:
+            c.i += 1
+            return
+    if k == T_NAME and v <= K_ASYNC:
+        match v:
+            K_VAR | K_CONST:
+                c.i += 1
+                declaration(&vm, &c, v)
+                semi(vm, &c)
+                c.nreg = regs
+                return
+            K_LET:
+                if kind_at(vm, c.i + 1) == T_NAME or op_is(vm, c.i + 1, 91) or op_is(vm, c.i + 1, 123):
+                    c.i += 1
+                    declaration(&vm, &c, v)
+                    semi(vm, &c)
+                    c.nreg = regs
+                    return
+            K_FUNCTION:
+                c.i = skip_fn(vm, c.i)           # (made when the block began)
+                return
+            K_ASYNC:
+                if kw_is(vm, c.i + 1, K_FUNCTION) and not nl_at(vm, c.i + 1):
+                    c.i = skip_fn(vm, c.i + 1)
+                    return
+            K_CLASS:
+                name = val_at(vm, c.i + 1)
+                r = class_at(&vm, &c, -1)
+                store_name(&vm, &c, name, r)
+                c.nreg = regs
+                return
+            K_WITH:
+                c.i += 2
+                x = comma(&vm, &c, -1)
+                c.i += 1
+                name = atom(&vm, f"%with{c.i}")
+                vm.withs[name] = true
+                old = c.scope
+                y = temp(&c)
+                emit(vm, &c, OP_WITH, y, x, 2)
+                emit_word(vm, &c)
+                c.scope = new_scope(&vm, c, old)
+                add_here(&vm, &c, name, -1, len(c.nested) > 0)
+                make_cell(&vm, &c)
+                store_name(&vm, &c, name, y)
+                statement(&vm, &c)
+                c.scope = old
+                c.nreg = regs
+                return
+            K_IF:
+                c.i += 2
+                j: [int] = []
+                from_ = c.i
+                branch(&vm, &c, from_, mate(vm, c.i - 1), false, &j)
+                c.i += 1
+                statement(&vm, &c)
+                if kw_is(vm, c.i, K_ELSE):
+                    c.i += 1
+                    e = jump(vm, &c, OP_JMP, 0)
+                    land_all(&c, j)
+                    statement(&vm, &c)
+                    land(&c, e)
+                else:
+                    land_all(&c, j)
+                return
+            K_RETURN:
+                c.i += 1
+                r = temp(&c)
+                if nl_at(vm, c.i) or op_is(vm, c.i, 59) or op_is(vm, c.i, 125) or kind_at(vm, c.i) == T_EOF:
+                    emit(vm, &c, OP_LOADV, r, 0, 0)
+                else:
+                    r = comma(&vm, &c, r)
+                semi(vm, &c)
+                leave(&vm, &c, len(c.ctl) - 1, Leave(2, -1), r)
+                c.nreg = regs
+                return
+            K_FOR:
+                for_statement(&vm, &c)
+                c.nreg = regs
+                return
+            K_WHILE:
+                c.i += 2
+                begin(&c, 0)
+                top = len(c.code)
+                c.label = top
+                j: [int] = []
+                from_ = c.i
+                branch(&vm, &c, from_, mate(vm, c.i - 1), false, &j)
+                c.i += 1
+                statement(&vm, &c)
+                x = c.ctl.pop()
+                for p in x.conts:
+                    c.code[p] = (c.code[p] & 0xFFFFFFFFFF) | ((top - p - 1) << 40)
+                jump_to(vm, &c, OP_JMP, 0, top)
+                land_all(&c, j)
+                land_all(&c, x.breaks)
+                return
+            K_DO:
+                c.i += 1
+                begin(&c, 0)
+                top = len(c.code)
+                c.label = top
+                statement(&vm, &c)
+                x = c.ctl.pop()
+                land_all(&c, x.conts)
+                c.i += 2                         # while (
+                j: [int] = []
+                from_ = c.i
+                branch(&vm, &c, from_, mate(vm, c.i - 1), true, &j)
+                c.i += 1
+                semi(vm, &c)
+                for p in j:
+                    c.code[p] = (c.code[p] & 0xFFFFFFFFFF) | ((top - p - 1) << 40)
+                land_all(&c, x.breaks)
+                c.nreg = regs
+                return
+            K_BREAK | K_CONTINUE:
+                c.i += 1
+                label = 0
+                if kind_at(vm, c.i) == T_NAME and not nl_at(vm, c.i):
+                    label = val_at(vm, c.i)
+                    c.i += 1
+                semi(vm, &c)
+                to = len(c.ctl) - 1
+                while to >= 0:
+                    kd = c.ctl[to].kind
+                    if label != 0:
+                        if label in c.ctl[to].labels:
+                            break
+                    elif kd == 0 or (kd == 1 and v == K_BREAK):
+                        break
+                    to -= 1
+                if to < 0:
+                    fail_at(&vm, &c, "nothing to break out of")
+                    return
+                leave(&vm, &c, len(c.ctl) - 1, Leave(0 if v == K_BREAK else 1, to), 0)
+                return
+            K_THROW:
+                c.i += 1
+                r = comma(&vm, &c, -1)
+                semi(vm, &c)
+                emit(vm, &c, OP_THROW, r, 0, 0)
+                c.nreg = regs
+                return
+            K_TRY:
+                try_statement(&vm, &c)
+                c.nreg = regs
+                return
+            K_SWITCH:
+                switch_statement(&vm, &c)
+                c.nreg = regs
+                return
+            K_DEBUGGER:
+                c.i += 1
+                semi(vm, &c)
+                return
+            K_IMPORT:
+                if not op_is(vm, c.i + 1, 40) and not op_is(vm, c.i + 1, 46):
+                    fail_at(&vm, &c, "an import in a script")
+                    return
+            _:
+                pass
+    if k == T_NAME and op_is(vm, c.i + 1, 58):
+        labels = c.labels
+        labels.push(v)
+        c.labels = labels
+        c.i += 2
+        if kw_is(vm, c.i, K_FOR) or kw_is(vm, c.i, K_WHILE) or kw_is(vm, c.i, K_DO) or (kind_at(vm, c.i) == T_NAME and op_is(vm, c.i + 1, 58)):
+            statement(&vm, &c)
+            return
+        begin(&c, 2)
+        statement(&vm, &c)
+        x = c.ctl.pop()
+        land_all(&c, x.breaks)
+        return
+    if c.result >= 0:
+        to = c.result
+        r = comma(&vm, &c, to)
+        if r != to:
+            emit(vm, &c, OP_MOV, to, r, 0)
+    else:
+        void(&vm, &c)
+    semi(vm, &c)
+    c.nreg = regs
+
+fn begin(c: mut Cc, kind: int):
+    c.ctl.push(new_ctl(kind, c.labels, 0))
+    c.labels = []
+
+fn void(vm: mut Vm, c: mut Cc):                  # an expression whose value nobody wants
+    if kind_at(vm, c.i) == T_NAME and (op_is(vm, c.i + 1, O_INC) or op_is(vm, c.i + 1, O_DEC)):
+        e = vm.toks[c.i + 2]
+        if e & 15 == T_OP and (e >> 8 == 59 or e >> 8 == 41):
+            k, a, b = lookup(vm, c, val_at(vm, c.i))
+            if k == 0:
+                emit(vm, &c, OP_INC if op_is(vm, c.i + 1, O_INC) else OP_DEC, a, a, 0)
+                c.i += 2
+                return
+    while not c.failed:
+        from_ = c.i
+        discard(&vm, &c, from_, expr_end(vm, from_))
+        if not op_is(vm, c.i, 44):
+            return
+        c.i += 1
+
+# What a comma-free expression is at its top: 1 a ? b : c, 2 a || b, 3 a && b, 0 anything else; and
+# where: the "?" and ":", or each operator.
+fn shape_of(vm: Vm, a: int, b: int) (int, [int]):
+    ors: [int] = []
+    ands: [int] = []
+    none: [int] = []
+    mixed = false
+    if kw_is(vm, a, K_YIELD):
+        return 0, none
+    i = a
+    while i < b:
+        t = vm.toks[i]
+        k = t & 15
+        v = t >> 8
+        if k == T_OP:
+            if v == 40 or v == 91 or v == 123:
+                i = mate(vm, i) + 1
+                continue
+            if v == 61 or v >= O_SET or v == O_ARROW:
+                return 0, none
+            if v == O_OR:
+                ors.push(i)
+            elif v == O_AND:
+                ands.push(i)
+            elif v == O_NULLISH:
+                mixed = true
+            elif v == 63:
+                q = i
+                asks = 0
+                i += 1
+                while i < b:
+                    t = vm.toks[i]
+                    if t & 15 == T_OP:
+                        v = t >> 8
+                        if v == 40 or v == 91 or v == 123:
+                            i = mate(vm, i) + 1
+                            continue
+                        if v == 63:
+                            asks += 1
+                        elif v == 58:
+                            if asks == 0:
+                                return 1, [q, i]
+                            asks -= 1
+                    elif t & 15 == T_HEAD:
+                        while kind_at(vm, i) == T_HEAD:
+                            i = mate(vm, i)
+                    i += 1
+                return 0, none
+        elif k == T_HEAD:
+            while kind_at(vm, i) == T_HEAD:
+                i = mate(vm, i)
+        i += 1
+    if mixed:
+        return 0, none
+    if len(ors) > 0:
+        return 2, ors
+    if len(ands) > 0:
+        return 3, ands
+    return 0, none
+
+fn discard(vm: mut Vm, c: mut Cc, a: int, b: int):       # tokens a to b, their value unused
+    regs = c.nreg
+    kind, at = shape_of(vm, a, b)
+    skip: [int] = []
+    if kind == 1:
+        branch(&vm, &c, a, at[0], false, &skip)
+        discard(&vm, &c, at[0] + 1, at[1])
+        e = jump(vm, &c, OP_JMP, 0)
+        land_all(&c, skip)
+        discard(&vm, &c, at[1] + 1, b)
+        land(&c, e)
+    elif kind != 0:
+        last = at[len(at) - 1]
+        branch(&vm, &c, a, last, kind == 2, &skip)
+        discard(&vm, &c, last + 1, b)
+        land_all(&c, skip)
+    elif op_is(vm, a, 40) and mate(vm, a) == b - 1 and not op_is(vm, b, O_ARROW):
+        i = a + 1
+        while not c.failed:
+            e = expr_end(vm, i)
+            discard(&vm, &c, i, e)
+            i = e + 1
+            if not op_is(vm, e, 44):
+                break
+        c.i = b
+    else:
+        c.i = a
+        expr(&vm, &c, -1)
+        c.nreg = regs
+        if c.i != b:
+            fail_at(&vm, &c, "unexpected token")
+
+# Tokens a to b as a condition: jumps (added to `out`) when it is `want`, else goes on.
+fn branch(vm: mut Vm, c: mut Cc, a: int, b: int, want: bool, out: mut [int]):
+    regs = c.nreg
+    e = expr_end(vm, a)
+    i = a
+    while e < b and op_is(vm, e, 44) and not c.failed:
+        discard(&vm, &c, i, e)
+        i = e + 1
+        e = expr_end(vm, i)
+    kind, at = shape_of(vm, i, b)
+    if kind == 2 or kind == 3:
+        skip: [int] = []
+        all = want == (kind == 2)                # each part may decide it
+        for k in 0..len(at) + 1:
+            x = i if k == 0 else at[k - 1] + 1
+            y = b if k == len(at) else at[k]
+            if all or k == len(at):
+                branch(&vm, &c, x, y, want, &out)
+            else:
+                branch(&vm, &c, x, y, not want, &skip)
+        land_all(&c, skip)
+        c.i = b
+        return
+    if kind == 0 and op_is(vm, i, 40) and mate(vm, i) == b - 1:
+        branch(&vm, &c, i + 1, b - 1, want, &out)
+        c.i = b
+        return
+    if kind == 0 and op_is(vm, i, 33):           # !x, with nothing after x
+        j = i + 1
+        while op_is(vm, j, 33):
+            j += 1
+        k = j
+        alone = kind_at(vm, j) != T_HEAD and kind_at(vm, j) != T_TPL
+        while k < b and alone:
+            if kind_at(vm, k) == T_OP:
+                v = val_at(vm, k)
+                if v == 40 or v == 91:
+                    k = mate(vm, k) + 1
+                    continue
+                if v != 46 and v != O_QDOT:
+                    alone = false
+            elif kind_at(vm, k) == T_HEAD or kind_at(vm, k) == T_TPL or ((kw_is(vm, k, K_IN) or kw_is(vm, k, K_INSTANCEOF)) and not after_dot(vm, k)):
+                alone = false
+            k += 1
+        if alone:
+            branch(&vm, &c, j, b, want == ((j - i) % 2 == 0), &out)
+            c.i = b
+            return
+    c.i = i
+    r = 0
+    if op_is(vm, b, 63):
+        r = binary(&vm, &c, -1, 0)
+    elif op_is(vm, b, O_AND) or op_is(vm, b, O_OR):
+        r = binary(&vm, &c, -1, 3)
+    else:
+        r = expr(&vm, &c, -1)
+    if c.i != b:
+        fail_at(&vm, &c, "unexpected token")
+    out.push(jump_if(vm, &c, r, want))
+    c.nreg = regs
+
+# A jump taken when r is truthy (or falsy); r isn't needed after it. Folds in the comparison that made r.
+fn jump_if(vm: Vm, c: mut Cc, r0: int, want0: bool) int:
+    r = r0
+    want = want0
+    if c.last >= 0 and c.label <= c.last and not is_var(c, r) and r != NOREG:
+        w = c.code[c.last]
+        op = w & 0xFF
+        if (w >> 8) & 0xFFFF == r and c.last == len(c.code) - 1:
+            x = (w >> 24) & 0xFFFF
+            y = w >> 40
+            code = 0
+            to = 0
+            if op == OP_NOT:
+                r = x
+                want = not want
+                code = OP_JT if want else OP_JF
+            elif op == OP_SEQ or op == OP_SNE:
+                r = x
+                to = y
+                code = OP_JSEQ if want == (op == OP_SEQ) else OP_JSNE
+            elif (op == OP_SEQC or op == OP_SNEC) and y < 65536:
+                r = x
+                to = y
+                code = OP_JSEQC if want == (op == OP_SEQC) else OP_JSNEC
+            elif op == OP_ISNULL:
+                r = x
+                code = OP_JNULL if want == (y == 0) else OP_JNNULL
+            if code > 0:
+                c.code.pop()
+                c.lines.pop()
+                c.last = -1
+                emit(vm, &c, code, r, to, 0)
+                return len(c.code) - 1
+    return jump(vm, &c, OP_JT if want else OP_JF, r)
+
+# Leaves everything open above `target`: handlers end, iterators close, `finally` blocks run.
+fn leave(vm: mut Vm, c: mut Cc, from_: int, how: Leave, r: int):
+    j = from_
+    while j > how.target:
+        k = c.ctl[j].kind
+        if k == 3:
+            emit(vm, &c, OP_ENDTRY, 0, 0, 0)
+        elif k == 4:
+            it = c.ctl[j].reg
+            emit(vm, &c, OP_CLOSE, it, 0, 0)
+        elif k == 5:
+            n = len(c.ctl[j].outs) + 2
+            q = c.ctl[j].reg
+            c.ctl[j].outs.push(how)
+            if how.kind == 2:
+                emit(vm, &c, OP_MOV, q + 1, r, 0)
+            emit(vm, &c, OP_LOADI, q, 0, n)
+            p = jump(vm, &c, OP_JMP, 0)
+            c.ctl[j].breaks.push(p)
+            return
+        j -= 1
+    if how.kind == 2:
+        if c.kind & F_DERIVED != 0:
+            derived_this(&vm, &c)
+        emit(vm, &c, OP_RET, r, 0, 0)
+        return
+    p = jump(vm, &c, OP_JMP, 0)
+    if how.kind == 0:
+        c.ctl[how.target].breaks.push(p)
+    else:
+        c.ctl[how.target].conts.push(p)
+
+fn declaration(vm: mut Vm, c: mut Cc, kw: int):          # after the keyword
+    while not c.failed:
+        regs = c.nreg
+        if kind_at(vm, c.i) == T_NAME:
+            name = val_at(vm, c.i)
+            c.i += 1
+            if op_is(vm, c.i, 61):
+                c.i += 1
+                r = assign_named(&vm, &c, -1, name)
+                store_name(&vm, &c, name, r)
+            elif kw != K_VAR:
+                r = temp(&c)
+                emit(vm, &c, OP_LOADV, r, 0, 0)
+                store_name(&vm, &c, name, r)
+        else:
+            p = c.i
+            c.i = mate(vm, p) + 1
+            need(&vm, &c, 61)
+            r = expr(&vm, &c, -1)
+            end = c.i
+            c.i = p
+            bind(&vm, &c, r)
+            c.i = end
+        c.nreg = regs
+        if not op_is(vm, c.i, 44):
+            return
+        c.i += 1
+
+# An expression that names the function in it: x = () => 1
+fn assign_named(vm: mut Vm, c: mut Cc, dst: int, name: int) int:
+    n = len(vm.fns)
+    k = c.i
+    while op_is(vm, k, 40) and not is_arrow(vm, k):
+        k += 1
+    deep = k - c.i
+    naked = kw_is(vm, k, K_FUNCTION) or kw_is(vm, k, K_CLASS) or is_arrow(vm, k) or kw_is(vm, k, K_ASYNC)
+    end = skip_fn(vm, k) if kw_is(vm, k, K_CLASS) else 0
+    r = expr(&vm, &c, dst)
+    if naked and name > 0 and len(vm.fns) > n and vm.fns[n].name == 0 and (vm.fns[n].finish if end == 0 else end) == c.i - deep:
+        vm.fns[n].name = name if atom_text(&vm, name) != "%default" else K_DEFAULT
+    return r
+
+fn await_next(vm: Vm, c: mut Cc, it: int, x: int) int:       # x = the next value; returns the jump for the end
+    emit(vm, &c, OP_ANEXT, it, x, 0)
+    emit(vm, &c, OP_YIELD, x, x, 1)
+    p = jump(vm, &c, OP_ADONE, it)
+    c.code[p] |= x << 24
+    return p
+
+fn for_statement(vm: mut Vm, c: mut Cc):
+    c.i += 1
+    waits = kw_is(vm, c.i, K_AWAIT)
+    if waits:
+        c.i += 1
+    close = mate(vm, c.i)
+    c.i += 1
+    old = c.scope
+    start = c.i
+    kw = val_at(vm, c.i) if kind_at(vm, c.i) == T_NAME else 0
+    if kw == K_LET and kind_at(vm, c.i + 1) != T_NAME and not op_is(vm, c.i + 1, 91) and not op_is(vm, c.i + 1, 123):
+        kw = 0
+    decl = kw == K_VAR or kw == K_LET or kw == K_CONST
+    # for (x of xs), for (x in o)
+    j = c.i + 1 if decl else c.i
+    if op_is(vm, j, 91) or op_is(vm, j, 123):
+        j = mate(vm, j) + 1
+    else:
+        j += 1
+        while not decl and (op_is(vm, j, 46) or op_is(vm, j, 91)):
+            j = mate(vm, j) + 1 if op_is(vm, j, 91) else j + 2
+    names: [int] = []
+    if kind_at(vm, j) == T_NAME and (val_at(vm, j) == K_OF or val_at(vm, j) == K_IN) and j < close:
+        of_ = val_at(vm, j) == K_OF
+        c.i = j + 1
+        it = temp(&c)
+        temp(&c)
+        r = expr(&vm, &c, -1) if of_ else comma(&vm, &c, -1)
+        if of_:
+            emit(vm, &c, OP_ITER, it, r, 1 if waits else 0)
+        else:
+            emit(vm, &c, OP_KEYS, it, r, 0)
+        c.nreg = it + 2
+        c.ctl.push(new_ctl(4, [], it))
+        if len(c.labels) > 0 or true:
+            begin(&c, 0)
+        top = len(c.code)
+        c.label = top
+        if decl and kw != K_VAR:
+            pattern_names(vm, start + 1, &names)
+            c.scope = new_scope(&vm, c, old)
+            declare(&vm, &c, names)
+            make_cell(&vm, &c)
+        x = temp(&c)
+        done = 0
+        if waits:
+            done = await_next(vm, &c, it, x)
+        else:
+            emit(vm, &c, OP_NEXTJ, it, x, 0)
+            done = len(c.code) - 1
+        c.i = start + 1 if decl else start
+        bind(&vm, &c, x)
+        c.i = close + 1
+        statement(&vm, &c)
+        l = c.ctl.pop()
+        c.ctl.pop()
+        for p in l.conts:
+            c.code[p] = (c.code[p] & 0xFFFFFFFFFF) | ((top - p - 1) << 40)
+        jump_to(vm, &c, OP_JMP, 0, top)
+        if len(l.breaks) > 0:
+            land_all(&c, l.breaks)
+            emit(vm, &c, OP_CLOSE, it, 0, 0)
+        land(&c, done)
+        c.scope = old
+        return
+    if decl:
+        c.i += 1
+        if kw != K_VAR:
+            declared(vm, c.i, &names)
+            c.scope = new_scope(&vm, c, old)
+            declare(&vm, &c, names)
+            make_cell(&vm, &c)
+        declaration(&vm, &c, kw)
+    elif not op_is(vm, c.i, 59):
+        r = c.nreg
+        comma(&vm, &c, -1)
+        c.nreg = r
+    need(&vm, &c, 59)
+    regs = c.nreg
+    begin(&c, 0)
+    top = len(c.code)
+    c.label = top
+    out: [int] = []
+    if not op_is(vm, c.i, 59):
+        e = expr_end(vm, c.i)
+        while op_is(vm, e, 44):
+            e = expr_end(vm, e + 1)
+        from_ = c.i
+        branch(&vm, &c, from_, e, false, &out)
+        c.nreg = regs
+    need(&vm, &c, 59)
+    step = c.i
+    c.i = close + 1
+    statement(&vm, &c)
+    end = c.i
+    x = c.ctl.pop()
+    land_all(&c, x.conts)
+    if vm.scopes[c.scope].env and c.scope != old:
+        emit(vm, &c, OP_ENVCOPY, vm.scopes[c.scope].cell, 0, vm.scopes[c.scope].count)
+    if step != close:
+        c.i = step
+        void(&vm, &c)
+        c.nreg = regs
+        while op_is(vm, c.i, 44):
+            c.i += 1
+            void(&vm, &c)
+            c.nreg = regs
+    c.i = end
+    jump_to(vm, &c, OP_JMP, 0, top)
+    land_all(&c, out)
+    land_all(&c, x.breaks)
+    c.scope = old
+
+fn switch_statement(vm: mut Vm, c: mut Cc):
+    c.i += 2
+    x = temp(&c)
+    r = comma(&vm, &c, x)
+    need(&vm, &c, 41)
+    end = mate(vm, c.i)
+    old = block_scope(&vm, &c, c.i + 1, end)
+    c.i += 1
+    first = c.i
+    begin(&c, 1)
+    regs = c.nreg
+    # the tests, then the bodies
+    jumps: [int] = []
+    bodies: [int] = []
+    dflt = -1
+    i = first
+    texts = 0                                    # cases that are text; -1: one isn't
+    while i < end:
+        if kw_is(vm, i, K_CASE) and texts >= 0:
+            texts = texts + 1 if kind_at(vm, i + 1) == T_TEXT and op_is(vm, i + 2, 58) else -1
+            i += 3
+        else:
+            i = next_case(vm, i + 1 if kw_is(vm, i, K_DEFAULT) or kw_is(vm, i, K_CASE) else i, end)
+    table = -1
+    if texts > 3:
+        size = 8
+        while size < texts * 2:
+            size *= 2
+        table = len(vm.cases)
+        vm.cases.push(size - 1)
+        for z in 0..size * 2:
+            vm.cases.push(0)
+        emit(vm, &c, OP_SWITCH, x, 0, table)
+    base = len(c.code)
+    i = first
+    while i < end:
+        if kw_is(vm, i, K_CASE) and table >= 0:
+            bodies.push(i + 3)
+            jumps.push(case_slot(&vm, table, val_at(vm, i + 1)))
+            i += 3
+        elif kw_is(vm, i, K_CASE) and (kind_at(vm, i + 1) == T_TEXT or kind_at(vm, i + 1) == T_NUM) and op_is(vm, i + 2, 58) and case_const(&vm, i + 1) >= 0:
+            c.i = i + 1
+            k = case_const(&vm, i + 1)
+            emit(vm, &c, OP_JSEQC, x, k, 0)
+            jumps.push(len(c.code) - 1)
+            i += 3
+            bodies.push(i)
+        elif kw_is(vm, i, K_CASE):
+            c.i = i + 1
+            t = temp(&c)
+            y = comma(&vm, &c, -1)
+            if c.last >= 0 and c.label <= c.last and c.code[c.last] & 0xFF == OP_LOADI and (c.code[c.last] >> 8) & 0xFFFF == y:
+                n = c.code[c.last] >> 40
+                c.code.pop()
+                c.lines.pop()
+                emit(vm, &c, OP_SEQ + OP_KNUM, t, x, n)
+            else:
+                emit(vm, &c, OP_SEQ, t, x, y)
+            jumps.push(jump(vm, &c, OP_JT, t))
+            c.nreg = regs
+            i = c.i + 1
+            bodies.push(i)
+        elif kw_is(vm, i, K_DEFAULT):
+            dflt = len(bodies)
+            i += 2
+            bodies.push(i)
+            jumps.push(-1)
+        else:
+            i = next_case(vm, i, end)
+    out = jump(vm, &c, OP_JMP, 0)
+    for k in 0..len(bodies):
+        if k == dflt:
+            land(&c, out)
+        elif table >= 0:
+            if jumps[k] > 0:
+                vm.cases[jumps[k]] = len(c.code) - base
+            c.label = len(c.code)
+        else:
+            land(&c, jumps[k])
+        c.i = bodies[k]
+        while c.i < end and not kw_is(vm, c.i, K_CASE) and not (kw_is(vm, c.i, K_DEFAULT) and op_is(vm, c.i + 1, 58)) and not c.failed:
+            statement(&vm, &c)
+    if dflt < 0:
+        land(&c, out)
+    l = c.ctl.pop()
+    land_all(&c, l.breaks)
+    c.scope = old
+    c.i = max(c.i, end + 1)
+
+fn case_const(vm: mut Vm, i: int) int:           # the constant a case tests, when it fits an instruction
+    k = 0
+    if kind_at(vm, i) == T_TEXT:
+        k = const_atom(&vm, val_at(vm, i))
+    else:
+        x = vm.nums[val_at(vm, i)]
+        if x != float(int(x)) or x > 1000000000.0:
+            return -1
+        k = const_value(&vm, small(int(x)))
+    return k if k < 65536 else -1
+
+fn case_slot(vm: mut Vm, table: int, key: int) int:      # where to keep the place of key's case; 0: an earlier one has it
+    mask = vm.cases[table]
+    k = (key * 0x9E3779B1 >> 12) & mask
+    while vm.cases[table + 1 + k * 2] != 0:
+        if vm.cases[table + 1 + k * 2] == key + 1:
+            return 0
+        k = (k + 1) & mask
+    vm.cases[table + 1 + k * 2] = key + 1
+    return table + 2 + k * 2
+
+fn next_case(vm: Vm, start: int, end: int) int:
+    i = start
+    while i < end:
+        t = vm.toks[i]
+        if t & 15 == T_NAME and not after_dot(vm, i):
+            if t >> 8 == K_CASE and not op_is(vm, i + 1, 58):
+                return i
+            if t >> 8 == K_DEFAULT and op_is(vm, i + 1, 58):
+                return i
+        elif t & 15 == T_OP and (t >> 8 == 40 or t >> 8 == 91 or t >> 8 == 123):
+            i = mate(vm, i)
+        i += 1
+    return end
+
+fn try_statement(vm: mut Vm, c: mut Cc):
+    c.i += 1
+    body_end = mate(vm, c.i)
+    has_catch = kw_is(vm, body_end + 1, K_CATCH)
+    fin = body_end + 1
+    if has_catch:
+        q = body_end + 2
+        if op_is(vm, q, 40):
+            q = mate(vm, q) + 1
+        fin = mate(vm, q) + 1
+    has_fin = kw_is(vm, fin, K_FINALLY)
+    how = temp(&c)                               # why the finally block runs; what was thrown or returned
+    val = temp(&c)
+    outer = -1
+    if has_fin:
+        c.ctl.push(new_ctl(5, [], how))
+        outer = jump(vm, &c, OP_TRY, val)
+        c.code[outer] |= 1 << 24                 # (a generator told to return stops here too)
+        c.ctl.push(new_ctl(3, [], 0))
+    if has_catch:
+        e = temp(&c)
+        h = jump(vm, &c, OP_TRY, e)
+        c.ctl.push(new_ctl(3, [], 0))
+        block(&vm, &c)
+        c.ctl.pop()
+        emit(vm, &c, OP_ENDTRY, 0, 0, 0)
+        over = jump(vm, &c, OP_JMP, 0)
+        land(&c, h)
+        c.i += 1                                 # catch
+        old = c.scope
+        regs = c.nreg
+        if op_is(vm, c.i, 40):
+            names: [int] = []
+            pattern_names(vm, c.i + 1, &names)
+            c.scope = new_scope(&vm, c, old)
+            declare(&vm, &c, names)
+            make_cell(&vm, &c)
+            end = mate(vm, c.i) + 1
+            c.i += 1
+            bind(&vm, &c, e)
+            c.i = end
+        block(&vm, &c)
+        c.scope = old
+        c.nreg = regs
+        land(&c, over)
+    else:
+        block(&vm, &c)
+    if has_fin:
+        c.ctl.pop()
+        emit(vm, &c, OP_ENDTRY, 0, 0, 0)
+        emit(vm, &c, OP_LOADI, how, 0, 0)
+        over = jump(vm, &c, OP_JMP, 0)
+        land(&c, outer)
+        emit(vm, &c, OP_LOADI, how, 0, 1)
+        land(&c, over)
+        x = c.ctl.pop()
+        land_all(&c, x.breaks)
+        c.i = fin + 1
+        block(&vm, &c)
+        j = len(c.code)
+        emit(vm, &c, OP_JNEI, how, 1, 1)
+        emit(vm, &c, OP_THROW, val, 0, 0)
+        c.label = len(c.code)
+        for n in 0..len(x.outs):
+            j = len(c.code)
+            emit(vm, &c, OP_JNEI, how, n + 2, 0)
+            leave(&vm, &c, len(c.ctl) - 1, x.outs[n], val)
+            land(&c, j)
+
+# ---------------------------------------------------------------- patterns
+
+# Gives register r's value to the name, member or pattern at c.i.
+fn bind(vm: mut Vm, c: mut Cc, r: int):
+    if op_is(vm, c.i, 91):
+        end = mate(vm, c.i)
+        c.i += 1
+        it = temp(&c)
+        temp(&c)
+        emit(vm, &c, OP_ITER, it, r, 0)
+        while c.i < end and not c.failed:
+            regs = c.nreg
+            x = temp(&c)
+            if op_is(vm, c.i, 44):
+                emit(vm, &c, OP_NEXTV, it, x, 0)
+                c.i += 1
+                c.nreg = regs
+                continue
+            if op_is(vm, c.i, O_DOTS):
+                c.i += 1
+                emit(vm, &c, OP_REST, it, x, 0)
+                bind(&vm, &c, x)
+            else:
+                emit(vm, &c, OP_NEXTV, it, x, 0)
+                bind_default(&vm, &c, x)
+            c.nreg = regs
+            if op_is(vm, c.i, 44):
+                c.i += 1
+        emit(vm, &c, OP_CLOSE, it, 0, 0)
+        c.i = end + 1
+        return
+    if op_is(vm, c.i, 123):
+        end = mate(vm, c.i)
+        c.i += 1
+        keep = c.nreg
+        rest = false
+        i = c.i
+        while i < end:                           # with ...rest, the keys taken are kept
+            if op_is(vm, i, O_DOTS):
+                rest = true
+            i = mate(vm, i) + 1 if op_is(vm, i, 123) or op_is(vm, i, 91) or op_is(vm, i, 40) else i + 1
+        keys: [int] = []
+        if c.i == end:
+            t = temp(&c)
+            emit_key(&vm, &c, OP_GET, t, r, 0, K_LENGTH)     # ({} = null throws)
+        while c.i < end and not c.failed:
+            regs = c.nreg
+            if op_is(vm, c.i, O_DOTS):
+                c.i += 1
+                x = temp(&c)
+                for k in keys:
+                    y = temp(&c)
+                    emit(vm, &c, OP_MOV, y, k, 0)
+                emit(vm, &c, OP_OBJREST, x, r, len(keys))
+                bind(&vm, &c, x)
+                break
+            t = vm.toks[c.i]
+            x = temp(&c)
+            if op_is(vm, c.i, 91):
+                c.i += 1
+                y = temp(&c)
+                expr(&vm, &c, y)
+                need(&vm, &c, 93)
+                emit(vm, &c, OP_GETX, x, r, y)
+                c.i += 1
+                if rest:
+                    keys.push(y)
+            else:
+                name = key_atom(&vm, c, c.i)
+                emit_key(&vm, &c, OP_GET, x, r, 0, name)
+                if rest:
+                    y = temp(&c)
+                    load_atom(&vm, &c, y, name)
+                    keys.push(y)
+                if op_is(vm, c.i + 1, 58):
+                    c.i += 2
+            bind_default(&vm, &c, x)
+            if not rest:
+                c.nreg = regs
+            if op_is(vm, c.i, 44):
+                c.i += 1
+        c.i = end + 1
+        c.nreg = keep
+        return
+    if kind_at(vm, c.i) == T_NAME and not (op_is(vm, c.i + 1, 46) or op_is(vm, c.i + 1, 91) or op_is(vm, c.i + 1, 40)):
+        name = val_at(vm, c.i)
+        c.i += 1
+        k, a, b = lookup(vm, c, name)
+        if k == 0:
+            emit(vm, &c, OP_MOV, a, r, 0)
+        else:
+            store_name(&vm, &c, name, r)
+        return
+    regs = c.nreg
+    postfix(&vm, &c, -1, true)
+    store_ref(&vm, &c, r)
+    c.nreg = regs
+
+fn bind_default(vm: mut Vm, c: mut Cc, x: int):  # target [= default]
+    at = c.i
+    end = mate(vm, at) + 1 if op_is(vm, at, 91) or op_is(vm, at, 123) else at + 1
+    while op_is(vm, end, 46) or op_is(vm, end, 91) or op_is(vm, end, 40):
+        end = end + 2 if op_is(vm, end, 46) else mate(vm, end) + 1
+    if op_is(vm, end, 61):
+        j = jump(vm, &c, OP_JDEF, x)
+        c.i = end + 1
+        t = temp(&c)
+        assign_named(&vm, &c, t, val_at(vm, at) if kind_at(vm, at) == T_NAME else 0)
+        emit(vm, &c, OP_MOV, x, t, 0)
+        c.nreg = t
+        land(&c, j)
+        end = c.i
+    c.i = at
+    bind(&vm, &c, x)
+    c.i = end
+
+fn key_atom(vm: mut Vm, c: Cc, i: int) int:      # a property's name as written
+    k = kind_at(vm, i)
+    if k == T_PRIV:
+        return private(vm, c, val_at(vm, i))
+    if k == T_NUM:
+        s = num_text(vm.nums[val_at(vm, i)])
+        return atom(&vm, s)
+    return val_at(vm, i)
+
+fn store_ref(vm: mut Vm, c: mut Cc, r: int):     # to the member postfix() stopped at
+    o = c.r_obj
+    key = c.r_key
+    if c.r_kind == R_PROP:
+        emit_key(&vm, &c, OP_SETP, r, o, 0, key)
+    elif c.r_kind == R_ITEM:
+        emit(vm, &c, OP_SETX, r, o, key)
+    else:
+        fail_at(&vm, &c, "can't assign to this")
+    c.r_kind = R_NONE
+
+fn load_ref(vm: mut Vm, c: mut Cc, dst: int):
+    o = c.r_obj
+    key = c.r_key
+    if c.r_kind == R_PROP:
+        emit_key(&vm, &c, OP_GET, dst, o, 0, key)
+    else:
+        emit(vm, &c, OP_GETX, dst, o, key)
+
+# ---------------------------------------------------------------- expressions
+
+fn comma(vm: mut Vm, c: mut Cc, dst: int) int:
+    regs = c.nreg
+    r = expr(&vm, &c, dst)
+    while op_is(vm, c.i, 44) and not c.failed:
+        c.i += 1
+        c.nreg = regs
+        r = expr(&vm, &c, dst)
+    return r
+
+# An assignment expression, its value in register dst (-1: wherever; the register is returned).
+# dst is a fresh temporary: nothing else reads it before the expression is done.
+fn expr(vm: mut Vm, c: mut Cc, dst: int) int:
+    if c.failed:
+        return max(dst, 0)
+    t = vm.toks[c.i]
+    if t & 15 == T_NAME:
+        n = vm.toks[c.i + 1]
+        v = t >> 8
+        if n & 15 == T_OP:
+            op = n >> 8
+            if op == 61 and (v > K_WITH):
+                c.i += 2
+                r = assign_named(&vm, &c, dst, v)
+                fresh = r >= c.nreg - 1 and dst < 0
+                k, a, b = lookup(vm, c, v)
+                if k == 0 and not fresh:         # (store_name would move the making of r to a)
+                    if a != r:
+                        emit(vm, &c, OP_MOV, a, r, 0)
+                    return r
+                store_name(&vm, &c, v, r)
+                return a if k == 0 else r
+            if op >= O_SET and v > K_WITH:
+                c.i += 2
+                return assign_op(&vm, &c, dst, op - O_SET, v)
+            if op == O_ARROW:
+                return arrow_at(&vm, &c, dst)
+        if v == K_ASYNC and is_arrow(vm, c.i):
+            return arrow_at(&vm, &c, dst)
+        if v == K_YIELD and vm.fns[c.fn_].kind & F_GEN != 0:
+            c.i += 1
+            r = into(&c, dst)
+            if op_is(vm, c.i, 42):
+                c.i += 1
+                b = temp(&c)
+                temp(&c)
+                temp(&c)
+                x = expr(&vm, &c, -1)
+                if vm.fns[c.fn_].kind & F_ASYNC != 0:
+                    emit(vm, &c, OP_YIELD, r, x, 3)      # (its driver, in prelude.js, goes through x)
+                    c.nreg = b if dst >= 0 else r + 1
+                    return r
+                emit(vm, &c, OP_YSTAR, b, x, 0)
+                emit(vm, &c, OP_YSTAR, b, NOREG, 0)
+                emit(vm, &c, OP_MOV, r, b, 0)
+                c.nreg = b if dst >= 0 else r + 1
+                return r
+            e = vm.toks[c.i]
+            if e & NL != 0 or (e & 15 == T_OP and (e >> 8 == 41 or e >> 8 == 93 or e >> 8 == 125 or e >> 8 == 59 or e >> 8 == 44 or e >> 8 == 58)):
+                emit(vm, &c, OP_LOADV, r, 0, 0)
+                emit(vm, &c, OP_YIELD, r, r, 0)
+            else:
+                keep = c.nreg
+                x = expr(&vm, &c, -1)
+                emit(vm, &c, OP_YIELD, r, x, 0)
+                c.nreg = keep
+            return r
+    elif t & 15 == T_OP:
+        v = t >> 8
+        if v == 40 and op_is(vm, mate(vm, c.i) + 1, O_ARROW):
+            return arrow_at(&vm, &c, dst)
+        if v == 40 and mate(vm, c.i) == c.i + 2 and kind_at(vm, c.i + 1) == T_NAME and set_after(vm, c.i):
+            m = c.i + 2                          # (a) = c: the name moves to where the ")" is
+            if op_is(vm, m, 41):
+                vm.toks[m] = vm.toks[c.i + 1]
+            c.i = m
+            return expr(&vm, &c, dst)
+        if (v == 91 or v == 123) and op_is(vm, mate(vm, c.i) + 1, 61):
+            p = c.i
+            c.i = mate(vm, p) + 2
+            r = expr(&vm, &c, dst)
+            if dst < 0 and r < c.nreg - 1:
+                x = temp(&c)
+                emit(vm, &c, OP_MOV, x, r, 0)
+                r = x
+            end = c.i
+            keep = c.nreg
+            c.i = p
+            bind(&vm, &c, r)
+            c.i = end
+            c.nreg = keep
+            return r
+    regs = c.nreg
+    if t & 15 != T_TEXT and t & 15 != T_NUM and next_is_long(vm, c.i):
+        kind, at = shape_of(vm, c.i, expr_end(vm, c.i))
+        if kind == 1:                            # a ? b : c
+            no: [int] = []
+            from_ = c.i
+            branch(&vm, &c, from_, at[0], false, &no)
+            c.i = at[0] + 1
+            d = into(&c, dst)
+            keep = c.nreg
+            x = expr(&vm, &c, d)
+            if x != d:
+                emit(vm, &c, OP_MOV, d, x, 0)
+            e = jump(vm, &c, OP_JMP, 0)
+            c.nreg = keep
+            land_all(&c, no)
+            c.i = at[1] + 1
+            x = expr(&vm, &c, d)
+            if x != d:
+                emit(vm, &c, OP_MOV, d, x, 0)
+            c.nreg = keep
+            land(&c, e)
+            return d
+    r = binary(&vm, &c, dst, 0)
+    if c.r_kind != R_NONE:                       # a member, and an assignment to it
+        return assign_ref(&vm, &c, dst, regs)
+    if not op_is(vm, c.i, 63):
+        return r
+    # a ? b : c
+    j = jump(vm, &c, OP_JF, r)
+    c.i += 1
+    c.nreg = regs
+    d = into(&c, dst)
+    keep = c.nreg
+    expr(&vm, &c, d)
+    need(&vm, &c, 58)
+    e = jump(vm, &c, OP_JMP, 0)
+    land(&c, j)
+    c.nreg = keep
+    expr(&vm, &c, d)
+    land(&c, e)
+    c.nreg = keep
+    return d
+
+fn short_op(op: int) int:                        # the jump that skips the right side of && || ??, or -1
+    if op == O_AND:
+        return OP_JF
+    if op == O_OR:
+        return OP_JT
+    if op == O_NULLISH:
+        return OP_JNNULL
+    return -1
+
+fn assign_op(vm: mut Vm, c: mut Cc, dst: int, op: int, name: int) int:   # name op= value
+    r = into(&c, dst)
+    keep = c.nreg
+    j = short_op(op)
+    if j >= 0:
+        load_name(&vm, &c, name, r, false)
+        at = jump(vm, &c, j, r)
+        assign_named(&vm, &c, r, name)
+        k, a, b = lookup(vm, c, name)
+        if k == 0:
+            emit(vm, &c, OP_MOV, a, r, 0)
+        else:
+            store_name(&vm, &c, name, r)
+        land(&c, at)
+        c.nreg = keep
+        return r
+    a = load_name(&vm, &c, name, -1, false)
+    if a < keep and changes(vm, c.i, expr_end(vm, c.i)):
+        x = temp(&c)
+        emit(vm, &c, OP_MOV, x, a, 0)
+        a = x
+    b = expr(&vm, &c, -1)
+    emit(vm, &c, binop(op), r, a, b)
+    k, x, y = lookup(vm, c, name)
+    c.nreg = keep
+    if k == 0:
+        emit(vm, &c, OP_MOV, x, r, 0)
+    else:
+        store_name(&vm, &c, name, r)
+    return r
+
+fn assign_ref(vm: mut Vm, c: mut Cc, dst: int, regs: int) int:   # c.r_* op= value, at the operator
+    kind = c.r_kind
+    obj = c.r_obj
+    key = c.r_key
+    c.r_kind = R_NONE
+    op = val_at(vm, c.i)
+    c.i += 1
+    end = expr_end(vm, c.i)
+    if (obj < regs or (kind == R_ITEM and key < regs)) and changes(vm, c.i, end):
+        x = temp(&c)
+        emit(vm, &c, OP_MOV, x, obj, 0)
+        obj = x
+        if kind == R_ITEM:
+            y = temp(&c)
+            emit(vm, &c, OP_MOV, y, key, 0)
+            key = y
+    to = dst                                     # where the value is made: not over the object or key
+    if dst >= 0 and (obj == dst or (kind == R_ITEM and key == dst)):
+        to = -1
+    r = dst
+    if op == 61:
+        r = expr(&vm, &c, to)
+    else:
+        r = into(&c, to)
+        c.r_kind = kind
+        c.r_obj = obj
+        c.r_key = key
+        load_ref(&vm, &c, r)
+        c.r_kind = R_NONE
+        j = short_op(op - O_SET)
+        if j >= 0:
+            at = jump(vm, &c, j, r)
+            keep = c.nreg
+            expr(&vm, &c, r)
+            c.r_kind = kind
+            c.r_obj = obj
+            c.r_key = key
+            store_ref(&vm, &c, r)
+            c.nreg = keep
+            land(&c, at)
+            return placed(vm, &c, r, dst, regs)
+        x = expr(&vm, &c, -1)
+        emit(vm, &c, binop(op - O_SET), r, r, x)
+    c.r_kind = kind
+    c.r_obj = obj
+    c.r_key = key
+    store_ref(&vm, &c, r)
+    return placed(vm, &c, r, dst, regs)
+
+fn placed(vm: Vm, c: mut Cc, r: int, dst: int, regs: int) int:
+    if dst >= 0 and r != dst:
+        emit(vm, &c, OP_MOV, dst, r, 0)
+        return settle(vm, &c, dst, dst, regs)
+    return settle(vm, &c, r, dst, regs)
+
+fn settle(vm: Vm, c: mut Cc, r: int, dst: int, regs: int) int:   # frees the temporaries above the result
+    if dst >= 0:
+        c.nreg = max(regs, dst + 1) if regs <= dst else regs
+        return r
+    if r < regs:
+        c.nreg = regs
+        return r
+    if r != regs:
+        emit(vm, &c, OP_MOV, regs, r, 0)
+    c.nreg = regs + 1
+    c.maxreg = max(c.maxreg, c.nreg)
+    return regs
+
+fn binop(op: int) int:
+    match op:
+        43:
+            return OP_ADD
+        45:
+            return OP_SUB
+        42:
+            return OP_MUL
+        47:
+            return OP_DIV
+        37:
+            return OP_MOD
+        O_POW:
+            return OP_POW
+        38:
+            return OP_AND
+        124:
+            return OP_OR
+        94:
+            return OP_XOR
+        O_SHL:
+            return OP_SHL
+        O_SHR:
+            return OP_SHR
+        O_USHR:
+            return OP_USHR
+        60:
+            return OP_LT
+        O_LE:
+            return OP_LE
+        62:
+            return OP_GT
+        O_GE:
+            return OP_GE
+        O_EQ2:
+            return OP_EQ
+        O_NE:
+            return OP_NE
+        O_EQ3:
+            return OP_SEQ
+        O_NE2:
+            return OP_SNE
+        _:
+            return -1
+
+fn level(vm: Vm, i: int) int:                    # how tightly the operator at i binds; 0: not one
+    t = vm.toks[i]
+    if t & 15 == T_NAME:
+        return 8 if t >> 8 == K_IN or t >> 8 == K_INSTANCEOF else 0
+    if t & 15 != T_OP:
+        return 0
+    match t >> 8:
+        O_NULLISH:
+            return 1
+        O_OR:
+            return 2
+        O_AND:
+            return 3
+        124:
+            return 4
+        94:
+            return 5
+        38:
+            return 6
+        O_EQ2 | O_EQ3 | O_NE | O_NE2:
+            return 7
+        60 | 62 | O_LE | O_GE:
+            return 8
+        O_SHL | O_SHR | O_USHR:
+            return 9
+        43 | 45:
+            return 10
+        42 | 47 | 37:
+            return 11
+        O_POW:
+            return 12
+        _:
+            return 0
+
+fn binary(vm: mut Vm, c: mut Cc, dst: int, least: int) int:
+    regs = c.nreg
+    r = 0
+    if kind_at(vm, c.i) == T_PRIV and kw_is(vm, c.i + 1, K_IN):      # #x in o
+        r = into(&c, dst)
+        load_atom(&vm, &c, r, private(vm, c, val_at(vm, c.i)))
+        c.i += 1
+    else:
+        r = unary(&vm, &c, dst)
+        if c.r_kind != R_NONE:
+            return r
+    while not c.failed:
+        p = level(vm, c.i)
+        if p == 0 or p <= least:
+            return r
+        op = val_at(vm, c.i)
+        word = kind_at(vm, c.i) == T_NAME
+        c.i += 1
+        j = -1 if word else short_op(op)
+        if j >= 0:
+            d = r
+            if r < regs or r != dst:
+                c.nreg = regs
+                d = into(&c, dst)
+                move_over(vm, &c, d, r)
+            at = jump(vm, &c, j, d)
+            keep = c.nreg
+            binary(&vm, &c, d, p)
+            c.nreg = keep
+            land(&c, at)
+            r = d
+            continue
+        # null or a constant on the right
+        t = vm.toks[c.i]
+        if not word and (op == O_EQ2 or op == O_NE) and t & 15 == T_NAME and t >> 8 == K_NULL:
+            c.i += 1
+            c.nreg = regs
+            d = into(&c, dst)
+            emit(vm, &c, OP_ISNULL, d, r, 0 if op == O_EQ2 else 1)
+            r = d
+            continue
+        if not word and (op == O_EQ3 or op == O_NE2) and level(vm, c.i + 1) <= p and not op_is(vm, c.i + 1, 46) and not op_is(vm, c.i + 1, 91):
+            v = t >> 8
+            k = -1
+            if t & 15 == T_NUM:
+                x = vm.nums[v]
+                if x == float(int(x)) and x < 1000000000.0:
+                    k = const_value(&vm, small(int(x)))
+            if t & 15 == T_TEXT:
+                k = const_atom(&vm, v)
+            elif t & 15 == T_NAME and (v == K_NULL or v == K_TRUE or v == K_FALSE):
+                k = const_value(&vm, NULL if v == K_NULL else TRUE if v == K_TRUE else FALSE)
+            if k >= 0:
+                c.i += 1
+                c.nreg = regs
+                d = into(&c, dst)
+                emit(vm, &c, OP_SEQC if op == O_EQ3 else OP_SNEC, d, r, k)
+                r = d
+                continue
+        # a small number on the right
+        t = vm.toks[c.i]
+        code = (OP_IN if op == K_IN else OP_INSTOF) if word else binop(op)
+        if t & 15 == T_NUM and not word and level(vm, c.i + 1) <= p and not op_is(vm, c.i + 1, 46) and not op_is(vm, c.i + 1, 91):
+            x = vm.nums[t >> 8]
+            if x < 8000000.0 and x == float(int(x)):
+                c.i += 1
+                c.nreg = regs
+                d = into(&c, dst)
+                emit(vm, &c, code + OP_KNUM, d, r, int(x))
+                r = d
+                continue
+        if r < regs and r != dst and not (t & 15 != T_OP and t & 15 != T_NAME) and changes(vm, c.i, expr_end(vm, c.i)):
+            x = temp(&c)
+            emit(vm, &c, OP_MOV, x, r, 0)
+            r = x
+        y = binary(&vm, &c, -1, p - 1 if op == O_POW and not word else p)
+        c.nreg = regs
+        d = into(&c, dst)
+        emit(vm, &c, code, d, r, y)
+        r = d
+    return r
+
+fn next_is_long(vm: Vm, i: int) bool:            # may more than one token of an expression follow?
+    t = vm.toks[i + 1]
+    v = t >> 8
+    return not (t & 15 == T_OP and (v == 44 or v == 59 or v == 41 or v == 93 or v == 125) and vm.toks[i] & 15 != T_OP)
+
+fn move_over(vm: Vm, c: mut Cc, d: int, r: int):
+    if d != r:
+        emit(vm, &c, OP_MOV, d, r, 0)
+
+fn unary(vm: mut Vm, c: mut Cc, dst: int) int:
+    t = vm.toks[c.i]
+    v = t >> 8
+    regs = c.nreg
+    op = -1
+    if t & 15 == T_OP:
+        match v:
+            33:
+                op = OP_NOT
+                n = vm.toks[c.i + 2]
+                if kind_at(vm, c.i + 1) == T_NUM and n & 15 == T_OP and n >> 8 != 46 and n >> 8 != 91 and n >> 8 != O_QDOT:
+                    r = into(&c, dst)            # !0, !1
+                    emit(vm, &c, OP_LOADV, r, 0, 3 if vm.nums[val_at(vm, c.i + 1)] == 0.0 else 2)
+                    c.i += 2
+                    return r
+            45:
+                op = OP_NEG
+                if kind_at(vm, c.i + 1) == T_NUM and not op_is(vm, c.i + 2, O_POW) and not op_is(vm, c.i + 2, 46):
+                    r = into(&c, dst)
+                    x = num_v(-vm.nums[val_at(vm, c.i + 1)])
+                    load_const(&vm, &c, r, x)
+                    c.i += 2
+                    return r
+            43:
+                op = OP_TONUM
+            126:
+                op = OP_BNOT
+            O_INC | O_DEC:
+                c.i += 1
+                return update(&vm, &c, dst, OP_INC if v == O_INC else OP_DEC)
+            _:
+                pass
+    elif t & 15 == T_NAME and v <= K_AWAIT:
+        if v == K_TYPEOF:
+            c.i += 1
+            r = into(&c, dst)
+            keep = c.nreg
+            x = 0
+            if kind_at(vm, c.i) == T_NAME and val_at(vm, c.i) > K_WITH and not op_is(vm, c.i + 1, 46) and not op_is(vm, c.i + 1, 40) and not op_is(vm, c.i + 1, 91) and not op_is(vm, c.i + 1, O_QDOT):
+                x = load_name(&vm, &c, val_at(vm, c.i), -1, true)
+                c.i += 1
+            else:
+                x = unary(&vm, &c, -1)
+            emit(vm, &c, OP_TYPEOF, r, x, 0)
+            c.nreg = keep
+            return r
+        if v == K_VOID:
+            c.i += 1
+            unary(&vm, &c, -1)
+            c.nreg = regs
+            r = into(&c, dst)
+            emit(vm, &c, OP_LOADV, r, 0, 0)
+            return r
+        if v == K_AWAIT and vm.fns[c.fn_].kind & (F_ASYNC | F_ESM) != 0:
+            c.i += 1
+            x = unary(&vm, &c, -1)
+            c.nreg = regs
+            r = into(&c, dst)
+            emit(vm, &c, OP_YIELD, r, x, 1)
+            return r
+        if v == K_DELETE:
+            c.i += 1
+            postfix(&vm, &c, -1, true)
+            r = 0
+            if c.r_kind == R_NONE:
+                c.nreg = regs
+                r = into(&c, dst)
+                emit(vm, &c, OP_LOADV, r, 0, 3)
+                return r
+            obj = c.r_obj
+            key = c.r_key
+            if c.r_kind == R_PROP:
+                name = key
+                key = temp(&c)
+                load_atom(&vm, &c, key, name)
+            c.r_kind = R_NONE
+            c.nreg = regs
+            r = into(&c, dst)
+            emit(vm, &c, OP_DEL, r, obj, key)
+            return r
+    if op >= 0:
+        c.i += 1
+        x = unary(&vm, &c, -1)
+        c.nreg = regs
+        r = into(&c, dst)
+        emit(vm, &c, op, r, x, 0)
+        return r
+    return postfix(&vm, &c, dst, false)
+
+fn update(vm: mut Vm, c: mut Cc, dst: int, op: int) int:         # ++x, after the operator
+    regs = c.nreg
+    if kind_at(vm, c.i) == T_NAME and val_at(vm, c.i) > K_WITH and not op_is(vm, c.i + 1, 46) and not op_is(vm, c.i + 1, 91):
+        name = val_at(vm, c.i)
+        c.i += 1
+        r = into(&c, dst)
+        k, a, b = lookup(vm, c, name)
+        if k == 0:
+            emit(vm, &c, op, a, a, 0)
+            emit(vm, &c, OP_MOV, r, a, 0)
+            return r
+        load_name(&vm, &c, name, r, false)
+        emit(vm, &c, op, r, r, 0)
+        store_name(&vm, &c, name, r)
+        return r
+    r = into(&c, dst)
+    postfix(&vm, &c, -1, true)
+    kind = c.r_kind
+    load_ref(&vm, &c, r)
+    emit(vm, &c, op, r, r, 0)
+    c.r_kind = kind
+    store_ref(&vm, &c, r)
+    c.nreg = r + 1 if dst < 0 else regs
+    return r
+
+fn set_after(vm: Vm, i: int) bool:               # is what's in the brackets at i assigned to?
+    j = mate(vm, i) + 1
+    t = vm.toks[j]
+    v = t >> 8
+    return t & 15 == T_OP and (v == 61 or v >= O_SET or (v == O_INC or v == O_DEC) and t & NL == 0)
+
+# A primary expression and what follows it: .x [x] (x) ?.x `x` ++. With `ref` (or when an
+# assignment follows) the last member isn't read: c.r_* say what it is.
+fn postfix(vm: mut Vm, c: mut Cc, dst: int, ref: bool) int:
+    regs = c.nreg
+    nulls: [int] = []                            # jumps from ?. to the end
+    r = 0
+    if op_is(vm, c.i, 40) and set_after(vm, c.i):        # (a.b) = c
+        m = mate(vm, c.i)
+        if m == c.i + 2:                         # (a) = c: the name moves to where the ")" is
+            if op_is(vm, m, 41):
+                vm.toks[m] = vm.toks[c.i + 1]
+            c.i = m
+            r = primary(&vm, &c, dst)
+        else:
+            c.i += 1
+            r = postfix(&vm, &c, dst, true)
+            need(&vm, &c, 41)
+    elif kw_is(vm, c.i, K_SUPER):
+        r = super_at(&vm, &c, dst)
+    elif kw_is(vm, c.i, K_THIS) and vm.fns[c.fn_].kind & F_ARROW == 0 and (op_is(vm, c.i + 1, 46) or op_is(vm, c.i + 1, 91)):
+        r = NOREG                                # `this` is read where it is, just below register 0
+        c.i += 1
+    else:
+        r = primary(&vm, &c, dst)
+    while not c.failed:
+        t = vm.toks[c.i]
+        v = t >> 8
+        k = t & 15
+        if k == T_OP and (v == 46 or v == O_QDOT or v == 91 or v == 40):
+            if v == O_QDOT:
+                r = flush(&vm, &c, r, regs, dst)
+                nulls.push(jump(vm, &c, OP_JNULL, r))
+                c.i += 1
+                n = vm.toks[c.i]
+                if n & 15 == T_OP and (n >> 8 == 91 or n >> 8 == 40):
+                    v = n >> 8
+                else:
+                    v = 46
+                    c.i -= 1
+            if v == 46:
+                r = flush(&vm, &c, r, regs, dst)
+                c.i += 1
+                c.r_kind = R_PROP
+                c.r_obj = r
+                c.r_key = val_at(vm, c.i)
+                if kind_at(vm, c.i) == T_PRIV:
+                    c.r_key = private(vm, c, c.r_key)
+                c.i += 1
+            elif v == 91:
+                r = flush(&vm, &c, r, regs, dst)
+                c.i += 1
+                if r < regs and changes(vm, c.i, mate(vm, c.i - 1)):
+                    x = temp(&c)
+                    emit(vm, &c, OP_MOV, x, r, 0)
+                    r = x
+                if kind_at(vm, c.i) == T_TEXT and op_is(vm, c.i + 1, 93) and vm.atom_idx[val_at(vm, c.i)] < 0:
+                    c.r_kind = R_PROP
+                    c.r_key = val_at(vm, c.i)
+                    c.i += 1
+                    c.r_obj = r
+                else:
+                    x = comma(&vm, &c, -1)
+                    c.r_kind = R_ITEM
+                    c.r_obj = r
+                    c.r_key = x
+                need(&vm, &c, 93)
+            else:
+                r = call_at(&vm, &c, r, regs, dst)
+            continue
+        if k == T_TPL and vm.src.byte(vm.tpos[c.i] & LOW32) == 96 or k == T_HEAD and v == 0:
+            r = tagged(&vm, &c, r, regs, dst)
+            continue
+        break
+    t = vm.toks[c.i]
+    v = t >> 8
+    if t & 15 == T_OP:
+        if (v == O_INC or v == O_DEC) and t & NL == 0:
+            op = OP_INC if v == O_INC else OP_DEC
+            c.i += 1
+            if c.r_kind != R_NONE:
+                kind = c.r_kind
+                x = temp(&c)
+                y = temp(&c)
+                load_ref(&vm, &c, x)
+                emit(vm, &c, OP_TONUM, x, x, 0)
+                emit(vm, &c, op, y, x, 0)
+                c.r_kind = kind
+                store_ref(&vm, &c, y)
+                return settle(vm, &c, x, dst, regs) if dst < 0 else moved(vm, &c, dst, x, regs)
+            name = val_at(vm, c.i - 2)
+            x = into(&c, dst)
+            if x == r:
+                x = temp(&c)
+            emit(vm, &c, OP_TONUM, x, r, 0)
+            k, a, b = lookup(vm, c, name)
+            if k == 0:
+                emit(vm, &c, op, a, r, 0)
+            else:
+                y = temp(&c)
+                emit(vm, &c, op, y, x, 0)
+                store_name(&vm, &c, name, y)
+            if dst >= 0:
+                return moved(vm, &c, dst, x, regs)
+            return settle(vm, &c, x, dst, regs)
+        if c.r_kind != R_NONE and (v == 61 or v >= O_SET) and not ref:
+            return r                             # expr() assigns
+    if ref:
+        return r
+    r = flush(&vm, &c, r, regs, dst)
+    if len(nulls) > 0:
+        d = dst if dst >= 0 else regs
+        if dst < 0:
+            c.maxreg = max(c.maxreg, regs + 1)
+        if r != d:
+            emit(vm, &c, OP_MOV, d, r, 0)
+        over = jump(vm, &c, OP_JMP, 0)
+        land_all(&c, nulls)
+        emit(vm, &c, OP_LOADV, d, 0, 0)
+        land(&c, over)
+        c.nreg = regs if dst >= 0 else regs + 1
+        return d
+    return r
+
+fn moved(vm: Vm, c: mut Cc, dst: int, x: int, regs: int) int:
+    if x != dst:
+        emit(vm, &c, OP_MOV, dst, x, 0)
+    c.nreg = regs
+    return dst
+
+fn flush(vm: mut Vm, c: mut Cc, r: int, regs: int, dst: int) int:        # reads a member that wasn't yet
+    if c.r_kind == R_NONE:
+        return r
+    c.nreg = regs
+    d = into(&c, dst)
+    load_ref(&vm, &c, d)
+    c.r_kind = R_NONE
+    return d
+
+# Puts a call's function and `this` in two registers.
+fn callee(vm: mut Vm, c: mut Cc, r: int, regs: int) int:
+    kind = c.r_kind
+    obj = c.r_obj
+    key = c.r_key
+    c.r_kind = R_NONE
+    if kind == R_NONE:
+        c.nreg = regs if r <= regs else r + 1
+        if r != c.nreg:
+            to = c.nreg
+            move(vm, &c, to, r)
+        b = temp(&c)
+        temp(&c)
+        return b
+    if kind == R_PROP:
+        b = temp(&c)
+        temp(&c)
+        emit_key(&vm, &c, OP_GETM, b, obj, 0, key)
+        return b
+    b = temp(&c)
+    temp(&c)
+    emit(vm, &c, OP_GETX, b, obj, key)
+    emit(vm, &c, OP_MOV, b + 1, obj, 0)
+    return b
+
+fn call_at(vm: mut Vm, c: mut Cc, r: int, regs: int, dst: int) int:      # at "("
+    plain = c.r_kind == R_NONE
+    evals = plain and kw_is(vm, c.i - 1, K_EVAL) and not after_dot(vm, c.i - 1) and not op_is(vm, c.i + 1, 41)
+    b = callee(&vm, &c, r, regs)
+    if plain and spreads(vm, c.i):
+        emit(vm, &c, OP_LOADV, b + 1, 0, 0)
+    n = arguments(&vm, &c)
+    c.nreg = regs
+    d = into(&c, dst)
+    if evals and n > 0:
+        emit(vm, &c, OP_MOV, d, b + 2, 0)
+        up = parent_cell(vm, c, c.scope)
+        s = c.scope
+        emit(vm, &c, OP_EVAL, d, up & 0xFFFF, s)
+        return d
+    if n < 0:
+        emit(vm, &c, OP_CALLV, d, b, 0)
+    else:
+        emit(vm, &c, OP_CALLF if plain else OP_CALL, d, b, n)
+    return d
+
+# (a, b, c) into the registers that follow; how many, or -1 when they were put in an array.
+fn spreads(vm: Vm, at: int) bool:
+    i = at + 1
+    while i < mate(vm, at):
+        if op_is(vm, i, O_DOTS):
+            return true
+        i = mate(vm, i) + 1 if op_is(vm, i, 40) or op_is(vm, i, 91) or op_is(vm, i, 123) else i + 1
+    return false
+
+fn arguments(vm: mut Vm, c: mut Cc) int:
+    end = mate(vm, c.i)
+    c.i += 1
+    i = c.i
+    spread = false
+    while i < end:
+        if op_is(vm, i, O_DOTS):
+            spread = true
+        i = mate(vm, i) + 1 if op_is(vm, i, 40) or op_is(vm, i, 91) or op_is(vm, i, 123) else i + 1
+    if spread:
+        a = temp(&c)
+        items(&vm, &c, a, end)
+        c.i = end + 1
+        return -1
+    n = 0
+    while c.i < end and not c.failed:
+        t = temp(&c)
+        r = expr(&vm, &c, t)
+        if r != t:
+            emit(vm, &c, OP_MOV, t, r, 0)
+        c.nreg = t + 1
+        n += 1
+        if op_is(vm, c.i, 44):
+            c.i += 1
+        elif c.i < end:
+            fail_at(&vm, &c, "unexpected token")
+    c.i = max(c.i, end + 1)
+    return n
+
+fn items(vm: mut Vm, c: mut Cc, a: int, end: int):       # [x, ...y] into the array at a, up to the bracket at end
+    regs = c.nreg
+    n = 0
+    made = false
+    while c.i < end and not c.failed:
+        if op_is(vm, c.i, O_DOTS):
+            emit_items(vm, &c, a, regs, n, made)
+            made = true
+            n = 0
+            c.nreg = regs
+            c.i += 1
+            r = expr(&vm, &c, -1)
+            emit(vm, &c, OP_PUSHALL, a, r, 0)
+            c.nreg = regs
+        else:
+            t = temp(&c)
+            if op_is(vm, c.i, 44):
+                emit(vm, &c, OP_LOADV, t, 0, 4)
+            else:
+                r = expr(&vm, &c, t)
+                if r != t:
+                    emit(vm, &c, OP_MOV, t, r, 0)
+            c.nreg = t + 1
+            n += 1
+            if n == 32:
+                emit_items(vm, &c, a, regs, n, made)
+                made = true
+                n = 0
+                c.nreg = regs
+        if op_is(vm, c.i, 44):
+            c.i += 1
+        elif c.i < end:
+            fail_at(&vm, &c, "unexpected token")
+    if n > 0 or not made:
+        emit_items(vm, &c, a, regs, n, made)
+    c.nreg = regs
+
+fn emit_items(vm: Vm, c: mut Cc, a: int, from_: int, n: int, made: bool):
+    if not made:
+        emit(vm, &c, OP_ARR, a, from_, n)
+    else:
+        for i in 0..n:
+            emit(vm, &c, OP_PUSH, a, from_ + i, 0)
+
+fn super_at(vm: mut Vm, c: mut Cc, dst: int) int:
+    c.i += 1
+    regs = c.nreg
+    if op_is(vm, c.i, 40):                       # super(...)
+        r = into(&c, dst)
+        b = temp(&c)
+        temp(&c)
+        load_name(&vm, &c, K_CTOR, b, false)
+        n = arguments(&vm, &c)
+        emit(vm, &c, OP_SUPERV if n < 0 else OP_SUPER, r, b, max(n, 0))
+        c.nreg = r + 1 if dst < 0 else regs
+        k, a, x = lookup(vm, c, K_THIS)
+        if k == 1 or k == 2:
+            store_name(&vm, &c, K_THIS, r)
+        emit(vm, &c, OP_INITF, r, 0, 1)
+        return r
+    # super.x: found from the home object's prototype, called with this
+    home = K_CTOR if vm.fns[c.fn_].kind & F_STATIC != 0 else K_HOME
+    r = into(&c, dst)
+    h = temp(&c)
+    load_name(&vm, &c, home, h, false)
+    x = temp(&c)
+    if op_is(vm, c.i, 46):
+        load_atom(&vm, &c, x, val_at(vm, c.i + 1))
+        c.i += 2
+    else:
+        c.i += 1
+        comma(&vm, &c, x)
+        need(&vm, &c, 93)
+    t = temp(&c)                                 # (a getter gets `this` too)
+    this_at(&vm, &c, t)
+    if op_is(vm, c.i, 40):
+        b = temp(&c)
+        temp(&c)
+        emit(vm, &c, OP_SGET, b, x, h)
+        this_at(&vm, &c, b + 1)
+        n = arguments(&vm, &c)
+        emit(vm, &c, OP_CALLV if n < 0 else OP_CALL, r, b, max(n, 0))
+    else:
+        emit(vm, &c, OP_SGET, r, x, h)
+    c.nreg = r + 1 if dst < 0 else regs
+    return r
+
+fn this_at(vm: mut Vm, c: mut Cc, r: int):
+    if vm.fns[c.fn_].kind & F_ARROW == 0:
+        emit(vm, &c, OP_THIS, r, 0, 0)
+    else:
+        k, a, b = lookup(vm, c, K_THIS)
+        if k == 3:
+            emit(vm, &c, OP_LOADV, r, 0, 0)
+        else:
+            load_name(&vm, &c, K_THIS, r, false)
+
+fn primary(vm: mut Vm, c: mut Cc, dst: int) int:
+    t = vm.toks[c.i]
+    v = t >> 8
+    match t & 15:
+        T_NAME:
+            if v > K_WITH:
+                if v == K_ASYNC and kw_is(vm, c.i + 1, K_FUNCTION) and not nl_at(vm, c.i + 1):
+                    return function_at(&vm, &c, dst, true)
+                c.i += 1
+                return load_name(&vm, &c, v, dst, false)
+            if v == K_FUNCTION:
+                return function_at(&vm, &c, dst, true)
+            if v == K_CLASS:
+                return class_at(&vm, &c, dst)
+            if v == K_NEW:
+                return new_at(&vm, &c, dst)
+            r = into(&c, dst)
+            c.i += 1
+            match v:
+                K_THIS:
+                    this_at(&vm, &c, r)
+                K_NULL:
+                    emit(vm, &c, OP_LOADV, r, 0, 1)
+                K_TRUE:
+                    emit(vm, &c, OP_LOADV, r, 0, 3)
+                K_FALSE:
+                    emit(vm, &c, OP_LOADV, r, 0, 2)
+                K_IMPORT:
+                    a = K_IMPORTF
+                    if op_is(vm, c.i, 46):
+                        a = K_META
+                        c.i += 2
+                    load_name(&vm, &c, a, r, false)
+                _:
+                    c.i -= 1
+                    fail_at(&vm, &c, "unexpected word")
+            return r
+        T_NUM:
+            r = into(&c, dst)
+            x = num_v(vm.nums[v])
+            load_const(&vm, &c, r, x)
+            c.i += 1
+            return r
+        T_BIGN:
+            r = into(&c, dst)
+            from_ = vm.tpos[c.i] & LOW32
+            e = from_
+            while vm.src.byte(e) != 110:
+                e += 1
+            x = big_v(&vm, big_parse(vm.src[from_..e]).unwrap_or(Big(false, [])))
+            load_const(&vm, &c, r, x)
+            c.i += 1
+            return r
+        T_TEXT:
+            r = into(&c, dst)
+            load_atom(&vm, &c, r, v)
+            c.i += 1
+            return r
+        T_TPL | T_HEAD:
+            return template(&vm, &c, dst)
+        T_RE:
+            r = into(&c, dst)
+            p = vm.tpos[c.i] & LOW32
+            src = vm.src[p..p + v]
+            e = len(src) - 1
+            while src.byte(e) != 47:
+                e -= 1
+            vm.consts.push(str_v(&vm, src[1..e]))
+            vm.consts.push(str_v(&vm, src[e + 1..]))
+            vm.consts.push(small(-1))            # its program, once made
+            emit(vm, &c, OP_REGEX, r, 0, len(vm.consts) - 3)
+            c.i += 1
+            return r
+        T_OP:
+            if v == 40:
+                c.i += 1
+                r = comma(&vm, &c, dst)
+                need(&vm, &c, 41)
+                return r
+            if v == 91:
+                r = into(&c, dst)
+                end = mate(vm, c.i)
+                c.i += 1
+                items(&vm, &c, r, end)
+                c.i = max(c.i, end + 1)
+                return r
+            if v == 123:
+                return object_at(&vm, &c, dst)
+        _:
+            pass
+    fail_at(&vm, &c, "unexpected token")
+    return max(dst, 0)
+
+fn new_at(vm: mut Vm, c: mut Cc, dst: int) int:
+    c.i += 1
+    if op_is(vm, c.i, 46):                       # new.target
+        c.i += 2
+        r = into(&c, dst)
+        emit(vm, &c, OP_NEWT, r, 0, 0)
+        return r
+    regs = c.nreg
+    d = into(&c, dst)
+    b = temp(&c)
+    temp(&c)
+    r = new_at(&vm, &c, b) if kw_is(vm, c.i, K_NEW) else primary(&vm, &c, b)
+    if r != b:
+        emit(vm, &c, OP_MOV, b, r, 0)
+    while op_is(vm, c.i, 46) or op_is(vm, c.i, 91):
+        if op_is(vm, c.i, 46):
+            emit_key(&vm, &c, OP_GET, b, b, 0, val_at(vm, c.i + 1))
+            c.i += 2
+        else:
+            c.i += 1
+            x = comma(&vm, &c, -1)
+            emit(vm, &c, OP_GETX, b, b, x)
+            need(&vm, &c, 93)
+            c.nreg = b + 2
+    n = 0
+    if op_is(vm, c.i, 40):
+        n = arguments(&vm, &c)
+    emit(vm, &c, OP_NEWV if n < 0 else OP_NEW, d, b, max(n, 0))
+    c.nreg = d + 1 if dst < 0 else regs
+    return d
+
+fn piece(vm: Vm, i: int) (int, int):             # a template piece's text in the source
+    a = (vm.tpos[i] & LOW32) + 1
+    j = a
+    while vm.src.byte(j) != 96 and not (vm.src.byte(j) == 36 and vm.src.byte(j + 1) == 123):
+        if vm.src.byte(j) == 92:
+            j += 1
+        j += 1
+    return a, j
+
+fn template(vm: mut Vm, c: mut Cc, dst: int) int:
+    r = into(&c, dst)
+    keep = c.nreg
+    first = true
+    while not c.failed:
+        a, b = piece(vm, c.i)
+        last = kind_at(vm, c.i) == T_TPL
+        if b > a or first:
+            s = cook(vm.src, a, b)
+            t = r if first else temp(&c)
+            x = str_v(&vm, s)
+            load_const(&vm, &c, t, x)
+            if not first:
+                emit(vm, &c, OP_ADD, r, r, t)
+            c.nreg = keep
+        c.i += 1
+        if last:
+            return r
+        first = false
+        x = comma(&vm, &c, -1)
+        emit(vm, &c, OP_CAT, r, r, x)
+        c.nreg = keep
+    return r
+
+fn tagged(vm: mut Vm, c: mut Cc, r: int, regs: int, dst: int) int:
+    b = callee(&vm, &c, r, regs)
+    strs: [int] = []
+    raws: [int] = []
+    s = temp(&c)
+    vm.consts.push(UNDEF)
+    at = len(vm.consts) - 1
+    emit(vm, &c, OP_LOADK, s, 0, at)
+    n = 1
+    while not c.failed:
+        x, y = piece(vm, c.i)
+        u = cook(vm.src, x, y)
+        strs.push(str_v(&vm, u))
+        u = vm.src[x..y]
+        raws.push(str_v(&vm, u))
+        last = kind_at(vm, c.i) == T_TPL
+        c.i += 1
+        if last:
+            break
+        t = temp(&c)
+        z = comma(&vm, &c, t)
+        if z != t:
+            emit(vm, &c, OP_MOV, t, z, 0)
+        c.nreg = t + 1
+        n += 1
+    a = array_v(&vm, strs)
+    w = array_v(&vm, raws)
+    define_s(&vm, a, "raw", w)
+    vm.consts[at] = a
+    c.nreg = regs
+    d = into(&c, dst)
+    emit(vm, &c, OP_CALL, d, b, n)
+    return d
+
+fn methods_use_super(vm: Vm, from_: int, end: int) bool:
+    i = from_
+    while i < end:
+        if op_is(vm, i, 40) and op_is(vm, mate(vm, i) + 1, 123):
+            b = mate(vm, i) + 1
+            if mentions(vm, i, mate(vm, b), K_SUPER):
+                return true
+            i = b
+        i = mate(vm, i) + 1 if op_is(vm, i, 40) or op_is(vm, i, 91) or op_is(vm, i, 123) else i + 1
+    return false
+
+fn object_at(vm: mut Vm, c: mut Cc, dst: int) int:
+    before = c.nreg
+    r = into(&c, dst)
+    end = mate(vm, c.i)
+    c.i += 1
+    keep = c.nreg
+    n = 0
+    i = c.i
+    while i < end and n < 60:                    # how many keys, for room
+        if op_is(vm, i, 44):
+            n += 1
+        i = mate(vm, i) + 1 if op_is(vm, i, 40) or op_is(vm, i, 91) or op_is(vm, i, 123) else i + 1
+    emit(vm, &c, OP_OBJ, r, 0, n + 1 if end > c.i else 0)
+    old = c.scope
+    if inner(c, K_SUPER) and methods_use_super(vm, c.i, end):
+        c.scope = new_scope(&vm, c, old)
+        add_here(&vm, &c, K_HOME, -1, true)
+        make_cell(&vm, &c)
+        store_name(&vm, &c, K_HOME, r)
+        keep = c.nreg
+    while c.i < end and not c.failed:
+        c.nreg = keep
+        if op_is(vm, c.i, O_DOTS):
+            c.i += 1
+            x = expr(&vm, &c, -1)
+            emit(vm, &c, OP_ASSIGN, r, x, 0)
+        else:
+            member(&vm, &c, r, false)
+        if op_is(vm, c.i, 44):
+            c.i += 1
+        elif c.i < end:
+            fail_at(&vm, &c, "unexpected token")
+    c.scope = old
+    c.nreg = r + 1 if dst < 0 else before
+    c.i = max(c.i, end + 1)
+    return r
+
+# A literal's or a class's member at c.i, onto the object in register o.
+fn member(vm: mut Vm, c: mut Cc, o: int, in_class: bool):
+    kind = F_METHOD
+    how = 0
+    start = c.i
+    if in_class and vm.fns[c.fn_].kind & 0 == 0 and c.r_key == -7:
+        kind |= F_STATIC
+        c.r_key = 0
+    if kw_is(vm, c.i, K_ASYNC) and is_key(vm, c.i + 1) and not nl_at(vm, c.i + 1):
+        kind |= F_ASYNC
+        c.i += 1
+    if op_is(vm, c.i, 42):
+        kind |= F_GEN
+        c.i += 1
+    if (kw_is(vm, c.i, K_GET) or kw_is(vm, c.i, K_SET)) and is_key(vm, c.i + 1):
+        how = 1 if kw_is(vm, c.i, K_GET) else 2
+        c.i += 1
+    b = temp(&c)
+    x = temp(&c)
+    name = -1
+    hide = 4
+    if op_is(vm, c.i, 91):
+        c.i += 1
+        comma_into(&vm, &c, b)
+        need(&vm, &c, 93)
+    else:
+        name = key_atom(&vm, c, c.i)
+        if kind_at(vm, c.i) == T_PRIV:
+            hide = 12
+        c.i += 1
+    if op_is(vm, c.i, 40):
+        body = mate(vm, c.i) + 1
+        f = add_fn(&vm, c, max(name, 0), c.i, body, mate(vm, body) + 1, kind, start)
+        closure(&vm, &c, x, f)
+        c.i = mate(vm, body) + 1
+    elif op_is(vm, c.i, 58):
+        c.i += 1
+        r = assign_named(&vm, &c, x, max(name, 0))
+        if r != x:
+            emit(vm, &c, OP_MOV, x, r, 0)
+    else:
+        if name > 0 and lookup_kind(vm, c, name) == 3 and name == K_UNDEFINED:
+            emit(vm, &c, OP_LOADV, x, 0, 0)
+        else:
+            load_name(&vm, &c, name, x, false)
+    if how == 0 and not in_class and name >= 0 and vm.atom_idx[name] < 0:
+        emit_key(&vm, &c, OP_INIT, o, x, 0, name)
+        return
+    if name >= 0:
+        load_atom(&vm, &c, b, name)
+    emit(vm, &c, OP_DEF, o, b, how | (hide if in_class else 0))
+
+fn lookup_kind(vm: Vm, c: Cc, name: int) int:
+    k, a, b = lookup(vm, c, name)
+    return k
+
+fn comma_into(vm: mut Vm, c: mut Cc, r: int):
+    x = comma(&vm, &c, r)
+    if x != r:
+        emit(vm, &c, OP_MOV, r, x, 0)
+
+fn is_key(vm: Vm, i: int) bool:                  # may a member's name start here?
+    k = kind_at(vm, i)
+    return k == T_NAME or k == T_TEXT or k == T_NUM or k == T_PRIV or op_is(vm, i, 91) or op_is(vm, i, 42)
+
+fn class_at(vm: mut Vm, c: mut Cc, dst: int) int:
+    start = c.i
+    open = class_open(vm, c.i)
+    end = mate(vm, open)
+    loose_ = c.kind
+    c.kind |= F_STRICT                           # (a class always is)
+    r = into(&c, dst)
+    keep = c.nreg
+    name = 0
+    c.i += 1
+    if kind_at(vm, c.i) == T_NAME and not kw_is(vm, c.i, K_EXTENDS):
+        name = val_at(vm, c.i)
+        c.i += 1
+    derived = kw_is(vm, c.i, K_EXTENDS)
+    h = temp(&c)
+    if derived:
+        c.i += 1
+        x = postfix(&vm, &c, h, false)
+        if x != h:
+            emit(vm, &c, OP_MOV, h, x, 0)
+    ctor = temp(&c)                              # and its prototype after it
+    proto = temp(&c)
+    old = c.scope
+    c.scope = new_scope(&vm, c, old)
+    supers = derived
+    for i in open..end:
+        if kw_is(vm, i, K_SUPER):
+            supers = true
+    if name > 0:
+        hidden = inner(c, name)
+        add_here(&vm, &c, name, -1, hidden)
+    if supers:
+        add_here(&vm, &c, K_CTOR, -1, true)
+        add_here(&vm, &c, K_HOME, -1, true)
+    make_cell(&vm, &c)
+    # the constructor, and whether there are fields
+    has_fields = false
+    has_static = false
+    f = -1
+    i = open + 1
+    while i < end:
+        if op_is(vm, i, 59):
+            i += 1
+            continue
+        stat = kw_is(vm, i, K_STATIC) and (is_key(vm, i + 1) or op_is(vm, i + 1, 123))
+        if stat:
+            i += 1
+        if stat and op_is(vm, i, 123):
+            has_static = true
+            i = mate(vm, i) + 1
+            continue
+        ctor_here = not stat and kw_is(vm, i, K_CONSTRUCTOR) and op_is(vm, i + 1, 40)
+        at = i
+        p = i
+        while p < i + 3 and (kind_at(vm, p) == T_NAME or op_is(vm, p, 42)):
+            p += 1
+        if kind_at(vm, p) == T_PRIV:
+            add_private(&vm, c, val_at(vm, p))
+        i, method = member_end(vm, i)
+        if ctor_here:
+            f = add_fn(&vm, c, name, at + 1, mate(vm, at + 1) + 1, i, F_CTOR | (F_DERIVED if derived else 0), start)
+        elif not method:
+            if stat:
+                has_static = true
+            else:
+                has_fields = true
+    if f < 0:
+        f = add_fn(&vm, c, name, 0, 0, 0, F_CTOR | (F_DERIVED if derived else 0), start)
+    vm.fns[f].cls = open if has_fields else 0
+    closure(&vm, &c, ctor, f)
+    emit(vm, &c, OP_CLASS, ctor, h if derived else NOREG, 0)
+    if supers:
+        store_name(&vm, &c, K_CTOR, ctor)
+        store_name(&vm, &c, K_HOME, proto)
+    if name > 0:
+        k, a, b = lookup(vm, c, name)
+        if k == 0:
+            emit(vm, &c, OP_MOV, a, ctor, 0)
+        else:
+            store_name(&vm, &c, name, ctor)
+    i = open + 1
+    while i < end and not c.failed:
+        if op_is(vm, i, 59):
+            i += 1
+            continue
+        stat = kw_is(vm, i, K_STATIC) and (is_key(vm, i + 1) or op_is(vm, i + 1, 123))
+        if stat:
+            i += 1
+        if stat and op_is(vm, i, 123):
+            i = mate(vm, i) + 1
+            continue
+        ctor_here = not stat and kw_is(vm, i, K_CONSTRUCTOR) and op_is(vm, i + 1, 40)
+        at = i
+        i, method = member_end(vm, i)
+        if method and not ctor_here:
+            c.i = at
+            regs = c.nreg
+            c.r_key = -7 if stat else 0
+            member(&vm, &c, ctor if stat else proto, true)
+            c.nreg = regs
+    if has_fields or has_static:
+        x = temp(&c)
+        temp(&c)
+        if has_fields:
+            g = add_fn(&vm, c, 0, 0, open, end + 1, F_FIELDS | F_METHOD, open)
+            closure(&vm, &c, x, g)
+            emit(vm, &c, OP_INITF, ctor, x, 2)
+        if has_static:
+            g = add_fn(&vm, c, 0, 0, open, end + 1, F_FIELDS | F_METHOD | F_STATIC, open)
+            closure(&vm, &c, x, g)
+            emit(vm, &c, OP_MOV, x + 1, ctor, 0)
+            emit(vm, &c, OP_CALL, x, x, 0)
+    emit(vm, &c, OP_MOV, r, ctor, 0)
+    c.kind = loose_
+    c.scope = old
+    c.nreg = keep
+    c.i = end + 1
+    return r
+
+fn add_private(vm: mut Vm, c: Cc, name: int):    # a class's own #name: a symbol nobody can get hold of
+    s = c.scope
+    if find_in(vm.scopes[s], name) >= 0:
+        return
+    text_ = vm.atom_val[name]
+    id = new_symbol(&vm, text_) & LOW48
+    vm.atom_idx[id] = -2
+    k = len(vm.scopes[s].names)
+    if k == 12:
+        for i in 0..12:
+            n = vm.scopes[s].names[i]
+            vm.scopes[s].index[n] = i
+    vm.scopes[s].names.push(name)
+    if k >= 12:
+        vm.scopes[s].index[name] = k
+    vm.scopes[s].kinds.push(5)
+    vm.scopes[s].regs.push(id)
+
+fn private(vm: Vm, c: Cc, name: int) int:        # what #name means here
+    s = c.scope
+    while s >= 0:
+        k = find_in(vm.scopes[s], name)
+        if k >= 0:
+            return vm.scopes[s].regs[k]
+        s = vm.scopes[s].parent
+    return name
+
+# One past the class member at i, and whether it is a method.
+fn member_end(vm: Vm, start: int) (int, bool):
+    i = start
+    if kw_is(vm, i, K_ASYNC) and is_key(vm, i + 1) and not nl_at(vm, i + 1):
+        i += 1
+    if op_is(vm, i, 42):
+        i += 1
+    if (kw_is(vm, i, K_GET) or kw_is(vm, i, K_SET)) and is_key(vm, i + 1) and not nl_at(vm, i + 1):
+        i += 1
+    i = mate(vm, i) + 1 if op_is(vm, i, 91) else i + 1
+    if op_is(vm, i, 40):
+        return mate(vm, mate(vm, i) + 1) + 1, true
+    if op_is(vm, i, 61):
+        i = expr_end(vm, i + 1)
+    return i, false
+
+fn fields(vm: mut Vm, c: mut Cc, stat_: bool):   # a class's fields, set on `this`
+    end = mate(vm, c.i)
+    i = c.i + 1
+    o = temp(&c)
+    emit(vm, &c, OP_THIS, o, 0, 0)
+    regs = c.nreg
+    while i < end and not c.failed:
+        if op_is(vm, i, 59):
+            i += 1
+            continue
+        stat = kw_is(vm, i, K_STATIC) and (is_key(vm, i + 1) or op_is(vm, i + 1, 123))
+        if stat:
+            i += 1
+        if stat and op_is(vm, i, 123):
+            if stat_:
+                c.i = i
+                block(&vm, &c)
+            i = mate(vm, i) + 1
+            continue
+        at = i
+        i, method = member_end(vm, i)
+        if method or stat != stat_:
+            continue
+        c.i = at
+        b = temp(&c)
+        x = temp(&c)
+        name = 0
+        if op_is(vm, c.i, 91):
+            c.i += 1
+            comma_into(&vm, &c, b)
+            c.i += 1
+        else:
+            name = key_atom(&vm, c, c.i)
+            load_atom(&vm, &c, b, name)
+            c.i += 1
+        own = kind_at(vm, at) == T_PRIV
+        if op_is(vm, c.i, 61):
+            c.i += 1
+            r = assign_named(&vm, &c, x, name)
+            if r != x:
+                emit(vm, &c, OP_MOV, x, r, 0)
+        else:
+            emit(vm, &c, OP_LOADV, x, 0, 0)
+        emit(vm, &c, OP_DEF, o, b, 8 if own else 0)
+        c.nreg = regs

@@ -266,11 +266,24 @@ fn resolve_markers(p: mut P, body: str) str:
             p.nested_markers = true
     out = ""
     prev = 0
+    top = 0                                      # where the imports at the top end
+    late = ""
     for m in 0..len(starts):
         out += body[prev..starts[m]]
+        if p.imports_first and not p.esm and body.byte(starts[m] + 1) == 73 and p.imports[body[starts[m] + 2..ends[m]].to_int(0)].kind == 0:
+            if out[top..].trim() != "":
+                late += texts[m] + (" " if texts[m] != "" else "")
+                prev = ends[m] + 1
+                continue
+            out += texts[m]
+            top = len(out)
+            prev = ends[m] + 1
+            continue
         out += texts[m]
         prev = ends[m] + 1
     out += body[prev..]
+    if late != "":
+        out = out[..top] + late + out[top..]
     return out
 
 fn need_star(p: mut P, at: int):

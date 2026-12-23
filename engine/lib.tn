@@ -1,0 +1,2165 @@
+# js: the built-in functions written in Tern. Those that call back into the script (map, sort,
+# promises...) are JavaScript, in prelude.js. gen.py numbers the N_ arms below from their comments:
+# `N_NAME:  # where.it.goes length`.
+import compress
+import crypto
+import fs
+import math
+import os
+import task
+import time
+import ts
+
+fn arg(vm: Vm, at: int, n: int, i: int) int:
+    return vm.stack[at + i] if i < n else UNDEF
+
+fn iarg(vm: mut Vm, at: int, n: int, i: int, or_: int) int:      # a whole number, or `or_` when missing
+    v = arg(vm, at, n, i)
+    if v >> 48 == G_INT:
+        return as_int(v)
+    if v == UNDEF:
+        return or_
+    x = to_num(&vm, v)
+    if x != x:
+        return 0
+    return int(max(min(x, 4.0e15), -4.0e15))
+
+fn sarg(vm: mut Vm, at: int, n: int, i: int) int:                # a string value
+    v = arg(vm, at, n, i)
+    return to_str(&vm, v)
+
+fn clamp(i: int, n: int) int:                    # an index that may count from the end
+    if i < 0:
+        return max(i + n, 0)
+    return min(i, n)
+
+fn boxed(vm: mut Vm, v: int) int:                # Object(v)
+    if is_obj(v):
+        return v
+    if v == UNDEF or v == NULL:
+        return new_object(&vm)
+    p = proto_for(vm, v)
+    o = new_of(&vm, p, C_BOX)
+    put(&vm, addr(o) + O_EXTRA, v)
+    return o
+
+fn copy_props(vm: mut Vm, to: int, from_: int, but: [int], fresh: bool):         # {...from}, Object.assign
+    v = from_
+    if is_str(v):
+        v = boxed(&vm, v)
+    if not is_obj(v):
+        return
+    lazy = is_proxy(vm, v)                       # (its traps are asked key by key)
+    for k in own_keys(&vm, v, lazy, true):
+        if k in but:
+            continue
+        if lazy:
+            yes, y, a = own(&vm, v, k)
+            if not yes or a & A_ENUM == 0:
+                continue
+        x = get(&vm, v, k)
+        if vm.throwing:
+            return
+        if fresh:
+            define_item(&vm, to, k, x, A_ALL)
+        else:
+            set(&vm, to, k, x)
+
+fn unboxed(vm: Vm, v: int) int:
+    if is_obj(v) and class_of(vm, v) == C_BOX:
+        return vm.heap[addr(v) + O_EXTRA]
+    return v
+
+# ---------------------------------------------------------------- Map and Set
+# data: [mask, entries, live, buckets' address, entries' address, room]; an entry: [key, key to compare, value, next]
+
+fn norm(vm: mut Vm, k: int) int:
+    if k >> 48 == G_STR:
+        return T_STR | atom_of(&vm, k)
+    if k >> 48 == G_BIG:                         # equal ones are the same key
+        x = str_v(&vm, big_text(big_of(vm, k), 10))
+        return T_BIG | atom_of(&vm, x)
+    if is_dbl(k):
+        return num_v(math.from_bits(k) + 0.0) if math.from_bits(k) != 0.0 else small(0)
+    return k
+
+fn new_map(vm: mut Vm, proto: int, class_: int) int:
+    o = new_of(&vm, proto, class_)
+    t = alloc(&vm, 6)
+    b = alloc(&vm, 8)
+    e = alloc(&vm, 32)
+    for i in 0..8:
+        vm.heap[b + i] = 0
+    vm.heap[t] = 7
+    vm.heap[t + 1] = 0
+    vm.heap[t + 2] = 0
+    vm.heap[t + 3] = b
+    vm.heap[t + 4] = e
+    vm.heap[t + 5] = 8
+    put(&vm, addr(o) + O_DATA, t)
+    return o
+
+fn hash_v(k: int) int:
+    h = k * 0x9E3779B97F4A7C15
+    return (h ^ (h >>> 32)) & 0x7FFFFFFF
+
+fn map_find(vm: Vm, t: int, nk: int) int:        # an entry's address, or 0
+    b = vm.heap[t + 3] + (hash_v(nk) & vm.heap[t])
+    e = vm.heap[b]
+    while e != 0:
+        if vm.heap[e + 1] == nk:
+            return e
+        e = vm.heap[e + 3]
+    return 0
+
+fn map_put(vm: mut Vm, t: int, k: int, v: int):
+    nk = norm(&vm, k)
+    e = map_find(vm, t, nk)
+    if e != 0:
+        put(&vm, e + 2, v)
+        return
+    n = vm.heap[t + 1]
+    if n == vm.heap[t + 5]:
+        # twice the room; places stay as they are, since iterators count them
+        room = n * 2
+        es = alloc(&vm, room * 4)
+        size = (vm.heap[t] + 1) * 2
+        b = alloc(&vm, size)
+        for i in 0..size:
+            vm.heap[b + i] = 0
+        old = vm.heap[t + 4]
+        for i in 0..n:
+            x = old + i * 4
+            y = es + i * 4
+            vm.heap[y] = vm.heap[x]
+            vm.heap[y + 1] = vm.heap[x + 1]
+            vm.heap[y + 2] = vm.heap[x + 2]
+            if vm.heap[x] != HOLE:
+                h = b + (hash_v(vm.heap[x + 1]) & (size - 1))
+                vm.heap[y + 3] = vm.heap[h]
+                vm.heap[h] = y
+        put(&vm, t, size - 1)
+        put(&vm, t + 3, b)
+        put(&vm, t + 4, es)
+        put(&vm, t + 5, room)
+    e = vm.heap[t + 4] + n * 4
+    h = vm.heap[t + 3] + (hash_v(nk) & vm.heap[t])
+    put(&vm, e, k if nk != small(0) else nk)
+    put(&vm, e + 1, nk)
+    put(&vm, e + 2, v)
+    next_ = vm.heap[h]
+    put(&vm, e + 3, next_)
+    put(&vm, h, e)
+    put(&vm, t + 1, n + 1)
+    live = vm.heap[t + 2] + 1
+    put(&vm, t + 2, live)
+
+fn map_drop(vm: mut Vm, t: int, k: int) bool:
+    nk = norm(&vm, k)
+    h = vm.heap[t + 3] + (hash_v(nk) & vm.heap[t])
+    while vm.heap[h] != 0:
+        e = vm.heap[h]
+        if vm.heap[e + 1] == nk:
+            next_ = vm.heap[e + 3]
+            put(&vm, h, next_)
+            put(&vm, e, HOLE)
+            put(&vm, e + 1, HOLE)
+            put(&vm, e + 2, UNDEF)
+            live = vm.heap[t + 2] - 1
+            put(&vm, t + 2, live)
+            return true
+        h = e + 3
+    return false
+
+# ---------------------------------------------------------------- iterators
+# data: what it goes over; extra: the place | kind << 40
+
+const I_VALUES = 0
+const I_KEYS = 1
+const I_PAIRS = 2
+const I_MKEYS = 3
+const I_MVALUES = 4
+const I_MPAIRS = 5
+const I_CHARS = 6
+
+fn new_iter(vm: mut Vm, over: int, kind: int) int:
+    p = vm.p_iter
+    o = new_of(&vm, p, C_ITER)
+    put(&vm, addr(o) + O_DATA, over)
+    put(&vm, addr(o) + O_EXTRA, kind << 40)
+    return o
+
+fn iter_next(vm: mut Vm, it: int) (bool, int):
+    o = addr(it)
+    over = vm.heap[o + O_DATA]
+    x = vm.heap[o + O_EXTRA]
+    kind = x >> 40
+    i = x & 0xFFFFFFFFFF
+    if over == UNDEF:
+        return true, UNDEF
+    if kind >= I_MKEYS and kind <= I_MPAIRS:
+        t = vm.heap[addr(over) + O_DATA]
+        while i < vm.heap[t + 1] and vm.heap[vm.heap[t + 4] + i * 4] == HOLE:
+            i += 1
+        if i < vm.heap[t + 1]:
+            put(&vm, o + O_EXTRA, (i + 1) | (kind << 40))
+            e = vm.heap[t + 4] + i * 4
+            k = vm.heap[e]
+            v = vm.heap[e + 2]
+            if kind == I_MPAIRS:
+                return false, array_v(&vm, [k, v])
+            return false, k if kind == I_MKEYS else v
+    elif kind == I_CHARS:
+        if i < str_len(vm, over):
+            p = flat(&vm, over)
+            w = 1
+            c = unit(vm, p, i)
+            if c >= 0xD800 and c < 0xDC00 and i + 1 < str_len(vm, over) and unit(vm, p, i + 1) >= 0xDC00:
+                w = 2
+            put(&vm, o + O_EXTRA, (i + w) | (kind << 40))
+            return false, sub_str(&vm, over, i, i + w)
+    else:
+        n = vm.heap[addr(over) + O_EXTRA]
+        if class_of(vm, over) != C_ARRAY and class_of(vm, over) != C_BYTES:
+            l = get(&vm, over, K_LENGTH)
+            n = int(to_num(&vm, l))
+        if i < n:
+            put(&vm, o + O_EXTRA, (i + 1) | (kind << 40))
+            if kind == I_KEYS:
+                return false, small(i)
+            v = get_item(&vm, over, small(i))
+            return false, v if kind == I_VALUES else array_v(&vm, [small(i), v])
+    put(&vm, o + O_DATA, UNDEF)
+    return true, UNDEF
+
+fn iter_result(vm: mut Vm, done: bool, v: int) int:
+    o = new_object(&vm)
+    define(&vm, addr(o), K_VALUE, v, A_ALL)
+    define(&vm, addr(o), K_DONE, TRUE if done else FALSE, A_ALL)
+    return o
+
+# ---------------------------------------------------------------- text
+
+fn find_str(vm: mut Vm, hay: int, needle: int, start: int) int:
+    p = flat(&vm, hay)
+    q = flat(&vm, needle)
+    n = vm.heap[p + 1]
+    m = vm.heap[q + 1]
+    if m == 0:
+        return min(start, n)
+    first = unit(vm, q, 0)
+    narrow = vm.heap[p] == S_ONE
+    if narrow and first > 255:
+        return -1
+    off = vm.heap[p + 2]
+    i = start
+    while i + m <= n:
+        if narrow:
+            while i + m <= n and vm.chars[off + i] != first:
+                i += 1
+            if i + m > n:
+                return -1
+        k = 0
+        while k < m and unit(vm, p, i + k) == unit(vm, q, k):
+            k += 1
+        if k == m:
+            return i
+        i += 1
+    return -1
+
+fn is_space(c: int) bool:
+    return c == 32 or (c >= 9 and c <= 13) or c == 160 or c == 0xFEFF or c == 0x2028 or c == 0x2029 or (c >= 0x2000 and c <= 0x200A) or c == 0x202F or c == 0x205F or c == 0x3000 or c == 0x1680
+
+fn units_v(vm: mut Vm, us: [int]) int:           # a string of code units
+    wide = false
+    for u in us:
+        if u > 255:
+            wide = true
+    if len(us) == 0:
+        return vm.one[256]
+    if wide and vm.ctop & 1 == 1:
+        vm.ctop += 1
+    off = vm.ctop
+    for u in us:
+        vm.chars[vm.ctop] = byte(u)
+        vm.ctop += 1
+        if wide:
+            vm.chars[vm.ctop] = byte(u >> 8)
+            vm.ctop += 1
+    return str_cell(&vm, S_TWO if wide else S_ONE, len(us), off)
+
+fn recase(vm: mut Vm, v: int, up: bool) int:
+    p = flat(&vm, v)
+    n = vm.heap[p + 1]
+    changed = false
+    out: [int] = []
+    for i in 0..n:
+        c = unit(vm, p, i)
+        d = rx_upper(c) if up else rx_fold(c)
+        if up and c == 0xDF:
+            out.push(83)
+            d = 83
+        if d != c:
+            changed = true
+        out.push(d)
+    return units_v(&vm, out) if changed else v
+
+fn array_from(vm: mut Vm, xs: [int]) int:
+    return array_v(&vm, xs)
+
+fn desc_object(vm: mut Vm, x: int, attrs: int) int:      # a property descriptor
+    d = new_object(&vm)
+    a = attrs
+    if a & A_GETSET != 0:
+        g = vm.heap[x]
+        s = vm.heap[x + 1]
+        k = atom(&vm, "get")
+        define(&vm, addr(d), k, g, A_ALL)
+        k = atom(&vm, "set")
+        define(&vm, addr(d), k, s, A_ALL)
+    else:
+        define(&vm, addr(d), K_VALUE, x if x != HOLE else UNDEF, A_ALL)
+        k = atom(&vm, "writable")
+        define(&vm, addr(d), k, bool_v(a & A_WRITE != 0), A_ALL)
+    k = atom(&vm, "enumerable")
+    define(&vm, addr(d), k, bool_v(a & A_ENUM != 0), A_ALL)
+    k = atom(&vm, "configurable")
+    define(&vm, addr(d), k, bool_v(a & A_CONFIG != 0), A_ALL)
+    return d
+
+fn flag_of(vm: mut Vm, d: int, name: str, bit: int, old: int) int:
+    k = atom(&vm, name)
+    if not has(&vm, d, k):
+        return old & bit
+    v = get(&vm, d, k)
+    return bit if truthy(vm, v) else 0
+
+fn define_from(vm: mut Vm, o: int, key: int, d: int):    # Object.defineProperty
+    if not is_obj(d):
+        type_error(&vm, "Property description must be an object")
+        return
+    if is_proxy(vm, o):
+        proxy_define(&vm, o, key, d)
+        return
+    yes, old, oa = own(&vm, o, key)
+    if yes and oa & A_CONFIG == 0 and oa & A_WRITE == 0 and class_of(vm, o) != C_ARRAY:
+        if has(&vm, d, K_VALUE):
+            v = get(&vm, d, K_VALUE)
+            if same(&vm, v, old):
+                return
+        type_error(&vm, f"Cannot redefine property: {atom_text(&vm, key)}")
+        return
+    if not yes and vm.heap[addr(o) + O_META] & F_FROZEN != 0:
+        type_error(&vm, f"Cannot define property {atom_text(&vm, key)}, object is not extensible")
+        return
+    a = flag_of(&vm, d, "enumerable", A_ENUM, oa) | flag_of(&vm, d, "configurable", A_CONFIG, oa)
+    if has(&vm, d, K_GET) or has(&vm, d, K_SET):
+        g = get(&vm, d, K_GET) if has_it(&vm, d, K_GET) else HOLE
+        s = get(&vm, d, K_SET) if has_it(&vm, d, K_SET) else HOLE
+        define_accessor(&vm, o, key, g, s, a)
+        return
+    if oa & A_GETSET != 0 and not has(&vm, d, K_VALUE):
+        define_item(&vm, o, key, old, a | A_GETSET)
+        return
+    a |= flag_of(&vm, d, "writable", A_WRITE, oa)
+    v = old if yes and oa & A_GETSET == 0 else UNDEF
+    if has(&vm, d, K_VALUE):
+        v = get(&vm, d, K_VALUE)
+    define_item(&vm, o, key, v, a)
+
+fn has_it(vm: mut Vm, d: int, k: int) bool:
+    return has(&vm, d, k)
+
+fn freeze(vm: mut Vm, o: int, how: int):         # 0: no new keys, 1: sealed, 2: frozen
+    p = addr(o)
+    if vm.heap[p + O_META] & F_LAZY != 0:
+        make_props(&vm, p)
+    s = fresh_dict(&vm, p)
+    m = vm.heap[p + O_META] | F_FROZEN | (F_NOWRITE if how == 2 else 0)
+    put(&vm, p + O_META, m)
+    if how == 0:
+        return
+    t = vm.heap[s + H_TABLE]
+    t2 = new_table(&vm, vm.heap[t] + 1)
+    for i in 0..vm.heap[t] + 1:
+        e = vm.heap[t + 2 + i * 2]
+        x = vm.heap[t + 3 + i * 2]
+        if e != 0 and x != -1:
+            a = x >> 32
+            if vm.atom_idx[e - 1] == -2:         # (a frozen object's #fields still change)
+                table_put(&vm, t2, e - 1, x)
+                continue
+            a = a & ~A_CONFIG
+            if how == 2:
+                a = a & ~A_WRITE
+            table_put(&vm, t2, e - 1, (x & LOW32) | (a << 32))
+    put(&vm, s + H_TABLE, t2)
+
+fn is_frozen(vm: mut Vm, o: int, how: int) bool:
+    if not is_obj(o):
+        return true
+    p = addr(o)
+    m = vm.heap[p + O_META]
+    if m & F_FROZEN == 0:
+        return false
+    if m & 0xFF == C_ARRAY and vm.heap[p + O_EXTRA] > 0 and m & F_NOWRITE == 0:
+        return false
+    s = vm.heap[p]
+    for k in keys_of(vm, p):
+        if k >= 0:
+            a = find_key(&vm, s, k) >> 32
+            if a & A_CONFIG != 0 or (how == 2 and a & A_WRITE != 0 and a & A_GETSET == 0):
+                return false
+    return true
+
+# ---------------------------------------------------------------- JSON
+
+fn json_error(vm: mut Vm, p: int, i: int) int:
+    if not vm.throwing:
+        if i >= vm.heap[p + 1]:
+            throw_error(&vm, "SyntaxError", "Unexpected end of JSON input")
+        else:
+            c = ""
+            utf8(&c, unit(vm, p, i))
+            throw_error(&vm, "SyntaxError", f"Unexpected token '{c}' in JSON at position {i}")
+    return UNDEF
+
+fn json_ws(vm: Vm, p: int, i0: int) int:
+    i = i0
+    while i < vm.heap[p + 1]:
+        c = unit(vm, p, i)
+        if c != 32 and c != 10 and c != 13 and c != 9:
+            break
+        i += 1
+    return i
+
+fn json_read(vm: mut Vm, s: int, p: int, at: mut int) int:
+    at = json_ws(vm, p, at)
+    n = vm.heap[p + 1]
+    if at >= n:
+        return json_error(&vm, p, at)
+    c = unit(vm, p, at)
+    match c:
+        34:
+            return json_string(&vm, s, p, &at)
+        123:
+            o = new_object(&vm)
+            at = json_ws(vm, p, at + 1)
+            if at < n and unit(vm, p, at) == 125:
+                at += 1
+                return o
+            while not vm.throwing:
+                at = json_ws(vm, p, at)
+                if at >= n or unit(vm, p, at) != 34:
+                    return json_error(&vm, p, at)
+                k = json_string(&vm, s, p, &at)
+                at = json_ws(vm, p, at)
+                if at >= n or unit(vm, p, at) != 58:
+                    return json_error(&vm, p, at)
+                at += 1
+                v = json_read(&vm, s, p, &at)
+                if vm.throwing:
+                    return UNDEF
+                key = atom_of(&vm, k)
+                define(&vm, addr(o), key, v, A_ALL)
+                at = json_ws(vm, p, at)
+                if at < n and unit(vm, p, at) == 44:
+                    at += 1
+                    continue
+                if at < n and unit(vm, p, at) == 125:
+                    at += 1
+                    return o
+                return json_error(&vm, p, at)
+        91:
+            a = new_array(&vm, 4)
+            at = json_ws(vm, p, at + 1)
+            if at < n and unit(vm, p, at) == 93:
+                at += 1
+                return a
+            while not vm.throwing:
+                v = json_read(&vm, s, p, &at)
+                if vm.throwing:
+                    return UNDEF
+                array_push(&vm, a, v)
+                at = json_ws(vm, p, at)
+                if at < n and unit(vm, p, at) == 44:
+                    at += 1
+                    continue
+                if at < n and unit(vm, p, at) == 93:
+                    at += 1
+                    return a
+                return json_error(&vm, p, at)
+        _:
+            for w, v in {"true": TRUE, "false": FALSE, "null": NULL}:
+                if at + len(w) <= n:
+                    k = 0
+                    while k < len(w) and unit(vm, p, at + k) == w.byte(k):
+                        k += 1
+                    if k == len(w):
+                        at += k
+                        return v
+            e = at
+            while e < n and (unit(vm, p, e) == 45 or unit(vm, p, e) == 43 or unit(vm, p, e) == 46 or (unit(vm, p, e) >= 48 and unit(vm, p, e) <= 57) or unit(vm, p, e) | 32 == 101):
+                e += 1
+            if e == at:
+                return json_error(&vm, p, at)
+            v = sub_str(&vm, s, at, e)
+            t = text(&vm, v)
+            if number_length(t) != len(t) or t.starts_with("+") or t.starts_with("."):
+                return json_error(&vm, p, at)
+            at = e
+            return num_v(parse_num(t))
+    return UNDEF
+
+fn json_string(vm: mut Vm, s: int, p: int, at: mut int) int:
+    n = vm.heap[p + 1]
+    a = at + 1
+    i = a
+    while i < n and unit(vm, p, i) != 34 and unit(vm, p, i) != 92 and unit(vm, p, i) >= 32:
+        i += 1
+    if i < n and unit(vm, p, i) == 34:
+        at = i + 1
+        return sub_str(&vm, s, a, i)
+    out: [int] = []
+    i = a
+    while i < n and unit(vm, p, i) != 34:
+        c = unit(vm, p, i)
+        if c < 32:
+            break
+        i += 1
+        if c == 92 and i < n:
+            e = unit(vm, p, i)
+            i += 1
+            match e:
+                110:
+                    c = 10
+                116:
+                    c = 9
+                114:
+                    c = 13
+                98:
+                    c = 8
+                102:
+                    c = 12
+                117:
+                    c = 0
+                    for k in 0..4:
+                        h = hex_of(unit(vm, p, i + k)) if i + k < n and unit(vm, p, i + k) < 128 else -1
+                        if h < 0:
+                            return json_error(&vm, p, i)
+                        c = c * 16 + h
+                    i += 4
+                34 | 92 | 47:
+                    c = e
+                _:
+                    return json_error(&vm, p, i - 1)
+        out.push(c)
+    if i >= n or unit(vm, p, i) != 34:
+        return json_error(&vm, p, i)
+    at = i + 1
+    return units_v(&vm, out)
+
+fn json_quote_v(vm: mut Vm, v: int, out: mut str):
+    p = flat(&vm, v)
+    n = vm.heap[p + 1]
+    out += "\""
+    i = 0
+    while i < n:
+        c = unit(vm, p, i)
+        i += 1
+        if c == 34:
+            out += "\\\""
+        elif c == 92:
+            out += "\\\\"
+        elif c < 32:
+            match c:
+                10:
+                    out += "\\n"
+                13:
+                    out += "\\r"
+                9:
+                    out += "\\t"
+                8:
+                    out += "\\b"
+                12:
+                    out += "\\f"
+                _:
+                    out += "\\u00" + "0123456789abcdef"[c >> 4] + "0123456789abcdef"[c & 15]
+        elif c < 128:
+            out += chr(c)
+        elif c >= 0xD800 and c < 0xE000:
+            if c < 0xDC00 and i < n and unit(vm, p, i) >= 0xDC00 and unit(vm, p, i) < 0xE000:
+                utf8(&out, 0x10000 + ((c - 0xD800) << 10) + (unit(vm, p, i) - 0xDC00))
+                i += 1
+            else:
+                h = "0123456789abcdef"
+                out += "\\u" + h[c >> 12] + h[(c >> 8) & 15] + h[(c >> 4) & 15] + h[c & 15]
+        else:
+            utf8(&out, c)
+    out += "\""
+
+# Writes v; false when it has no JSON (undefined, a function).
+fn json_write(vm: mut Vm, holder: int, key: int, v0: int, f: int, only: [int], gap: str, pad: str, out: mut str) bool:
+    v = v0
+    if is_obj(v) or v >> 48 == G_BIG:
+        a = vm.a_tojson
+        t = get(&vm, v, a)
+        if is_callable(vm, t):
+            k = vm.atom_val[key]
+            v = call_fn(&vm, t, v, [k])
+    if f != UNDEF:
+        k = vm.atom_val[key]
+        v = call_fn(&vm, f, holder, [k, v])
+    if vm.throwing:
+        return false
+    v = unboxed(vm, v)
+    match v >> 48:
+        G_STR:
+            json_quote_v(&vm, v, &out)
+            return true
+        G_SPC:
+            if v == UNDEF or v == HOLE:
+                return false
+            out += "null" if v == NULL else "true" if v == TRUE else "false"
+            return true
+        G_SYM:
+            return false
+        G_BIG:
+            type_error(&vm, "Do not know how to serialize a BigInt")
+            return false
+        G_OBJ:
+            pass
+        _:
+            x = num_of(v)
+            out += num_text(x) if x - x == 0.0 else "null"
+            return true
+    if is_callable(vm, v):
+        return false
+    vm.depth += 1
+    if vm.depth > 2000:
+        vm.depth = 0
+        type_error(&vm, "Converting circular structure to JSON")
+        return false
+    deep = pad + gap
+    if class_of(vm, v) == C_ARRAY:
+        n = vm.heap[addr(v) + O_EXTRA]
+        out += "["
+        for i in 0..n:
+            if i > 0:
+                out += ","
+            if gap != "":
+                out += "\n" + deep
+            x = get_item(&vm, v, small(i))
+            k = int_atom(&vm, i) if f != UNDEF else 0
+            if not json_write(&vm, v, k, x, f, only, gap, deep, &out):
+                out += "null"
+            if vm.throwing:
+                return false
+        if n > 0 and gap != "":
+            out += "\n" + pad
+        out += "]"
+        vm.depth -= 1
+        return true
+    out += "{"
+    some = false
+    keys_ = only if len(only) > 0 else own_keys(&vm, v, false, false)
+    for k in keys_:
+        if len(only) > 0 and not has(&vm, v, k):
+            continue
+        x = get(&vm, v, k)
+        if vm.throwing:
+            return false
+        size = len(out)
+        if some:
+            out += ","
+        if gap != "":
+            out += "\n" + deep
+        n = vm.atom_val[k]
+        json_quote_v(&vm, n, &out)
+        out += ": " if gap != "" else ":"
+        if json_write(&vm, v, k, x, f, only, gap, deep, &out):
+            some = true
+        else:
+            out = out[..size]
+        if vm.throwing:
+            return false
+    if some and gap != "":
+        out += "\n" + pad
+    out += "}"
+    vm.depth -= 1
+    return true
+
+fn to_fixed(x: float, digits: int) str:
+    if abs(x) >= 1.0e21 or x != x:
+        return num_text(x)
+    s = num_text(abs(x))
+    if s.contains("e"):
+        s = "0"
+    dot = s.find(".")
+    whole = s[..dot] if dot >= 0 else s
+    frac = s[dot + 1..] if dot >= 0 else ""
+    if len(frac) > digits:
+        up = frac.byte(digits) >= 53
+        if up and len(frac) == digits + 1 and frac.byte(digits) == 53:
+            up = above_half(abs(x), whole + frac[..digits], digits)
+        d = whole + frac[..digits]
+        if up:                                   # add one to the last digit
+            out = ""
+            carry = 1
+            i = len(d) - 1
+            while i >= 0:
+                k = d.byte(i) - 48 + carry
+                carry = 1 if k == 10 else 0
+                out = str(k % 10) + out
+                i -= 1
+            d = ("1" if carry == 1 else "") + out
+        whole = d[..len(d) - digits]
+        frac = d[len(d) - digits..]
+    frac += "0".repeat(digits - len(frac))
+    r = whole + ("." + frac if digits > 0 else "")
+    zero = true
+    for ch in r:
+        if ch != "0" and ch != ".":
+            zero = false
+    return "-" + r if x < 0.0 and not zero else r
+
+fn radix_text(x: float, base: int) str:
+    n = int(abs(x))
+    frac = abs(x) - float(n)
+    out = ""
+    while n > 0 or out == "":
+        d = n % base
+        out = "0123456789abcdefghijklmnopqrstuvwxyz"[d] + out
+        n = n / base
+    if frac > 0.0:
+        out += "."
+        for i in 0..52:
+            frac *= float(base)
+            d = int(frac)
+            out += "0123456789abcdefghijklmnopqrstuvwxyz"[d]
+            frac -= float(d)
+            if frac <= 0.0:
+                break
+    return "-" + out if x < 0.0 else out
+
+fn new_bytes(vm: mut Vm, n: int) int:
+    p = vm.p_bytes
+    o = new_of(&vm, p, C_BYTES)
+    start = vm.ctop
+    for i in 0..n:                               # (it may have been used before)
+        vm.chars[start + i] = 0
+    put(&vm, addr(o) + O_DATA, start)
+    put(&vm, addr(o) + O_EXTRA, n)
+    vm.ctop += n
+    return o
+
+fn bytes_of(vm: mut Vm, s: str) int:
+    o = new_bytes(&vm, len(s))
+    p = vm.heap[addr(o) + O_DATA]
+    for i in 0..len(s):
+        vm.chars[p + i] = byte(s.byte(i))
+    return o
+
+fn bytes_text(vm: Vm, o: int) str:
+    p = vm.heap[addr(o) + O_DATA]
+    return vm.chars[p..p + vm.heap[addr(o) + O_EXTRA]].to_str()
+
+# A function made from source text; its parameters are the module wrapper's.
+fn load_module(vm: mut Vm, name: str, src: str) int:
+    first = tokenize(&vm, name, src)
+    if vm.throwing:
+        return UNDEF
+    k = atom(&vm, "<module>")
+    kind = F_MODULE | (F_STRICT if is_strict(&vm, first) else 0)
+    vm.fns.push(Fn(-1, k, 0, first, len(vm.toks) - 1, kind, -1, 0, 0, 6, first, 0, 0, -1))
+    for x in [-1, 0, 0, 0, -1, kind, 4, 0]:
+        vm.finfo.push(x)
+    return new_closure(&vm, len(vm.fns) - 1, 0)
+
+fn is_ctor(vm: mut Vm, f0: int) bool:            # can it be called with `new`?
+    f = f0
+    while is_obj(f) and (class_of(vm, f) == C_BOUND or is_proxy(vm, f)):
+        f = proxy_target(vm, f) if is_proxy(vm, f) else vm.heap[vm.heap[addr(f) + O_DATA]]
+    if not is_callable(vm, f):
+        return false
+    if class_of(vm, f) == C_FUNC:
+        k = vm.fns[vm.heap[addr(f) + O_DATA]].kind
+        return k & F_CTOR != 0 or k & (F_ARROW | F_METHOD | F_GEN | F_ASYNC) == 0
+    yes, x, a = own(&vm, f, K_PROTOTYPE)
+    return yes
+
+# eval: in a scope (-1: the global one) with its cell.
+fn eval_code(vm: mut Vm, code: int, scope: int, env: int, strict: bool, this: int) int:
+    if not is_str(code):
+        return code
+    src = text(&vm, code)
+    first = tokenize(&vm, "<eval>", src)
+    if vm.throwing:
+        return UNDEF
+    k = atom(&vm, "eval")
+    kind = F_MODULE | F_EVAL | (F_STRICT if strict or is_strict(&vm, first) else 0) | (F_ARROW if scope >= 0 else 0)
+    vm.fns.push(Fn(-1, k, 0, first, len(vm.toks) - 1, kind, scope, 0, 0, 0, first, 0, 0, -1))
+    for x in [-1, 0, 0, 0, -1, kind, 4, 0]:
+        vm.finfo.push(x)
+    f = new_closure(&vm, len(vm.fns) - 1, env)
+    return call_fn(&vm, f, this, [])
+
+fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) int:
+    a0 = vm.stack[at] if n > 0 else UNDEF
+    a1 = vm.stack[at + 1] if n > 1 else UNDEF
+    match id:
+        # ------------------------------------------------ Object
+        N_OBJECT:  # Object 1
+            if target != UNDEF and target != f:
+                return new_this(&vm, target, C_OBJECT)
+            return boxed(&vm, a0)
+        N_KEYS | N_VALUES | N_ENTRIES:  # Object.keys 1, Object.values 1, Object.entries 1
+            v = a0
+            if v == UNDEF or v == NULL:
+                type_error(&vm, "Cannot convert undefined or null to object")
+                return UNDEF
+            v = boxed(&vm, v)
+            out: [int] = []
+            for k in own_keys(&vm, v, false, false):
+                name = vm.atom_val[k]
+                if id == N_KEYS:
+                    out.push(name)
+                    continue
+                x = get(&vm, v, k)
+                out.push(x if id == N_VALUES else array_v(&vm, [name, x]))
+            return array_v(&vm, out)
+        N_ASSIGN:  # Object.assign 2
+            for i in 1..n:
+                x = arg(vm, at, n, i)
+                copy_props(&vm, a0, x, [], false)
+            return a0
+        N_CREATE:  # Object.create 2
+            if not is_obj(a0) and a0 != NULL:
+                type_error(&vm, "Object prototype may only be an Object or null")
+                return UNDEF
+            o = new_of(&vm, a0, C_OBJECT)
+            if is_obj(a1):
+                for k in own_keys(&vm, a1, false, true):
+                    d = get(&vm, a1, k)
+                    define_from(&vm, o, k, d)
+            return o
+        N_DEFINE:  # Object.defineProperty 3
+            if not is_obj(a0):
+                type_error(&vm, "Object.defineProperty called on non-object")
+                return UNDEF
+            k = to_key(&vm, a1)
+            d = arg(vm, at, n, 2)
+            define_from(&vm, a0, k, d)
+            return a0
+        N_DESC:  # Object.getOwnPropertyDescriptor 2
+            v = boxed(&vm, a0)
+            k = to_key(&vm, a1)
+            yes, x, a = own(&vm, v, k)
+            return desc_object(&vm, x, a) if yes else UNDEF
+        N_NAMES | N_SYMBOLS | N_OWNKEYS:  # Object.getOwnPropertyNames 1, Object.getOwnPropertySymbols 1, Reflect.ownKeys 1
+            v = boxed(&vm, a0)
+            out: [int] = []
+            for k in own_keys(&vm, v, true, true):
+                if id == N_OWNKEYS or is_sym_atom(vm, k) == (id == N_SYMBOLS):
+                    out.push(vm.atom_val[k])
+            return array_v(&vm, out)
+        N_GETPROTO:  # Object.getPrototypeOf 1
+            if is_obj(a0):
+                return get_proto(&vm, a0)
+            p = proto_for(vm, a0)
+            if p == UNDEF:
+                type_error(&vm, "Cannot convert undefined or null to object")
+            return p
+        N_SETPROTO:  # Object.setPrototypeOf 2
+            while is_proxy(vm, a0):
+                a0 = proxy_target(vm, a0)
+            if is_obj(a0):
+                set_proto(&vm, addr(a0), a1)
+            return a0
+        N_FREEZE | N_SEAL | N_PREVENT:  # Object.freeze 1, Object.seal 1, Object.preventExtensions 1
+            while is_proxy(vm, a0):
+                a0 = proxy_target(vm, a0)
+            if is_obj(a0):
+                freeze(&vm, a0, 2 if id == N_FREEZE else 1 if id == N_SEAL else 0)
+            return a0
+        N_ISFROZEN:  # Object.isFrozen 1
+            return bool_v(is_frozen(&vm, a0, 2))
+        N_ISSEALED:  # Object.isSealed 1
+            return bool_v(is_frozen(&vm, a0, 1))
+        N_ISEXT:  # Object.isExtensible 1
+            return bool_v(is_obj(a0) and vm.heap[addr(a0) + O_META] & F_FROZEN == 0)
+        N_IS:  # Object.is 2
+            if is_num(a0) and is_num(a1):
+                return bool_v(math.bits(num_of(a0)) == math.bits(num_of(a1)))
+            return bool_v(same(&vm, a0, a1))
+        N_HASOWN | N_HASOWN2 | N_ISENUM:  # Object.prototype.hasOwnProperty 1, Object.hasOwn 2, Object.prototype.propertyIsEnumerable 1
+            v = a0 if id == N_HASOWN2 else this
+            k = to_key(&vm, a1 if id == N_HASOWN2 else a0)
+            if v == UNDEF or v == NULL:
+                type_error(&vm, "Cannot convert undefined or null to object")
+                return UNDEF
+            v = boxed(&vm, v)
+            yes, x, a = own(&vm, v, k)
+            return bool_v(yes and x != HOLE and (id != N_ISENUM or a & A_ENUM != 0))
+        N_ISPROTO:  # Object.prototype.isPrototypeOf 1
+            v = a0
+            while is_obj(v):
+                v = proto_of(vm, addr(v))
+                if v == this:
+                    return TRUE
+            return FALSE
+        N_VALUEOF:  # Object.prototype.valueOf 0
+            return boxed(&vm, this)
+        N_OBJSTR:  # Object.prototype.toString 0
+            name = "Object"
+            if this == UNDEF:
+                return str_v(&vm, "[object Undefined]")
+            if this == NULL:
+                return str_v(&vm, "[object Null]")
+            k = vm.sym_tag
+            t = get(&vm, this, k)
+            v = unboxed(vm, this)
+            while is_proxy(vm, v) and not is_callable(vm, v):
+                v = proxy_target(vm, v)
+            if is_str(t):
+                name = text(&vm, t)
+            elif is_str(v):
+                name = "String"
+            elif is_num(v):
+                name = "Number"
+            elif v == TRUE or v == FALSE:
+                name = "Boolean"
+            elif is_callable(vm, v):
+                name = "Function"
+            elif is_obj(v):
+                match class_of(vm, v):
+                    C_ARRAY:
+                        name = "Array"
+                    C_ERROR:
+                        name = "Error"
+                    C_DATE:
+                        name = "Date"
+                    C_REGEXP:
+                        name = "RegExp"
+                    C_ARGS:
+                        name = "Arguments"
+                    _:
+                        pass
+            return str_v(&vm, "[object " + name + "]")
+        # ------------------------------------------------ Function
+        N_CALL:  # Function.prototype.call 1
+            args = vm.stack[at + 1..at + n] if n > 1 else []
+            return call_fn(&vm, this, a0, args)
+        N_APPLY:  # Function.prototype.apply 2
+            args = list_like(&vm, a1)
+            return call_fn(&vm, this, a0, args)
+        N_BIND:  # Function.prototype.bind 1
+            if not is_callable(vm, this):
+                type_error(&vm, "Bind must be called on a function")
+                return UNDEF
+            p = proto_of(vm, addr(this))
+            o = new_of(&vm, p, C_BOUND)
+            rest = array_v(&vm, vm.stack[at + 1..at + n] if n > 1 else [])
+            d = alloc(&vm, 3)
+            vm.heap[d] = this
+            vm.heap[d + 1] = a0
+            vm.heap[d + 2] = rest
+            put(&vm, addr(o) + O_DATA, d)
+            nm = get(&vm, this, K_NAME)
+            s = "bound " + to_text(&vm, nm)
+            v = str_v(&vm, s)
+            define(&vm, addr(o), K_NAME, v, A_CONFIG)
+            l = get(&vm, this, K_LENGTH)
+            k = int(to_num(&vm, l)) - max(n - 1, 0)
+            define(&vm, addr(o), K_LENGTH, small(max(k, 0)), A_CONFIG)
+            return o
+        N_FNSTR:  # Function.prototype.toString 0
+            if is_obj(this) and class_of(vm, this) == C_FUNC:
+                g = vm.fns[vm.heap[addr(this) + O_DATA]]
+                a = vm.tpos[g.start] & LOW32
+                b = vm.tpos[max(g.finish - 1, g.start)] & LOW32
+                return str_v(&vm, vm.src[a..b + 1])
+            nm = get(&vm, this, K_NAME)
+            s = "function " + to_text(&vm, nm) + "() { [native code] }"
+            return str_v(&vm, s)
+        N_PROTOFN:  # $.nothing 0
+            return UNDEF
+        N_OFFSET:  # $.offset 1
+            x = to_num(&vm, a0)
+            return num_v(float(time.offset(x / 1000.0)) * 1000.0)
+        N_ZONE:  # $.zone 1
+            x = to_num(&vm, a0)
+            return str_v(&vm, time.format_local(x / 1000.0, "%Z"))
+        N_ISCTOR:  # $.is_ctor 1
+            return bool_v(is_ctor(&vm, a0))
+        N_ESM:  # $.esm 2
+            name = to_text(&vm, a0)
+            src = to_text(&vm, a1)
+            return load_esm(&vm, name, src)
+        N_PLACE:  # $.place 0
+            p = new_place(&vm)
+            return small(p)
+        N_PEEK:  # $.peek 1
+            return vm.heap[as_int(a0)]
+        N_POKE:  # $.poke 2
+            p = as_int(a0)
+            put(&vm, p, a1)
+            return UNDEF
+        N_BINDING:  # $.binding 3
+            p = as_int(vm.stack[at + 2])
+            k = to_key(&vm, a1)
+            push_name(&vm, as_int(a0), k, 7, p)
+            return UNDEF
+        N_ESMSTART:  # $.esm_start 1
+            base = vm.free
+            vm.stack[base] = a0
+            vm.stack[base + 1] = UNDEF
+            vm.free = base + 2
+            r = start_gen(&vm, base, 0)
+            vm.free = base
+            return r
+        N_PRIVATE:  # $.private 1
+            v = new_symbol(&vm, a0)
+            vm.atom_idx[addr(v)] = -2
+            return v
+        N_STAR:  # $.star 0
+            return bool_v(vm.star)
+        N_CONSTRUCT:  # $.construct 3
+            t = arg(vm, at, n, 2)
+            if not is_ctor(&vm, a0) or t != UNDEF and not is_ctor(&vm, t):
+                type_error(&vm, "not a constructor")
+                return UNDEF
+            args = list_like(&vm, a1)
+            return invoke(&vm, a0, UNDEF, args, t if t != UNDEF else a0)
+        N_COMPILE:  # $.compile 2
+            name = to_text(&vm, a0)
+            src = to_text(&vm, a1)
+            return load_module(&vm, name, src)
+        # ------------------------------------------------ Array
+        N_ARRAY:  # Array 1
+            a = new_array(&vm, 2)
+            if n == 1 and is_num(a0):
+                array_len(&vm, addr(a), int(num_of(a0)))
+            else:
+                for i in 0..n:
+                    x = vm.stack[at + i]
+                    array_push(&vm, a, x)
+            if target != UNDEF and target != f:
+                p = get(&vm, target, K_PROTOTYPE)
+                set_proto(&vm, addr(a), p)
+            return a
+        N_ISARRAY:  # Array.isArray 1
+            while is_proxy(vm, a0):
+                a0 = proxy_target(vm, a0)
+            return bool_v(is_obj(a0) and class_of(vm, a0) == C_ARRAY)
+        N_OF:  # Array.of 0
+            return array_v(&vm, vm.stack[at..at + n])
+        N_LIST:  # $.list 1
+            return array_v(&vm, list_of(&vm, a0))
+        N_LIKE:  # $.like 1
+            return array_v(&vm, list_like(&vm, a0))
+        N_PUSH:  # Array.prototype.push 1
+            if not is_obj(this) or class_of(vm, this) != C_ARRAY:
+                l = get(&vm, this, K_LENGTH)
+                k = int(to_num(&vm, l)) if l != UNDEF else 0
+                for i in 0..n:
+                    x = vm.stack[at + i]
+                    set_item(&vm, this, small(k + i), x)
+                set(&vm, this, K_LENGTH, small(k + n))
+                return small(k + n)
+            if vm.heap[addr(this) + O_META] & F_FROZEN != 0:
+                type_error(&vm, "Cannot add property, object is not extensible")
+                return UNDEF
+            for i in 0..n:
+                x = vm.stack[at + i]
+                array_push(&vm, this, x)
+            return int_v(vm.heap[addr(this) + O_EXTRA])
+        N_POP:  # Array.prototype.pop 0
+            o = addr(this)
+            k = vm.heap[o + O_EXTRA]
+            if k == 0:
+                return UNDEF
+            x = vm.heap[vm.heap[o + O_DATA] + k - 1]
+            put(&vm, o + O_EXTRA, k - 1)
+            return x if x != HOLE else UNDEF
+        N_SHIFT:  # Array.prototype.shift 0
+            o = addr(this)
+            k = vm.heap[o + O_EXTRA]
+            if k == 0:
+                return UNDEF
+            e = vm.heap[o + O_DATA]
+            x = vm.heap[e]
+            room = vm.heap[e - 1]                # nothing moves: the array starts one later
+            put(&vm, e, room - 1)
+            put(&vm, o + O_DATA, e + 1)
+            put(&vm, o + O_EXTRA, k - 1)
+            return x if x != HOLE else UNDEF
+        N_UNSHIFT:  # Array.prototype.unshift 1
+            o = addr(this)
+            k = vm.heap[o + O_EXTRA]
+            array_room(&vm, o, k + n)
+            e = vm.heap[o + O_DATA]
+            i = k - 1
+            while i >= 0:
+                y = vm.heap[e + i]
+                put(&vm, e + i + n, y)
+                i -= 1
+            for j in 0..n:
+                y = vm.stack[at + j]
+                put(&vm, e + j, y)
+            put(&vm, o + O_EXTRA, k + n)
+            return int_v(k + n)
+        N_SLICE:  # Array.prototype.slice 2
+            if not is_obj(this) or class_of(vm, this) != C_ARRAY:
+                xs = list_like(&vm, this)
+                a = clamp(iarg(&vm, at, n, 0, 0), len(xs))
+                b = clamp(iarg(&vm, at, n, 1, len(xs)), len(xs))
+                return array_v(&vm, xs[a..max(a, b)])
+            o = addr(this)
+            k = vm.heap[o + O_EXTRA]
+            a = clamp(iarg(&vm, at, n, 0, 0), k)
+            b = max(clamp(iarg(&vm, at, n, 1, k), k), a)
+            r = new_array(&vm, b - a)
+            e = vm.heap[o + O_DATA]
+            to = vm.heap[addr(r) + O_DATA]
+            for i in 0..b - a:
+                vm.heap[to + i] = vm.heap[e + a + i]
+            vm.heap[addr(r) + O_EXTRA] = b - a
+            return r
+        N_SPLICE:  # Array.prototype.splice 2
+            o = addr(this)
+            k = vm.heap[o + O_EXTRA]
+            a = clamp(iarg(&vm, at, n, 0, 0), k)
+            drop = min(max(iarg(&vm, at, n, 1, 0), 0), k - a) if n > 1 else (k - a if n == 1 else 0)
+            more = max(n - 2, 0)
+            e = vm.heap[o + O_DATA]
+            r = array_v(&vm, vm.heap[e + a..e + a + drop])
+            if more > drop:
+                array_room(&vm, o, k + more - drop)
+                e = vm.heap[o + O_DATA]
+                i = k - 1
+                while i >= a + drop:
+                    y = vm.heap[e + i]
+                    put(&vm, e + i + more - drop, y)
+                    i -= 1
+            elif more < drop:
+                for i in a + drop..k:
+                    y = vm.heap[e + i]
+                    put(&vm, e + i + more - drop, y)
+            for j in 0..more:
+                y = vm.stack[at + 2 + j]
+                put(&vm, e + a + j, y)
+            put(&vm, o + O_EXTRA, k + more - drop)
+            return r
+        N_CONCAT:  # Array.prototype.concat 1
+            r = array_v(&vm, list_like(&vm, this))
+            for i in 0..n:
+                x = vm.stack[at + i]
+                if is_obj(x) and class_of(vm, x) == C_ARRAY:
+                    for y in items_of(vm, x):
+                        array_push(&vm, r, y)
+                else:
+                    array_push(&vm, r, x)
+            return r
+        N_JOIN:  # Array.prototype.join 1
+            sep = str_v(&vm, ",") if a0 == UNDEF else to_str(&vm, a0)
+            r = vm.one[256]
+            vm.depth += 1
+            if vm.depth > 500:
+                vm.depth = 0
+                return r
+            xs = list_like(&vm, this)
+            for i in 0..len(xs):
+                if i > 0:
+                    r = concat(&vm, r, sep)
+                x = xs[i]
+                if x != UNDEF and x != NULL and x != HOLE:
+                    x = to_str(&vm, x)
+                    r = concat(&vm, r, x)
+            vm.depth = max(vm.depth - 1, 0)
+            return r
+        N_INDEXOF | N_INCLUDES:  # Array.prototype.indexOf 1, Array.prototype.includes 1
+            xs = list_like(&vm, this)
+            for i in clamp(iarg(&vm, at, n, 1, 0), len(xs))..len(xs):
+                if same(&vm, xs[i], a0) or (id == N_INCLUDES and xs[i] == NAN and a0 == NAN):
+                    return small(i) if id == N_INDEXOF else TRUE
+            return small(-1) if id == N_INDEXOF else FALSE
+        N_LASTINDEX:  # Array.prototype.lastIndexOf 1
+            xs = list_like(&vm, this)
+            i = len(xs) - 1
+            while i >= 0:
+                if same(&vm, xs[i], a0):
+                    return small(i)
+                i -= 1
+            return small(-1)
+        N_REVERSE:  # Array.prototype.reverse 0
+            xs = items_of(vm, this).reversed()
+            for i in 0..len(xs):
+                array_set(&vm, addr(this), i, xs[i])
+            return this
+        N_FILL:  # Array.prototype.fill 1
+            if class_of(vm, this) == C_BYTES:
+                k = vm.heap[addr(this) + O_EXTRA]
+                for i in clamp(iarg(&vm, at, n, 1, 0), k)..clamp(iarg(&vm, at, n, 2, k), k):
+                    elem_set(&vm, addr(this), i, a0)
+                return this
+            k = vm.heap[addr(this) + O_EXTRA]
+            for i in clamp(iarg(&vm, at, n, 1, 0), k)..clamp(iarg(&vm, at, n, 2, k), k):
+                array_set(&vm, addr(this), i, a0)
+            return this
+        N_AVALUES:  # Array.prototype.values 0
+            return new_iter(&vm, this, I_VALUES)
+        N_AKEYS:  # Array.prototype.keys 0
+            return new_iter(&vm, this, I_KEYS)
+        N_AENTRIES:  # Array.prototype.entries 0
+            return new_iter(&vm, this, I_PAIRS)
+        N_ITNEXT:  # $.iter_next 0
+            done, v = iter_next(&vm, this)
+            return iter_result(&vm, done, v)
+        # ------------------------------------------------ generators
+        N_GNEXT | N_GTHROW | N_GRETURN:  # $.gen_next 1, $.gen_throw 1, $.gen_return 1
+            if not is_obj(this) or class_of(vm, this) != C_GEN:
+                type_error(&vm, "next method called on incompatible receiver")
+                return UNDEF
+            done, v = resume(&vm, this, 0 if id == N_GNEXT else 1 if id == N_GTHROW else 2, a0)
+            return iter_result(&vm, done, v) if not vm.throwing else UNDEF
+        N_WAITS:  # $.waits 0
+            return bool_v(vm.waits)
+        N_JOB:  # $.job 2
+            vm.jobs.push(a0)
+            vm.jobs.push(a1)
+            return UNDEF
+        N_PROMISE:  # $.promise 1
+            p = vm.p_promise
+            return new_of(&vm, a0 if is_obj(a0) else p, C_PROMISE)
+        N_CLASSOF:  # $.class 1
+            return small(class_of(vm, a0)) if is_obj(a0) else small(-1)
+        # ------------------------------------------------ String
+        N_STRING:  # String 1
+            s = vm.one[256]
+            if n > 0:
+                if a0 >> 48 == G_SYM:
+                    s = str_v(&vm, "Symbol(" + sym_name(&vm, a0) + ")")
+                else:
+                    s = to_str(&vm, a0)
+            if target != UNDEF:
+                return boxed(&vm, s)
+            return s
+        N_CHARS:  # String.fromCharCode 1
+            us: [int] = []
+            for i in 0..n:
+                x = vm.stack[at + i]
+                us.push(to_i32(&vm, x) & 0xFFFF)
+            return units_v(&vm, us)
+        N_POINTS:  # String.fromCodePoint 1
+            us: [int] = []
+            for i in 0..n:
+                x = vm.stack[at + i]
+                c = to_i32(&vm, x)
+                if c < 0 or c > 0x10FFFF:
+                    throw_error(&vm, "RangeError", "Invalid code point")
+                    return UNDEF
+                if c >= 0x10000:
+                    us.push(0xD800 + ((c - 0x10000) >> 10))
+                    c = 0xDC00 + ((c - 0x10000) & 1023)
+                us.push(c)
+            return units_v(&vm, us)
+        N_CODE | N_POINT:  # String.prototype.charCodeAt 1, String.prototype.codePointAt 1
+            s = to_str(&vm, this)
+            i = iarg(&vm, at, n, 0, 0)
+            if i < 0 or i >= str_len(vm, s):
+                return NAN if id == N_CODE else UNDEF
+            p = flat(&vm, s)
+            c = unit(vm, p, i)
+            if id == N_POINT and c >= 0xD800 and c < 0xDC00 and i + 1 < str_len(vm, s):
+                d = unit(vm, p, i + 1)
+                if d >= 0xDC00 and d < 0xE000:
+                    c = 0x10000 + ((c - 0xD800) << 10) + (d - 0xDC00)
+            return small(c)
+        N_CHARAT | N_AT:  # String.prototype.charAt 1, String.prototype.at 1
+            s = to_str(&vm, this)
+            i = iarg(&vm, at, n, 0, 0)
+            if id == N_AT and i < 0:
+                i += str_len(vm, s)
+            if i < 0 or i >= str_len(vm, s):
+                return vm.one[256] if id == N_CHARAT else UNDEF
+            return sub_str(&vm, s, i, i + 1)
+        N_SINDEX | N_SINCL:  # String.prototype.indexOf 1, String.prototype.includes 1
+            s = to_str(&vm, this)
+            t = to_str(&vm, a0)
+            i = find_str(&vm, s, t, max(iarg(&vm, at, n, 1, 0), 0))
+            return small(i) if id == N_SINDEX else bool_v(i >= 0)
+        N_SLAST:  # String.prototype.lastIndexOf 1
+            s = to_str(&vm, this)
+            t = to_str(&vm, a0)
+            p = flat(&vm, s)
+            q = flat(&vm, t)
+            m = vm.heap[q + 1]
+            size = vm.heap[p + 1]
+            i = min(iarg(&vm, at, n, 1, size), size - m)
+            while i >= 0:
+                k = 0
+                while k < m and unit(vm, p, i + k) == unit(vm, q, k):
+                    k += 1
+                if k == m:
+                    return small(i)
+                i -= 1
+            return small(-1)
+        N_STARTS | N_ENDS:  # String.prototype.startsWith 1, String.prototype.endsWith 1
+            s = to_str(&vm, this)
+            t = to_str(&vm, a0)
+            p = flat(&vm, s)
+            q = flat(&vm, t)
+            m = vm.heap[q + 1]
+            size = vm.heap[p + 1]
+            i = iarg(&vm, at, n, 1, 0) if id == N_STARTS else iarg(&vm, at, n, 1, size) - m
+            if i < 0 or i + m > vm.heap[p + 1]:
+                return FALSE
+            for k in 0..m:
+                if unit(vm, p, i + k) != unit(vm, q, k):
+                    return FALSE
+            return TRUE
+        N_SSLICE | N_SUBSTRING | N_SUBSTR:  # String.prototype.slice 2, String.prototype.substring 2, String.prototype.substr 2
+            s = to_str(&vm, this)
+            m = str_len(vm, s)
+            a = iarg(&vm, at, n, 0, 0)
+            b = iarg(&vm, at, n, 1, m)
+            if id == N_SUBSTRING:
+                a = min(max(a, 0), m)
+                b = min(max(b, 0), m)
+                return sub_str(&vm, s, min(a, b), max(a, b))
+            a = clamp(a, m)
+            b = clamp(b, m) if id == N_SSLICE else min(a + max(b, 0), m)
+            return sub_str(&vm, s, a, b)
+        N_UPPER | N_LOWER:  # String.prototype.toUpperCase 0, String.prototype.toLowerCase 0
+            s = to_str(&vm, this)
+            return recase(&vm, s, id == N_UPPER)
+        N_TRIM | N_TRIML | N_TRIMR:  # String.prototype.trim 0, String.prototype.trimStart 0, String.prototype.trimEnd 0
+            s = to_str(&vm, this)
+            p = flat(&vm, s)
+            a = 0
+            b = vm.heap[p + 1]
+            while id != N_TRIMR and a < b and is_space(unit(vm, p, a)):
+                a += 1
+            while id != N_TRIML and b > a and is_space(unit(vm, p, b - 1)):
+                b -= 1
+            return sub_str(&vm, s, a, b)
+        N_REPEAT:  # String.prototype.repeat 1
+            s = to_str(&vm, this)
+            k = iarg(&vm, at, n, 0, 0)
+            if k < 0:
+                throw_error(&vm, "RangeError", f"Invalid count value: {k}")
+                return UNDEF
+            r = vm.one[256]
+            while k > 0:
+                if k & 1 == 1:
+                    r = concat(&vm, r, s)
+                s = concat(&vm, s, s)
+                k = k >> 1
+            return r
+        N_PADS | N_PADE:  # String.prototype.padStart 2, String.prototype.padEnd 2
+            s = to_str(&vm, this)
+            want = iarg(&vm, at, n, 0, 0) - str_len(vm, s)
+            fill = str_v(&vm, " ") if a1 == UNDEF else to_str(&vm, a1)
+            if want <= 0 or str_len(vm, fill) == 0:
+                return s
+            r = fill
+            while str_len(vm, r) < want:
+                r = concat(&vm, r, fill)
+            r = sub_str(&vm, r, 0, want)
+            return concat(&vm, r, s) if id == N_PADS else concat(&vm, s, r)
+        N_SPLIT:  # $.split 2
+            s = to_str(&vm, this)
+            most = iarg(&vm, at, n, 1, 4294967295)
+            r = new_array(&vm, 4)
+            if a0 == UNDEF:
+                array_push(&vm, r, s)
+                return r
+            t = to_str(&vm, a0)
+            m = str_len(vm, t)
+            k = str_len(vm, s)
+            i = 0
+            while vm.heap[addr(r) + O_EXTRA] < most:
+                j = find_str(&vm, s, t, i) if m > 0 else i + 1
+                if m == 0 and i >= k:
+                    break
+                if j < 0 or (m == 0 and j > k):
+                    x = sub_str(&vm, s, i, k)
+                    array_push(&vm, r, x)
+                    break
+                x = sub_str(&vm, s, i, j)
+                array_push(&vm, r, x)
+                i = j + m
+            return r
+        N_SCAT:  # String.prototype.concat 1
+            s = to_str(&vm, this)
+            for i in 0..n:
+                x = sarg(&vm, at, n, i)
+                s = concat(&vm, s, x)
+            return s
+        N_LOCALE:  # String.prototype.localeCompare 1
+            s = to_text(&vm, this)
+            t = to_text(&vm, a0)
+            x = s.lower()
+            y = t.lower()
+            if x != y:
+                return small(-1 if x < y else 1)
+            return small(0 if s == t else -1 if s > t else 1)
+        N_SSTR:  # String.prototype.toString 0
+            return unboxed(vm, this)
+        N_SITER:  # $.str_iter 0
+            s = to_str(&vm, this)
+            return new_iter(&vm, s, I_CHARS)
+        N_NORMAL:  # String.prototype.normalize 0
+            return to_str(&vm, this)
+        # ------------------------------------------------ Number, Math
+        N_NUMBER:  # Number 1
+            x = num_v(to_num(&vm, a0)) if n > 0 else small(0)
+            return boxed(&vm, x) if target != UNDEF else x
+        N_BOOLEAN:  # Boolean 1
+            x = bool_v(truthy(vm, a0))
+            return boxed(&vm, x) if target != UNDEF else x
+        N_BIGINT:  # BigInt 1
+            v = to_prim(&vm, a0, 2)
+            if v >> 48 == G_BIG:
+                return v
+            if is_num(v):
+                x = num_of(v)
+                if x != math.floor(x) or x - x != 0.0:
+                    throw_error(&vm, "RangeError", f"The number {to_text(&vm, v)} cannot be converted to a BigInt because it is not an integer")
+                    return UNDEF
+                return big_v(&vm, big_from_float(x))
+            if v == TRUE or v == FALSE:
+                return big_v(&vm, big_int(1 if v == TRUE else 0))
+            s = to_text(&vm, v)
+            match big_parse(s):
+                Some(x):
+                    return big_v(&vm, x)
+                None:
+                    throw_error(&vm, "SyntaxError", f"Cannot convert {s} to a BigInt")
+                    return UNDEF
+        N_NUMSTR | N_BIGSTR:  # Number.prototype.toString 1, BigInt.prototype.toString 1
+            v = unboxed(vm, this)
+            base = iarg(&vm, at, n, 0, 10)
+            if v >> 48 == G_BIG:
+                return str_v(&vm, big_text(big_of(vm, v), base))
+            if base == 10 or not is_num(v):
+                return to_str(&vm, v)
+            return str_v(&vm, radix_text(num_of(v), base))
+        N_FIXED:  # Number.prototype.toFixed 1
+            v = unboxed(vm, this)
+            return str_v(&vm, to_fixed(num_of(v), iarg(&vm, at, n, 0, 0)))
+        N_NUMVAL:  # Number.prototype.valueOf 0
+            return unboxed(vm, this)
+        N_PARSEINT:  # parseInt 2
+            s = to_text(&vm, a0).trim()
+            base = iarg(&vm, at, n, 1, 0)
+            neg = s.starts_with("-")
+            if neg or s.starts_with("+"):
+                s = s[1..]
+            if (base == 0 or base == 16) and (s.starts_with("0x") or s.starts_with("0X")):
+                s = s[2..]
+                base = 16
+            if base == 0:
+                base = 10
+            x = 0.0
+            k = 0
+            while k < len(s):
+                c = s.byte(k) | 32
+                d = c - 87 if c >= 97 and c <= 122 else s.byte(k) - 48 if s.byte(k) >= 48 and s.byte(k) <= 57 else 99
+                if d >= base:
+                    break
+                x = x * float(base) + float(d)
+                k += 1
+            if k == 0:
+                return NAN
+            return num_v(-x if neg else x)
+        N_PARSEFLOAT:  # parseFloat 1
+            s = to_text(&vm, a0).trim()
+            if s.starts_with("Infinity"):
+                return math.bits(math.from_bits(0x7FF0000000000000))
+            k = number_length(s)
+            return num_v(parse_num(s[..k])) if k > 0 else NAN
+        N_ISNAN:  # isNaN 1
+            x = to_num(&vm, a0)
+            return bool_v(x != x)
+        N_ISFINITE:  # isFinite 1
+            x = to_num(&vm, a0)
+            return bool_v(x - x == 0.0)
+        N_NISINT:  # Number.isInteger 1
+            return bool_v(is_num(a0) and num_of(a0) - num_of(a0) == 0.0 and math.floor(num_of(a0)) == num_of(a0))
+        N_FLOOR:  # Math.floor 1
+            return num_v(math.floor(to_num(&vm, a0)))
+        N_CEIL:  # Math.ceil 1
+            return num_v(math.ceil(to_num(&vm, a0)))
+        N_ROUND:  # Math.round 1
+            x = to_num(&vm, a0)
+            y = math.floor(x)
+            r = y + 1.0 if x - y >= 0.5 else y
+            return num_v(r if r != 0.0 or math.bits(x) >= 0 else -0.0)
+        N_TRUNC:  # Math.trunc 1
+            x = to_num(&vm, a0)
+            return num_v(math.floor(x) if x > 0.0 else math.ceil(x))
+        N_ABS:  # Math.abs 1
+            return num_v(abs(to_num(&vm, a0)))
+        N_SQRT:  # Math.sqrt 1
+            return num_v(math.sqrt(to_num(&vm, a0)))
+        N_LOG:  # Math.log 1
+            return num_v(math.log(to_num(&vm, a0)))
+        N_EXP:  # Math.exp 1
+            return num_v(math.exp(to_num(&vm, a0)))
+        N_SIN:  # Math.sin 1
+            return num_v(math.sin(to_num(&vm, a0)))
+        N_COS:  # Math.cos 1
+            return num_v(math.cos(to_num(&vm, a0)))
+        N_ATAN | N_ASIN | N_ACOS:  # Math.atan 1, Math.asin 1, Math.acos 1
+            x = to_num(&vm, a0)
+            return num_v(atan(x) if id == N_ATAN else asin(x) if id == N_ASIN else acos(x))
+        N_ATAN2:  # Math.atan2 2
+            y = to_num(&vm, a0)
+            x = to_num(&vm, a1)
+            return num_v(atan2(y, x))
+        N_FROUND:  # Math.fround 1
+            return num_v(f32_float(float_f32(to_num(&vm, a0))))
+        N_EVAL:  # eval 1
+            g = vm.global
+            return eval_code(&vm, a0, -1, 0, false, g)
+        N_PROXY:  # $.proxy 2
+            return new_proxy(&vm, a0, a1)
+        N_REVOKE:  # $.revoke 1
+            p = addr(a0) + O_EXTRA
+            put(&vm, p, NULL)
+            return UNDEF
+        N_GETAS:  # $.get_as 3
+            k = to_key(&vm, a1)
+            if not is_obj(a0):
+                type_error(&vm, "Reflect.get called on non-object")
+                return UNDEF
+            return get_as(&vm, a0, vm.stack[at + 2] if n > 2 else a0, k, -1)
+        N_POW:  # Math.pow 2
+            return num_v(power(to_num(&vm, a0), to_num(&vm, a1)))
+        N_CLZ:  # Math.clz32 1
+            x = to_i32(&vm, a0) & LOW32
+            k = 32
+            while x > 0:
+                x = x >> 1
+                k -= 1
+            return small(k)
+        N_IMUL:  # Math.imul 2
+            x = to_i32(&vm, a0)
+            y = to_i32(&vm, a1)
+            return small(x * y)
+        N_MIN | N_MAX:  # Math.min 2, Math.max 2
+            best = math.from_bits(0x7FF0000000000000 if id == N_MIN else 0xFFF0000000000000)
+            for i in 0..n:
+                x = to_num(&vm, vm_at(vm, at + i))
+                if x != x:
+                    return NAN
+                if (id == N_MIN and x < best) or (id == N_MAX and x > best):
+                    best = x
+            return num_v(best)
+        N_RANDOM:  # Math.random 0
+            x = vm.random
+            vm.diced = true
+            x ^= x << 13
+            x ^= x >>> 7
+            x ^= x << 17
+            vm.random = x
+            return math.bits(float(x >>> 11) / 9007199254740992.0)
+        # ------------------------------------------------ JSON
+        N_JPARSE:  # $.json_parse 1
+            s = to_str(&vm, a0)
+            p = flat(&vm, s)
+            i = 0
+            v = json_read(&vm, s, p, &i)
+            if not vm.throwing:
+                i = json_ws(vm, p, i)
+                if i < vm.heap[p + 1]:
+                    return json_error(&vm, p, i)
+            return v
+        N_JSTR:  # JSON.stringify 3
+            gap = ""
+            g = arg(vm, at, n, 2)
+            if is_num(g):
+                gap = " ".repeat(min(int(num_of(g)), 10))
+            elif is_str(g):
+                gap = text(&vm, g)
+            only: [int] = []
+            if is_obj(a1) and class_of(vm, a1) == C_ARRAY:
+                for x in items_of(vm, a1):
+                    only.push(to_key(&vm, x))
+            out = ""
+            h = UNDEF
+            if is_callable(vm, a1):
+                h = new_object(&vm)
+                define(&vm, addr(h), 0, a0, A_ALL)
+            vm.depth = 0
+            yes = json_write(&vm, h, 0, a0, a1 if is_callable(vm, a1) else UNDEF, only, gap, "", &out)
+            vm.depth = 0
+            return str_v(&vm, out) if yes and not vm.throwing else UNDEF
+        # ------------------------------------------------ Map, Set
+        N_NEWMAP:  # $.map 2
+            return new_map(&vm, a0, as_int(a1))
+        N_MGET:  # Map.prototype.get 1
+            k = norm(&vm, a0)
+            t = table_of(&vm, this)
+            e = map_find(vm, t, k)
+            return vm.heap[e + 2] if e != 0 else UNDEF
+        N_MHAS:  # Map.prototype.has 1
+            k = norm(&vm, a0)
+            t = table_of(&vm, this)
+            return bool_v(map_find(vm, t, k) != 0)
+        N_MSET:  # Map.prototype.set 2
+            t = table_of(&vm, this)
+            if t != 0:
+                map_put(&vm, t, a0, a1)
+            return this
+        N_SADD:  # Set.prototype.add 1
+            t = table_of(&vm, this)
+            if t != 0:
+                map_put(&vm, t, a0, a0)
+            return this
+        N_MDEL:  # Map.prototype.delete 1
+            t = table_of(&vm, this)
+            return bool_v(t != 0 and map_drop(&vm, t, a0))
+        N_MCLEAR:  # Map.prototype.clear 0
+            t = table_of(&vm, this)
+            for i in 0..vm.heap[t + 1]:
+                e = vm.heap[t + 4] + i * 4
+                if vm.heap[e] != HOLE:
+                    k = vm.heap[e]
+                    map_drop(&vm, t, k)
+            return UNDEF
+        N_MSIZE:  # $.map_size 0
+            t = table_of(&vm, this)
+            return small(vm.heap[t + 2])
+        N_MKEYS:  # Map.prototype.keys 0
+            return new_iter(&vm, this, I_MKEYS)
+        N_MVALUES:  # Map.prototype.values 0
+            return new_iter(&vm, this, I_MVALUES)
+        N_MENTRIES:  # Map.prototype.entries 0
+            return new_iter(&vm, this, I_MPAIRS)
+        # ------------------------------------------------ Symbol, Error, RegExp
+        N_SYMBOL:  # Symbol 0
+            d = UNDEF if a0 == UNDEF else to_str(&vm, a0)
+            return new_symbol(&vm, d)
+        N_SYMDESC:  # $.symbol_text 0
+            v = unboxed(vm, this)
+            return symbol_text(vm, v)
+        N_ERROR:  # Error 1
+            p = vm.p_error
+            if target != UNDEF:
+                q = get(&vm, target, K_PROTOTYPE)
+                if is_obj(q):
+                    p = q
+            e = new_of(&vm, p, C_ERROR)
+            if a0 != UNDEF:
+                m = to_str(&vm, a0)
+                define(&vm, addr(e), K_MESSAGE, m, A_HIDDEN)
+            if is_obj(a1):
+                k = atom(&vm, "cause")
+                if has(&vm, a1, k):
+                    x = get(&vm, a1, k)
+                    define(&vm, addr(e), k, x, A_HIDDEN)
+            set_stack(&vm, e)
+            return e
+        N_CAPTURE:  # Error.captureStackTrace 1
+            set_stack(&vm, a0)
+            return UNDEF
+        N_REGEXP:  # RegExp 2
+            s = a0
+            fl = a1
+            if is_obj(a0) and class_of(vm, a0) == C_REGEXP:
+                s = vm.heap[addr(a0) + O_EXTRA]
+                if fl == UNDEF:
+                    fl = flags_v(&vm, a0)
+            s = str_v(&vm, "(?:)") if s == UNDEF else to_str(&vm, s)
+            fl = vm.one[256] if fl == UNDEF else to_str(&vm, fl)
+            r = new_regexp(&vm, s, fl)
+            if target != UNDEF and target != f and not vm.throwing:
+                p = get(&vm, target, K_PROTOTYPE)
+                set_proto(&vm, addr(r), p)
+            return r
+        N_EXEC:  # $.exec 1
+            return exec(&vm, this, a0)
+        N_RXFLAGS:  # $.regex_flags 0
+            return flags_v(&vm, this)
+        N_RXSOURCE:  # $.regex_source 0
+            return vm.heap[addr(this) + O_EXTRA]
+        N_REPLACE:  # $.replace 2
+            return replace_all(&vm, this, a0, a1)
+        # ------------------------------------------------ bytes
+        N_BYTES:  # $.bytes 1
+            if is_num(a0):
+                return new_bytes(&vm, int(num_of(a0)))
+            xs = list_like(&vm, a0)
+            o = new_bytes(&vm, len(xs))
+            p = vm.heap[addr(o) + O_DATA]
+            for i in 0..len(xs):
+                x = to_i32(&vm, xs[i])
+                vm.chars[p + i] = byte(x)
+            return o
+        N_LENOF:  # $.length_of 1
+            return small(vm.heap[addr(a0) + O_EXTRA])
+        N_TYPED:  # $.typed 5
+            # kind, prototype, the bytes it is a view of (or undefined: new ones), their first, how many elements
+            a2 = vm.stack[at + 2]
+            kind = as_int(a0)
+            from_ = iarg(&vm, at, n, 3, 0)
+            k = iarg(&vm, at, n, 4, 0)
+            o = new_of(&vm, a1, C_BYTES)
+            m = vm.heap[addr(o) + O_META] | (kind << E_SHIFT)
+            put(&vm, addr(o) + O_META, m)
+            d = 0
+            if is_obj(a2):
+                d = vm.heap[addr(a2) + O_DATA] + from_
+            else:
+                x = new_bytes(&vm, k * elem_size(kind))
+                d = vm.heap[addr(x) + O_DATA]
+            put(&vm, addr(o) + O_DATA, d)
+            put(&vm, addr(o) + O_EXTRA, k)
+            return o
+        N_COPYIN:  # $.copy_in 3
+            xs = list_like(&vm, a1)
+            to = iarg(&vm, at, n, 2, 0)
+            for i in 0..len(xs):
+                elem_set(&vm, addr(a0), to + i, xs[i])
+            return a0
+        N_UTF8:  # $.utf8 1
+            s = to_text(&vm, a0)
+            return bytes_of(&vm, s)
+        N_UNUTF8:  # $.text 1
+            return str_v(&vm, bytes_text(vm, a0))
+        N_SUBBYTES:  # $.sub_bytes 3
+            p = proto_of(vm, addr(a0))
+            kind = elem_kind(vm, addr(a0))
+            k = vm.heap[addr(a0) + O_EXTRA]
+            a = clamp(iarg(&vm, at, n, 1, 0), k)
+            b = clamp(iarg(&vm, at, n, 2, k), k)
+            o = new_of(&vm, p, C_BYTES)
+            d = vm.heap[addr(a0) + O_DATA] + a * elem_size(kind)
+            m = vm.heap[addr(o) + O_META] | (kind << E_SHIFT)
+            put(&vm, addr(o) + O_META, m)
+            put(&vm, addr(o) + O_DATA, d)
+            put(&vm, addr(o) + O_EXTRA, max(b - a, 0))
+            return o
+        # ------------------------------------------------ the system
+        N_PRINT:  # $.print 2
+            s = to_text(&vm, a0)
+            if a1 == TRUE:
+                os.flush()
+                os.eprint(s)
+            else:
+                print(s)
+            return UNDEF
+        N_READ:  # $.read 1
+            p = to_text(&vm, a0)
+            k = path_kind(p)
+            if k != 1:
+                saw_kind(&vm, p, k)
+                return UNDEF
+            s = fs.read(p)
+            saw_file(&vm, p, s)
+            return str_v(&vm, s)
+        N_READB:  # $.read_bytes 1
+            p = to_text(&vm, a0)
+            k = path_kind(p)
+            if k != 1:
+                saw_kind(&vm, p, k)
+                return UNDEF
+            s = fs.read(p)
+            saw_file(&vm, p, s)
+            return bytes_of(&vm, s)
+        N_EXISTS:  # $.exists 1
+            p = to_text(&vm, a0)
+            k = path_kind(p)
+            saw_kind(&vm, p, k)
+            return small(k)
+        N_TRANSPILE:  # $.transpile 6
+            src = to_text(&vm, a0)
+            file = to_text(&vm, a1)
+            p = [vm.stack[at + 2], vm.stack[at + 3], vm.stack[at + 4], vm.stack[at + 5]]
+            how = to_text(&vm, p[0])
+            from_ = to_text(&vm, p[1])
+            factory = to_text(&vm, p[2])
+            frag = to_text(&vm, p[3])
+            o = ts.opts()
+            o.esm = true
+            o.use_define = true
+            o.preserve = true
+            o.tsx = how.starts_with("t")
+            o.file_name = file
+            match how.byte(len(how) - 1):
+                97:
+                    o.jsx = ts.JSX_AUTO
+                100:
+                    o.jsx = ts.JSX_DEV
+                112:
+                    o.jsx = ts.JSX_PRESERVE
+                _:
+                    o.jsx = ts.JSX_REACT
+            o.jsx_source = from_
+            o.jsx_factory = factory
+            o.jsx_frag = frag
+            r = ts.transpile_with(src, o, ts.empty_project(), file)
+            if r.err != "":
+                type_error(&vm, f"{file}: {r.err}")
+                return UNDEF
+            return str_v(&vm, r.head + r.code)
+        N_ISESM:  # $.is_esm 1
+            s = to_text(&vm, a0)
+            return bool_v(ts.is_es_module(s))
+        N_BUNDLED:  # $.bundled 0
+            return str_v(&vm, VITE)
+        N_REAL:  # $.real 1
+            p = to_text(&vm, a0)
+            r = fs.realpath(p)
+            if vm.tracing:
+                saw(&vm, "P", p, r)
+            return str_v(&vm, r if r != "" else p)
+        N_LISTDIR:  # $.list_dir 1
+            p = to_text(&vm, a0)
+            out: [int] = []
+            for x in fs.list(p):
+                out.push(str_v(&vm, x))
+            if vm.tracing:
+                saw(&vm, "L", p, list_hash(p))
+            return array_v(&vm, out)
+        N_CWD:  # $.cwd 0
+            return str_v(&vm, os.cwd())
+        N_ENV:  # $.env 1
+            k = to_text(&vm, a0)
+            v = os.env(k, "\x01")
+            if vm.tracing:
+                vm.seen["E " + k] = short_hash(v)
+            return str_v(&vm, v) if v != "\x01" else UNDEF
+        N_ENVNAMES:  # $.env_names 1
+            p = to_text(&vm, a0)
+            out: [int] = []
+            l = env_names(p)
+            if vm.tracing and p != "":
+                vm.seen["V " + p] = short_hash("\n".join(l))
+            for x in l:
+                out.push(str_v(&vm, x))
+            return array_v(&vm, out)
+        N_ARGV:  # $.argv 0
+            out: [int] = []
+            for x in os.args():
+                out.push(str_v(&vm, x))
+            return array_v(&vm, out)
+        N_NOW:  # $.now 0
+            if vm.tracing and (len(vm.clock) == 0 or vm.clock[len(vm.clock) - 1] != int(time.now() * 1000.0)):
+                vm.clock.push(int(time.now() * 1000.0))
+            return num_v(math.floor(time.now() * 1000.0))
+        N_MONO:  # $.mono 0
+            return num_v(float(time.mono_ns()) / 1000000.0)
+        N_EXIT:  # $.exit 1
+            os.exit(iarg(&vm, at, n, 0, 0))
+            return UNDEF
+        N_HIDE:  # $.hide 3
+            k = to_key(&vm, a1)
+            x = arg(vm, at, n, 2)
+            define_item(&vm, a0, k, x, A_HIDDEN)
+            return UNDEF
+        N_ENUM:  # $.enumerable 2
+            k = to_key(&vm, a1)
+            yes, x, a = own(&vm, a0, k)
+            return bool_v(yes and a & A_ENUM != 0)
+        N_UNBOX:  # $.unbox 1
+            return unboxed(vm, a0)
+        N_SLEEP:  # $.sleep 1
+            task.sleep(int(to_num(&vm, a0)) + 1)
+            return UNDEF
+        N_HASH:  # $.hash 2
+            s = bytes_text(vm, a1)
+            match to_text(&vm, a0):
+                "sha256":
+                    return bytes_of(&vm, crypto.sha256(s))
+                "sha1":
+                    return bytes_of(&vm, crypto.sha1(s))
+                "sha512":
+                    return bytes_of(&vm, crypto.sha512(s))
+                "md5":
+                    return bytes_of(&vm, md5(s))
+                _:
+                    return UNDEF
+        N_WRITE:  # $.write 3
+            add = truthy(vm, vm.stack[at + 2]) if n > 2 else false
+            p = to_text(&vm, a0)
+            x = bytes_text(vm, a1) if is_obj(a1) else to_text(&vm, a1)
+            ok = fs.append(p, x) if add else fs.write(p, x)
+            made(&vm, p)
+            return bool_v(ok)
+        N_STAT:  # $.stat 1
+            p = to_text(&vm, a0)
+            i = fs.stat(p)
+            saw_kind(&vm, p, 0 if not i.exists else 2 if i.is_dir else 1)
+            return array_v(&vm, [small(0 if not i.exists else 2 if i.is_dir else 1), int_v(i.size), num_v(float(int(i.modified * 1000.0)))])
+        N_MKDIR:  # $.mkdir 1
+            p = to_text(&vm, a0)
+            ok = fs.mkdir(p)
+            made(&vm, p)
+            return bool_v(ok)
+        N_REMOVE:  # $.remove 1
+            p = to_text(&vm, a0)
+            ok = fs.remove_all(p)
+            made(&vm, p)
+            return bool_v(ok)
+        N_RENAME:  # $.rename 2
+            p = to_text(&vm, a0)
+            q = to_text(&vm, a1)
+            ok = fs.rename(p, q)
+            made(&vm, p)
+            made(&vm, q)
+            return bool_v(ok)
+        N_COPY:  # $.copy 2
+            p = to_text(&vm, a0)
+            q = to_text(&vm, a1)
+            ok = fs.copy(p, q)
+            made(&vm, q)
+            return bool_v(ok)
+        N_SYSTEM:  # $.system 0
+            p = str_v(&vm, "darwin" if os.name() == "macos" else "win32" if os.name() == "windows" else os.name())
+            return array_v(&vm, [p, small(os.cpu_count())])
+        N_COMPRESS:  # $.compress 2
+            k = to_text(&vm, a0)
+            x = bytes_text(vm, a1) if is_obj(a1) else to_text(&vm, a1)
+            return bytes_of(&vm, compress.gzip(x, 6) if k == "gzip" else compress.zlib(x, 6) if k == "zlib" else compress.deflate(x, 6))
+        N_COMMAND:  # $.command 4
+            rest = [vm.stack[at + 2], vm.stack[at + 3]]
+            cmd = to_text(&vm, a0)
+            args: [str] = []
+            k = list_like(&vm, a1)
+            for x in k:
+                args.push(to_text(&vm, x))
+            input = to_text(&vm, rest[0])
+            dir = to_text(&vm, rest[1])
+            r = run_in(cmd, args, input, dir)
+            if vm.tracing:
+                vm.seen["C " + (dir if dir != "" else vm.cwd) + "\0" + input + "\0" + cmd + "\0" + "\0".join(args)] = short_hash(str(r.status) + r.out)
+            o = str_v(&vm, r.out)
+            e = str_v(&vm, r.err)
+            w = str_v(&vm, cmd)
+            return array_v(&vm, [small(r.status), o, e, w])
+        N_MEM:  # $.memory 0
+            return array_v(&vm, [int_v(vm.top - FIRST), int_v(vm.ctop), int_v(len(vm.code)), int_v(len(vm.fns))])
+        _:
+            type_error(&vm, "not a function")
+            return UNDEF
+    return UNDEF
+
+fn vm_at(vm: Vm, i: int) int:
+    return vm.stack[i]
+
+fn table_of(vm: mut Vm, v: int) int:
+    if is_obj(v):
+        c = class_of(vm, v)
+        if c == C_MAP or c == C_SET or c == C_WEAKMAP or c == C_WEAKSET:
+            return vm.heap[addr(v) + O_DATA]
+    type_error(&vm, "Method called on incompatible receiver")
+    return vm.empty_table
+
+fn sym_name(vm: mut Vm, v: int) str:
+    d = symbol_text(vm, v)
+    return "" if d == UNDEF else text(&vm, d)
+
+fn list_like(vm: mut Vm, v: int) [int]:          # an array's, a string's or an array-like's elements
+    if is_obj(v) and class_of(vm, v) == C_ARRAY:
+        return items_of(vm, v)
+    out: [int] = []
+    if v == UNDEF or v == NULL:
+        return out
+    l = get(&vm, v, K_LENGTH)
+    if l == UNDEF or vm.throwing:
+        return out
+    k = int(to_num(&vm, l))
+    for i in 0..k:
+        x = get_item(&vm, v, small(i))
+        out.push(x)
+    return out
+
+fn flags_v(vm: mut Vm, r: int) int:
+    f = vm.regs[vm.heap[addr(r) + O_DATA]].flags
+    s = ""
+    for ch in "dgimsuvy":
+        if f & (1 << "gimsuydv".find(ch)) != 0 and not (ch == "u" and f & RF_V != 0):
+            s += ch
+    return str_v(&vm, s)
+
+fn last_index(vm: mut Vm, r: int) int:
+    k = vm.a_last
+    v = get(&vm, r, k)
+    return int(to_num(&vm, v))
+
+fn exec(vm: mut Vm, r: int, s0: int) int:        # RegExp.prototype.exec
+    if not is_obj(r) or class_of(vm, r) != C_REGEXP:
+        type_error(&vm, "Receiver is not a RegExp")
+        return UNDEF
+    s = to_str(&vm, s0)
+    id = vm.heap[addr(r) + O_DATA]
+    fl = vm.regs[id].flags
+    moves = fl & (RF_G | RF_Y) != 0
+    start = last_index(&vm, r) if moves else 0
+    caps: [int] = []
+    if start <= str_len(vm, s):
+        caps = rx_find(&vm, id, s, start, fl & RF_Y != 0)
+    k = vm.a_last
+    if len(caps) == 0:
+        if moves:
+            set(&vm, r, k, small(0))
+        return NULL
+    if moves:
+        set(&vm, r, k, small(caps[1]))
+    return match_result(&vm, id, s, caps)
+
+fn match_result(vm: mut Vm, id: int, s: int, caps: [int]) int:
+    a = new_array(&vm, len(caps) / 2)
+    for i in 0..len(caps) / 2:
+        x = sub_str(&vm, s, caps[i * 2], caps[i * 2 + 1]) if caps[i * 2] >= 0 and caps[i * 2 + 1] >= 0 else UNDEF
+        array_push(&vm, a, x)
+    k = vm.a_index
+    define(&vm, addr(a), k, small(caps[0]), A_ALL)
+    k = vm.a_input
+    define(&vm, addr(a), k, s, A_ALL)
+    k = vm.a_groups
+    g = UNDEF
+    if len(vm.regs[id].names) > 0:
+        g = new_of(&vm, NULL, C_OBJECT)
+        for i in 0..len(vm.regs[id].names) / 2:
+            x = get_item(&vm, a, small(vm.regs[id].names[i * 2 + 1]))
+            name = vm.regs[id].names[i * 2]
+            define(&vm, addr(g), name, x, A_ALL)
+    define(&vm, addr(a), k, g, A_ALL)
+    return a
+
+fn expand(vm: mut Vm, s: int, caps: [int], id: int, w: int, out: mut int):       # $1, $&, ... in a replacement
+    p = flat(&vm, w)
+    n = vm.heap[p + 1]
+    a = 0
+    i = 0
+    while i < n:
+        if unit(vm, p, i) != 36 or i + 1 >= n:
+            i += 1
+            continue
+        c = unit(vm, p, i + 1)
+        x = HOLE
+        used = 2
+        if c == 36:
+            x = vm.one[36]
+        elif c == 38:
+            x = sub_str(&vm, s, caps[0], caps[1])
+        elif c == 96:
+            x = sub_str(&vm, s, 0, caps[0])
+        elif c == 39:
+            x = sub_str(&vm, s, caps[1], str_len(vm, s))
+        elif c >= 48 and c <= 57:
+            g = c - 48
+            if i + 2 < n and unit(vm, p, i + 2) >= 48 and unit(vm, p, i + 2) <= 57 and g * 10 + unit(vm, p, i + 2) - 48 < len(caps) / 2:
+                g = g * 10 + unit(vm, p, i + 2) - 48
+                used = 3
+            if g > 0 and g < len(caps) / 2:
+                x = sub_str(&vm, s, caps[g * 2], caps[g * 2 + 1]) if caps[g * 2] >= 0 else vm.one[256]
+        elif c == 60 and id >= 0 and len(vm.regs[id].names) > 0:
+            j = i + 2
+            while j < n and unit(vm, p, j) != 62:
+                j += 1
+            nm = sub_str(&vm, w, i + 2, j)
+            k = atom_of(&vm, nm)
+            x = vm.one[256]
+            for q in 0..len(vm.regs[id].names) / 2:
+                g = vm.regs[id].names[q * 2 + 1]
+                if vm.regs[id].names[q * 2] == k and caps[g * 2] >= 0:
+                    x = sub_str(&vm, s, caps[g * 2], caps[g * 2 + 1])
+            used = j + 1 - i
+        if x == HOLE:
+            i += 1
+            continue
+        y = sub_str(&vm, w, a, i)
+        out = concat(&vm, out, y)
+        out = concat(&vm, out, x)
+        i += used
+        a = i
+    y = sub_str(&vm, w, a, n)
+    out = concat(&vm, out, y)
+
+fn replace_all(vm: mut Vm, r: int, s0: int, w0: int) int:        # a regular expression's replace
+    s = to_str(&vm, s0)
+    id = vm.heap[addr(r) + O_DATA]
+    fl = vm.regs[id].flags
+    k = vm.a_last
+    calls = is_callable(vm, w0)
+    w = w0 if calls else to_str(&vm, w0)
+    plain = not calls and find_str(&vm, w, vm_one(vm, 36), 0) < 0
+    out = vm.one[256]
+    at = last_index(&vm, r) if fl & RF_Y != 0 else 0
+    done = 0
+    n = str_len(vm, s)
+    while at <= n:
+        caps = rx_find(&vm, id, s, at, fl & RF_Y != 0)
+        if len(caps) == 0:
+            break
+        x = sub_str(&vm, s, done, caps[0])
+        out = concat(&vm, out, x)
+        if plain:
+            out = concat(&vm, out, w)
+        elif calls:
+            args: [int] = []
+            for i in 0..len(caps) / 2:
+                args.push(sub_str(&vm, s, caps[i * 2], caps[i * 2 + 1]) if caps[i * 2] >= 0 else UNDEF)
+            args.push(small(caps[0]))
+            args.push(s)
+            if len(vm.regs[id].names) > 0:
+                m = match_result(&vm, id, s, caps)
+                g = vm.a_groups
+                args.push(get(&vm, m, g))
+            v = call_fn(&vm, w, UNDEF, args)
+            if vm.throwing:
+                return UNDEF
+            v = to_str(&vm, v)
+            out = concat(&vm, out, v)
+        else:
+            expand(&vm, s, caps, id, w, &out)
+        done = caps[1]
+        at = caps[1] + 1 if caps[1] == caps[0] else caps[1]
+        if fl & RF_G == 0:
+            break
+    if fl & (RF_G | RF_Y) != 0:
+        set(&vm, r, k, small(0))
+    x = sub_str(&vm, s, done, n)
+    return concat(&vm, out, x)
+
+fn vm_one(vm: Vm, i: int) int:
+    return vm.one[i]
+
+fn path_kind(p: str) int:                        # 0 nothing, 1 a file, 2 a directory
+    i = fs.stat(p)
+    return 0 if not i.exists else 2 if i.is_dir else 1
+
+# x's shortest spelling ends in 5 just past the digits kept: is x itself at or above the half? (1.45 is
+# 1.4499999...). Exactly half only when twice x times 2^digits is whole.
+fn above_half(x: float, kept: str, digits: int) bool:
+    d = 1.0
+    t = 2.0
+    for i in 0..digits:
+        d *= 10.0
+        t *= 2.0
+    if x * t == float(int(x * t)):
+        return true
+    k = float(kept.to_int(0)) * 2.0 + 1.0        # x against k / 2d, by the exact error of x * 2d
+    p = x * (2.0 * d)
+    if p != k:
+        return p > k
+    y = 2.0 * d
+    a = x * 134217729.0                          # x and y in halves whose products are exact
+    a = a - (a - x)
+    b = y * 134217729.0
+    b = b - (b - y)
+    return a * b - p + a * (y - b) + (x - a) * b + (x - a) * (y - b) >= 0.0
+
+fn run_in(cmd: str, args: [str], input: str, dir: str) os.Output:
+    if dir == "":
+        return os.run_input(cmd, args, input)
+    all = ["-c", "cd \"$0\" && exec \"$@\"", dir, cmd]
+    for a in args:
+        all.push(a)
+    return os.run_input("/bin/sh", all, input)

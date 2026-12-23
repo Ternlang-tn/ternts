@@ -1,0 +1,228 @@
+# Files as transactions. After the plugin is loaded, each file it transforms runs from a mark: what it
+# allocates lies past the mark and every change to older memory is logged. When it is done all of it is
+# undone, and the memory is used again. So there is no garbage collector (nothing is traced; undoing costs
+# what the file changed in old objects), every file sees the plugin exactly as it was loaded, and files can
+# run in any order, on any core.
+#
+# What is worth keeping is made again from the clean state, before the mark: the functions a file was first
+# to call are compiled, and the shapes its objects had are made, with the property caches that led to them
+# moved to the new addresses. After a few files there is nothing new.
+#
+# And the first file is kept as it is, unless it's a big one: plugins set themselves up on first use.
+
+struct Mark:
+    top, ctop, code, cases, ic, atoms, fns, scopes, nums, consts, toks, srcs, src, regs, epoch, places: int
+
+fn mark(vm: mut Vm):
+    vm.mark = vm.top
+    vm.cmark = vm.ctop
+    vm.log = []
+    vm.clog = []
+    vm.trans_new = []
+    vm.tab_new = []
+    vm.fns_new = []
+    vm.names_new = []
+    vm.regs_new = []
+    vm.lits_new = []
+    vm.tab_grown = false
+    vm.at = Mark(vm.top, vm.ctop, len(vm.code), len(vm.cases), len(vm.ic), len(vm.atom_val), len(vm.fns), len(vm.scopes), len(vm.nums), len(vm.consts), len(vm.toks), len(vm.srcs), len(vm.src), len(vm.regs), vm.epoch, vm.places)
+
+const SHAPES = 50000                 # as many are kept: a plugin may use objects as tables of anything
+
+const WARM = 2097152                 # words
+
+# Ends a file; how many functions it was the first to call.
+fn end_file(vm: mut Vm) int:
+    if not vm.warm and vm.top - vm.mark < WARM:
+        vm.warm = true
+        n = len(vm.fns_new)
+        collect(&vm)
+        mark(&vm)
+        return n
+    top = vm.at.top
+    again: [int] = []
+    for id in vm.fns_new:
+        if id < vm.at.fns:
+            again.push(id)
+    shapes: [int] = []                           # address, parent or 0, key, attributes, prototype
+    if vm.kept_shapes < SHAPES:
+        for k in vm.trans_new:
+            if k >> 61 & 1 == 1 and k >> 62 & 1 == 1:
+                continue                         # a symbol's description
+            t = vm.trans[k]
+            shapes.push(t)
+            shapes.push(vm.heap[t])
+            shapes.push(vm.heap[t + H_KEY])
+            shapes.push(vm.heap[t + H_ATTRS])
+            shapes.push(vm.heap[t + H_PROTO])
+    # caches that lead past the mark: place, shape, holder or next shape
+    caches: [int] = []
+    if len(shapes) > 0:
+        k = 0
+        while k + 3 < vm.at.ic:
+            if vm.ic[k] >= top or vm.ic[k + 1] >= top:
+                caches.push(k)
+                caches.push(vm.ic[k])
+                caches.push(vm.ic[k + 1])
+            k += 4
+    atoms = vm.at.atoms
+    undo(&vm)
+    if len(again) == 0 and len(shapes) == 0:
+        return 0
+    for id in again:
+        compile_fn(&vm, id)
+    moved: {int: int} = {}
+    for i in 0..len(shapes) / 5:
+        parent = shapes[i * 5 + 1]
+        key = shapes[i * 5 + 2]
+        proto = shapes[i * 5 + 4]
+        if parent >= top:
+            parent = moved.get(parent, -1)
+        if parent < 0 or key >= atoms or proto >> 48 == G_OBJ and addr(proto) >= top:
+            continue
+        t = 0
+        if parent == 0:
+            t = root_shape(&vm, proto)
+        else:
+            attrs = shapes[i * 5 + 3]
+            t = next_shape(&vm, parent, key, attrs)
+        moved[shapes[i * 5]] = t
+        vm.kept_shapes += 1
+    for i in 0..len(caches) / 3:
+        x = caches[i * 3 + 1]
+        y = caches[i * 3 + 2]
+        x = moved.get(x, -1) if x >= top else x
+        y = moved.get(y, -1) if y >= top else y
+        if x != -1 and y != -1:
+            vm.ic[caches[i * 3]] = x
+            vm.ic[caches[i * 3] + 1] = y
+    mark(&vm)
+    return len(again)
+
+fn undo(vm: mut Vm):
+    m = vm.at
+    i = len(vm.log)
+    while i > 0:
+        i -= 2
+        vm.heap[vm.log[i]] = vm.log[i + 1]
+    vm.log = []
+    i = len(vm.clog)
+    while i > 0:
+        i -= 2
+        vm.chars[vm.clog[i]] = byte(vm.clog[i + 1])
+    vm.clog = []
+    for z in 0..len(vm.trans_new):
+        k = vm.trans_new[z]
+        vm.trans.remove(k)
+    vm.trans_new = []
+    # atoms, newest first: that empties an open-addressed table correctly
+    if vm.tab_grown:
+        size = len(vm.atom_tab)
+        tab = vm.atom_tab
+        vm.atom_tab = [-1] * size
+        for e in tab:
+            if e != -1 and e & LOW32 < m.atoms:
+                h = e >> 32
+                k = (h ^ (h >> 13)) & (size - 1)
+                while vm.atom_tab[k] != -1:
+                    k = (k + 1) & (size - 1)
+                vm.atom_tab[k] = e
+        vm.tab_grown = false
+    else:
+        for z in 0..len(vm.tab_new):
+            k = vm.tab_new[z]
+            vm.atom_tab[k] = -1
+    vm.tab_new = []
+    while len(vm.atom_val) > m.atoms:
+        vm.atom_val.pop()
+        vm.atom_idx.pop()
+    for k in 0..len(vm.int_atoms):
+        if vm.int_atoms[k] >= m.atoms:
+            vm.int_atoms[k] = -1
+    # functions
+    i = len(vm.names_new)
+    while i > 0:
+        i -= 2
+        vm.fns[vm.names_new[i]].name = vm.names_new[i + 1]
+    vm.names_new = []
+    for z in 0..len(vm.fns_new):
+        id = vm.fns_new[z]
+        vm.fns[id].code = -1
+        vm.finfo[id * 8] = -1
+    vm.fns_new = []
+    while len(vm.fns) > m.fns:
+        vm.fns.pop()
+        for k in 0..8:
+            vm.finfo.pop()
+    while len(vm.code) > m.code:
+        vm.code.pop()
+        vm.lines.pop()
+    while len(vm.cases) > m.cases:
+        vm.cases.pop()
+    while len(vm.scopes) > m.scopes:
+        vm.scopes.pop()
+    while len(vm.nums) > m.nums:
+        vm.nums.pop()
+    if len(vm.consts) > m.consts:
+        vm.const_of = {}
+        while len(vm.consts) > m.consts:
+            vm.consts.pop()
+    while len(vm.toks) > m.toks:
+        vm.toks.pop()
+        vm.tpos.pop()
+    if len(vm.srcs) > m.srcs:
+        vm.src = vm.src[..m.src]
+        while len(vm.srcs) > m.srcs:
+            vm.srcs.pop()
+    for z in 0..len(vm.lits_new):
+        if vm.lits_new[z] < m.consts:
+            k = vm.lits_new[z]
+            vm.consts[k] = small(-1)
+    vm.lits_new = []
+    for z in 0..len(vm.regs_new):
+        k = vm.regs_new[z]
+        vm.reg_cache.remove(k)
+        vm.regs.pop()
+    vm.regs_new = []
+    # property caches: a shape past the mark is about to be another one's address
+    while len(vm.ic) > m.ic:
+        vm.ic.pop()
+    k = 0
+    while k + 3 < m.ic:
+        if vm.ic[k] >= m.top or vm.ic[k + 1] >= m.top:
+            vm.ic[k] = -1
+        k += 4
+    if vm.epoch != m.epoch:                      # an object others inherit from changed, and changed back
+        vm.epoch += 1
+    k = 0
+    while k < len(vm.wide_ic):
+        if vm.wide_ic[k] & 0xFFFFFFF >= m.top or vm.wide_ic[k + 1] >= m.top or vm.wide_ic[k] >> 28 >= m.atoms:
+            vm.wide_ic[k] = 0
+        k += 4
+    if vm.poison:                                # tests: what is reused must not be read before it's written
+        end = vm.top
+        for q in m.top..end:
+            vm.heap[q] = 0x7123456789
+        end = vm.ctop
+        for q in m.ctop..end:
+            vm.chars[q] = 0xEE
+    vm.peak = max(vm.peak, vm.top)
+    vm.top = m.top
+    vm.places = m.places
+    vm.ctop = m.ctop
+
+# A copy for another core. Tokens, source and constants are shared until written; the heap and the text are
+# copied up to the mark, which is all there is right after a file has been undone.
+fn twin(vm: Vm) Vm:
+    v = vm
+    v.heap = [0] * len(vm.heap)
+    for i in 0..vm.places:
+        v.heap[i] = vm.heap[i]
+    for i in FIRST..vm.top:
+        v.heap[i] = vm.heap[i]
+    v.chars = [byte(0)] * len(vm.chars)
+    for i in 0..vm.ctop:
+        v.chars[i] = vm.chars[i]
+    v.stack = [UNDEF] * len(vm.stack)
+    v.frames = [0] * len(vm.frames)
+    return v

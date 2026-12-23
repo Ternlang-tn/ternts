@@ -1,6 +1,7 @@
 # `ternts serve [DIR]`: a development server for browser apps. It bundles index.html's modules
 # (TypeScript, JSX, npm packages, CSS) on request, with no Node process, and replaces changed
 # modules in the page. See graph.tn for what's in the bundle and js/serve/client.js for the page.
+import engine
 import events
 import fs
 import http
@@ -89,7 +90,7 @@ fn run(opt: Options):
     srv.add_route("*", "/{*rest}", fn(req) guard(site, req, fn(q) other(site, state.get(), q, streams)), fn(req, ws) pass_socket(site.set, req, ws), fn(req, out) pass_events(streams, req, out), false)
     srv.listen(site.host, site.port, fn(req) guard(site, req, fn(q) other(site, state.get(), q, streams)))
     print(f"  ternts serve  {n} modules in {(time.mono_ns() - t0) / 1000000} ms\n  http://localhost:{srv.port}{set.base}")
-    for n in set.notes:
+    for n in site.set.notes:
         print("  note: " + n)
     for n in notes:
         print("  note: " + n)
@@ -129,6 +130,7 @@ fn read_rest(c: Config, state: shared[Live], clients: shared[Clients], asked: sh
             report_one(l.g, c, id)
         if len(sheets) > 0:
             broadcast(clients, update_of(l, sheets, sheets))
+    save_plugins(c)
     if n > 0:
         print(f"  and {n} more, behind import(), in {(time.mono_ns() - t0) / 1000000} ms")
         os.flush()
@@ -156,7 +158,8 @@ fn when_read(state: shared[Live], asked: shared[[int]], id: int) Live:
 fn update_of(l: Live, changed: [int], ids: [int]) str:
     return f"{{\"type\":\"update\",\"version\":{l.version},\"changed\":{json.encode(changed)},\"ids\":{json.encode(ids)}}}"
 
-fn load_site(root: str, opt: Options, set: Settings) Site:
+fn load_site(root: str, opt: Options, settings: Settings) Site:
+    set = settings
     o = ts.opts()
     o.use_define = true
     o.jsx = ts.JSX_DEV
@@ -192,7 +195,9 @@ fn load_site(root: str, opt: Options, set: Settings) Site:
         for pre in set.prefixes:
             if k.starts_with(pre):
                 shown[k] = v
-    return Site(Config(root, o, res, set.svg_all, set.scss_head, build, runtime_dir()), set, pub, shown, runtime_dir(), port, host)
+    unknown = set.unknown
+    plugins = start_plugins(root, o, unknown, &set.notes) if set.plugins else no_plugins()
+    return Site(Config(root, o, res, set.svg_all, set.scss_head, build, runtime_dir(), plugins), set, pub, shown, runtime_dir(), port, host)
 
 # What npm/build.mjs wrote beside client.js; "dev" in a checkout.
 fn version() str:
@@ -221,7 +226,7 @@ fn report_one(g: Graph, c: Config, id: int):
     if not m.user:
         return
     for k in 0..len(m.to):
-        if m.deps[k].spec.starts_with("virtual:"):
+        if m.to[k] < 0 and m.deps[k].spec.starts_with("virtual:"):
             if not m.deps[k].spec.starts_with("virtual:pwa-"):
                 os.eprint(f"  warning: {name_of(c, m.path)}: \"{m.deps[k].spec}\" comes from a Vite plugin; it does nothing here")
         if m.to[k] == NONE:
@@ -273,6 +278,8 @@ fn prelude(s: Site, worker: bool) str:
     w = "true" if worker else "false"
     rt = fs.read(s.runtime + "/react-refresh-runtime.js")
     client = fs.read(s.runtime + "/client.js")
+    if s.cfg.plugins.hot:                        # (another framework: its plugin does what React Fast Refresh does)
+        return "self.__ternts={env:{" + env + "},worker:" + w + "};\n" + defines_js(s.set) + client
     return "(()=>{const module={exports:{}},exports=module.exports,process={env:{NODE_ENV:\"development\"}};\n" + rt + "\nself.__RT=module.exports})();\nself.__ternts={env:{" + env + "},worker:" + w + "};\n" + defines_js(s.set) + client
 
 fn starts(ids: [int]) str:
@@ -528,7 +535,7 @@ fn watch(s: Site, state: shared[Live], clients: shared[Clients]):
         changed: [int] = []
         for id in 0..len(l.g.mods):
             if l.g.mods[id].user:
-                st = fs.stat(l.g.mods[id].path)
+                st = fs.stat(disk_path(l.g.mods[id].path))
                 if st.exists and (st.modified != l.g.mods[id].modified or st.size != l.g.mods[id].size or (len(l.g.mods[id].files) > 0 and newest(l.g.mods[id].files) != l.g.mods[id].files_at)):
                     changed.push(id)
         at = fs.stat(s.cfg.root + "/index.html").modified
@@ -553,7 +560,19 @@ fn watch(s: Site, state: shared[Live], clients: shared[Clients]):
         cfg = s.cfg
         cfg.res = forget(cfg.res)        # (files may have come or gone)
         before = len(l.g.mods)
+        if cfg.plugins.on:
+            cfg.plugins.host.update(fn(h) engine.look_again(&h))
+            if cfg.plugins.hot:
+                for id in changed:
+                    f = disk_path(l.g.mods[id].path)
+                    said = cfg.plugins.host.update(fn(h) engine.changed(&h, f))
+                    if said != "[]":
+                        broadcast(clients, "{\"type\":\"custom\",\"list\":" + said + "}")
         read_from(&l.g, cfg, changed)
+        for id in remade(&l.g, cfg):
+            if not (id in changed):
+                changed.push(id)
+        save_plugins(cfg)
         looked = changed
         for id in before..len(l.g.mods):
             looked.push(id)

@@ -1,0 +1,522 @@
+# js: source text -> tokens, two words each: kind | newline before << 4 | value << 8, and
+# position | partner bracket << 32. Brackets know their partners, so a function can be skipped
+# in one step and compiled only when it is called.
+
+const T_EOF = 0
+const T_NAME = 1                     # value: atom (up to K_LAST: a keyword)
+const T_NUM = 2                      # value: its place in nums
+const T_TEXT = 3                     # value: atom
+const T_TPL = 4                      # a whole template, or the `}...` end of one
+const T_HEAD = 5                     # `...${ (value 0) or }...${ (value 1)
+const T_RE = 6
+const T_PRIV = 7                     # value: the atom of "#name"
+const T_OP = 8
+const T_BIGN = 9
+
+const NL = 16                        # a newline before the token
+
+const O_ARROW = 256
+const O_EQ2 = 257
+const O_EQ3 = 258
+const O_NE = 259
+const O_NE2 = 260
+const O_LE = 261
+const O_GE = 262
+const O_AND = 263
+const O_OR = 264
+const O_NULLISH = 265
+const O_QDOT = 266
+const O_INC = 267
+const O_DEC = 268
+const O_SHL = 269
+const O_SHR = 270
+const O_USHR = 271
+const O_POW = 272
+const O_DOTS = 273
+const O_SET = 300                    # op=: 300 + (the operator's code, or its place from 256 + 128)
+
+const KEYWORDS = "break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with let static async await get set of yield constructor arguments undefined prototype length name value done next message stack then %ctor %home %init %import %meta eval"
+const K_BREAK = 1
+const K_CASE = 2
+const K_CATCH = 3
+const K_CLASS = 4
+const K_CONST = 5
+const K_CONTINUE = 6
+const K_DEBUGGER = 7
+const K_DEFAULT = 8
+const K_DELETE = 9
+const K_DO = 10
+const K_ELSE = 11
+const K_EXPORT = 13
+const K_EXTENDS = 14
+const K_FALSE = 15
+const K_FINALLY = 16
+const K_FOR = 17
+const K_FUNCTION = 18
+const K_IF = 19
+const K_IMPORT = 20
+const K_IN = 21
+const K_INSTANCEOF = 22
+const K_NEW = 23
+const K_NULL = 24
+const K_RETURN = 25
+const K_SUPER = 26
+const K_SWITCH = 27
+const K_THIS = 28
+const K_THROW = 29
+const K_TRUE = 30
+const K_TRY = 31
+const K_TYPEOF = 32
+const K_VAR = 33
+const K_VOID = 34
+const K_WHILE = 35
+const K_WITH = 36                    # (the last reserved word)
+const K_LET = 37
+const K_STATIC = 38
+const K_ASYNC = 39
+const K_AWAIT = 40
+const K_GET = 41
+const K_SET = 42
+const K_OF = 43
+const K_YIELD = 44
+const K_CONSTRUCTOR = 45
+const K_ARGUMENTS = 46
+const K_UNDEFINED = 47
+const K_PROTOTYPE = 48
+const K_LENGTH = 49
+const K_NAME = 50
+const K_VALUE = 51
+const K_DONE = 52
+const K_NEXT = 53
+const K_MESSAGE = 54
+const K_STACK = 55
+const K_THEN = 56
+const K_CTOR = 57                    # what a class keeps for its methods
+const K_HOME = 58
+const K_INIT = 59
+const K_IMPORTF = 60
+const K_META = 61
+const K_EVAL = 62
+
+# 2 starts an identifier, 1 continues one
+const IDS = "0000000000000000000000000000000000002000000000001111111111000000022222222222222222222222222020020222222222222222222222222220000022222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222"
+
+fn atom_src(vm: mut Vm, a: int, b: int, h: int) int:     # an ASCII name in the source, hashed already
+    size = len(vm.atom_tab)
+    k = (h ^ (h >> 13)) & (size - 1)
+    n = b - a
+    while vm.atom_tab[k] != -1:
+        e = vm.atom_tab[k]
+        if e >> 32 == h:
+            q = vm.atom_val[e & LOW32] & LOW48
+            if vm.heap[q + 1] == n and vm.heap[q] == S_ONE:
+                off = vm.heap[q + 2]
+                i = 0
+                while i < n and vm.chars[off + i] == vm.src.byte(a + i):
+                    i += 1
+                if i == n:
+                    return e & LOW32
+        k = (k + 1) & (size - 1)
+    s = vm.src[a..b]
+    return atom(&vm, s)
+
+# May a value end with this token (so that a "/" after it divides)?
+fn ends_value(vm: Vm, first: int, cond: bool) bool:
+    k = len(vm.toks) - 1
+    if k < first:
+        return false
+    t = vm.toks[k]
+    v = t >> 8
+    match t & 15:
+        T_OP:
+            if v == 41:
+                return not cond
+            if v == 125:
+                return is_object(vm, first, vm.tpos[k] >> 32)
+            return v == 93 or v == O_INC or v == O_DEC
+        T_NAME:
+            if k > first and vm.toks[k - 1] & 15 == T_OP and (vm.toks[k - 1] >> 8 == 46 or vm.toks[k - 1] >> 8 == O_QDOT):
+                return true
+            return v > K_WITH or v == K_THIS or v == K_SUPER or v == K_NULL or v == K_TRUE or v == K_FALSE
+        T_HEAD:
+            return false
+        _:
+            return true
+    return true
+
+# Is the "{" at token i an object's, not a block's? (After an object's "}" a slash divides; after a block's it starts
+# a regular expression.)
+fn is_object(vm: Vm, first: int, i: int) bool:
+    if i <= first:
+        return false
+    t = vm.toks[i - 1]
+    v = t >> 8
+    if t & 15 == T_OP:
+        return not (v == 41 or v == 59 or v == 123 or v == 125 or v == O_ARROW)
+    if t & 15 == T_NAME:
+        return v == K_RETURN or v == K_TYPEOF or v == K_VOID or v == K_DELETE or v == K_IN or v == K_INSTANCEOF or v == K_AWAIT or v == K_YIELD or v == K_THROW or v == K_DEFAULT or v == K_CASE
+    return false
+
+fn js_error(vm: mut Vm, at: int, what: str):
+    k = 0
+    while k + 1 < len(vm.srcs) and vm.srcs[k + 1].pos0 <= at:
+        k += 1
+    line = 1
+    for i in vm.srcs[k].pos0..min(at, len(vm.src)):
+        if vm.src.byte(i) == 10:
+            line += 1
+    throw_error(&vm, "SyntaxError", f"{what} ({vm.srcs[k].name}:{line})")
+
+# Adds a source's tokens to the program's; returns the first one's number.
+fn tokenize(vm: mut Vm, name: str, text_: str) int:
+    base = len(vm.src)
+    vm.src += text_
+    vm.src += "\n"
+    first = len(vm.toks)
+    vm.srcs.push(Source(name, first, base, []))
+    n = len(vm.src)
+    i = base
+    open: [int] = []
+    cond = false
+    nl = 0
+    if i + 1 < n and vm.src.byte(i) == 35 and vm.src.byte(i + 1) == 33:
+        while vm.src.byte(i) != 10:
+            i += 1
+    while true:
+        while i < n:
+            c = vm.src.byte(i)
+            if c == 32 or c == 9 or c == 13:
+                i += 1
+            elif c == 10:
+                nl = NL
+                i += 1
+            elif c == 47 and i + 1 < n and vm.src.byte(i + 1) == 47:
+                while i < n and vm.src.byte(i) != 10:
+                    i += 1
+            elif c == 47 and i + 1 < n and vm.src.byte(i + 1) == 42:
+                i += 2
+                while i + 1 < n and not (vm.src.byte(i) == 42 and vm.src.byte(i + 1) == 47):
+                    if vm.src.byte(i) == 10:
+                        nl = NL
+                    i += 1
+                i += 2
+            elif c == 11 or c == 12:
+                i += 1
+            elif c >= 0xC2 and space_at(vm.src, i) > 0:
+                if c == 0xE2 and (vm.src.byte(i + 2) | 1) == 0xA9:
+                    nl = NL                      # U+2028, U+2029
+                i += space_at(vm.src, i)
+            else:
+                break
+        k = len(vm.toks)
+        if i >= n:
+            vm.toks.push(T_EOF | NL)
+            vm.tpos.push(n)
+            if len(open) > 0:
+                p = vm.tpos[open[len(open) - 1]] & LOW32
+                js_error(&vm, p, f"a bracket is never closed at `{vm.src[p..min(p + 40, n)].split("\n")[0]}`")
+            return first
+        c = vm.src.byte(i)
+        a = i
+        kind = T_OP
+        v = c
+        cls = IDS.byte(c)
+        if cls == 50:
+            h = 5381
+            plain = true
+            while true:
+                if c == 92 or c >= 128:
+                    plain = false
+                h = ((h * 33) ^ c) & 0xFFFFFFF
+                i += 1
+                if c == 92 and vm.src.byte(i + 1) == 123:
+                    while vm.src.byte(i) != 125:
+                        i += 1
+                    i += 1
+                c = vm.src.byte(i)
+                if IDS.byte(c) == 48 or c >= 0xC2 and space_at(vm.src, i) > 0:
+                    break
+            kind = T_NAME
+            if plain:
+                v = atom_src(&vm, a, i, h)
+            else:
+                s = cook(vm.src, a, i)
+                v = atom(&vm, s)
+        elif cls == 49 or (c == 46 and IDS.byte(vm.src.byte(i + 1)) == 49):
+            x, e, big = number_at(vm.src, i)
+            i = e
+            kind = T_BIGN if big else T_NUM
+            v = len(vm.nums)
+            vm.nums.push(x)
+        elif c == 34 or c == 39:
+            i += 1
+            esc = false
+            while i < n and vm.src.byte(i) != c:
+                if vm.src.byte(i) == 92:
+                    esc = true
+                    i += 1
+                i += 1
+            kind = T_TEXT
+            s = cook(vm.src, a + 1, i) if esc else vm.src[a + 1..i]
+            v = atom(&vm, s)
+            i += 1
+        elif c == 96 or (c == 125 and len(open) > 0 and vm.toks[open[len(open) - 1]] & 15 == T_HEAD):
+            i += 1
+            while i < n and vm.src.byte(i) != 96 and not (vm.src.byte(i) == 36 and vm.src.byte(i + 1) == 123):
+                if vm.src.byte(i) == 92:
+                    i += 1
+                i += 1
+            if i >= n:
+                js_error(&vm, a, "unterminated template")
+                return first
+            head = vm.src.byte(i) == 36
+            i += 2 if head else 1
+            kind = T_HEAD if head else T_TPL
+            v = 1 if c == 125 else 0
+            if c == 125:
+                o = open.pop()
+                vm.tpos[o] = (vm.tpos[o] & LOW32) | (k << 32)
+            if head:
+                open.push(k)
+        elif c == 35:
+            i += 1
+            esc = false
+            while IDS.byte(vm.src.byte(i)) != 48:
+                if vm.src.byte(i) == 92:
+                    esc = true
+                    if vm.src.byte(i + 2) == 123:
+                        while vm.src.byte(i) != 125:
+                            i += 1
+                i += 1
+            kind = T_PRIV
+            s = cook(vm.src, a, i) if esc else vm.src[a..i]
+            v = atom(&vm, s)
+        elif c == 47 and not ends_value(vm, first, cond):
+            i += 1
+            in_set = false
+            while i < n and (in_set or vm.src.byte(i) != 47):
+                d = vm.src.byte(i)
+                if d == 92:
+                    i += 1
+                elif d == 91:
+                    in_set = true
+                elif d == 93:
+                    in_set = false
+                elif d == 10:
+                    js_error(&vm, a, "a regular expression is never closed")
+                    return first
+                i += 1
+            i += 1
+            while IDS.byte(vm.src.byte(i)) != 48:
+                i += 1
+            kind = T_RE
+            v = i - a
+        else:
+            v, w = op_at(vm.src, i)
+            i += w
+        vm.toks.push(kind | nl | (v << 8))
+        vm.tpos.push(a)
+        nl = 0
+        if kind != T_OP:
+            continue
+        if v == 40 or v == 91 or v == 123:
+            open.push(k)
+        elif v == 41 or v == 93 or v == 125:
+            if len(open) == 0:
+                js_error(&vm, a, "a bracket that was never opened")
+                return first
+            o = open.pop()
+            vm.tpos[o] = (vm.tpos[o] & LOW32) | (k << 32)
+            vm.tpos[k] = a | (o << 32)
+            if v == 41:
+                p = vm.toks[o - 1] if o > first else 0
+                w = p >> 8
+                cond = p & 15 == T_NAME and (w == K_IF or w == K_WHILE or w == K_FOR or w == K_WITH) and not (o - 1 > first and vm.toks[o - 2] & 15 == T_OP and vm.toks[o - 2] >> 8 == 46)
+    return first
+
+fn op_at(s: str, i: int) (int, int):
+    c = s.byte(i)
+    d = s.byte(i + 1)
+    e = s.byte(i + 2) if i + 2 < len(s) else 0
+    match c:
+        61:
+            if d == 62:
+                return O_ARROW, 2
+            if d == 61:
+                return (O_EQ3, 3) if e == 61 else (O_EQ2, 2)
+        33:
+            if d == 61:
+                return (O_NE2, 3) if e == 61 else (O_NE, 2)
+        60:
+            if d == 60:
+                return (O_SET + O_SHL, 3) if e == 61 else (O_SHL, 2)
+            if d == 61:
+                return O_LE, 2
+        62:
+            if d == 62:
+                if e == 62:
+                    return (O_SET + O_USHR, 4) if s.byte(i + 3) == 61 else (O_USHR, 3)
+                return (O_SET + O_SHR, 3) if e == 61 else (O_SHR, 2)
+            if d == 61:
+                return O_GE, 2
+        38:
+            if d == 38:
+                return (O_SET + O_AND, 3) if e == 61 else (O_AND, 2)
+        124:
+            if d == 124:
+                return (O_SET + O_OR, 3) if e == 61 else (O_OR, 2)
+        63:
+            if d == 63:
+                return (O_SET + O_NULLISH, 3) if e == 61 else (O_NULLISH, 2)
+            if d == 46 and not (e >= 48 and e <= 57):
+                return O_QDOT, 2
+        43:
+            if d == 43:
+                return O_INC, 2
+        45:
+            if d == 45:
+                return O_DEC, 2
+        42:
+            if d == 42:
+                return (O_SET + O_POW, 3) if e == 61 else (O_POW, 2)
+        46:
+            if d == 46 and e == 46:
+                return O_DOTS, 3
+        _:
+            pass
+    if d == 61 and (c == 43 or c == 45 or c == 42 or c == 47 or c == 37 or c == 38 or c == 124 or c == 94):
+        return O_SET + c, 2
+    return c, 1
+
+fn space_at(s: str, i: int) int:                 # how long the Unicode space at i is, or 0
+    a = s.byte(i)
+    b = s.byte(i + 1)
+    if a == 0xC2 and b == 0xA0:
+        return 2
+    if i + 2 >= len(s) or not (a == 0xE1 or a == 0xE2 or a == 0xE3 or a == 0xEF):
+        return 0
+    x = (a << 16) | (b << 8) | s.byte(i + 2)
+    if x == 0xE19A80 or x >= 0xE28080 and x <= 0xE2808A or x == 0xE280A8 or x == 0xE280A9 or x == 0xE280AF or x == 0xE2819F or x == 0xE38080 or x == 0xEFBBBF:
+        return 3
+    return 0
+
+fn number_at(s: str, start: int) (float, int, bool):
+    i = start
+    c = s.byte(i)
+    d = s.byte(i + 1) | 32
+    if c == 48 and (d == 120 or d == 111 or d == 98):
+        base = 16.0 if d == 120 else 8.0 if d == 111 else 2.0
+        x = 0.0
+        i += 2
+        while true:
+            h = hex_of(s.byte(i))
+            if s.byte(i) != 95:
+                if h < 0:
+                    break
+                x = x * base + float(h)
+            i += 1
+        return (x, i + 1, true) if s.byte(i) == 110 else (x, i, false)
+    a = i
+    under = false
+    dot = false
+    exp = false
+    octal = c == 48 and s.byte(i + 1) >= 48 and s.byte(i + 1) <= 57
+    while true:
+        c = s.byte(i)
+        if c == 95:
+            under = true
+        elif c | 32 == 101 and not exp:
+            exp = true
+            if s.byte(i + 1) == 43 or s.byte(i + 1) == 45:
+                i += 1
+        elif c == 46 and not dot and not exp and not octal:
+            dot = true
+        elif not (c >= 48 and c <= 57):
+            break
+        elif c > 55:
+            octal = false
+        i += 1
+    if octal:                                    # 017, in old code
+        x = 0
+        for k in a..i:
+            x = x * 8 + s.byte(k) - 48
+        return float(x), i, false
+    t = s[a..i]
+    if under:
+        t = t.replace("_", "")
+    if len(t) < 16 and not t.contains(".") and not t.contains("e") and not t.contains("E"):
+        x = float(t.to_int(0))
+        return (x, i + 1, true) if s.byte(i) == 110 else (x, i, false)
+    if t.starts_with("."):
+        t = "0" + t
+    if t.ends_with("."):
+        t += "0"
+    return (t.replace(".e", ".0e").to_float(0.0), i + 1, true) if s.byte(i) == 110 else (t.replace(".e", ".0e").to_float(0.0), i, false)
+
+fn hex_of(c: int) int:
+    if c >= 48 and c <= 57:
+        return c - 48
+    d = c | 32
+    if d >= 97 and d <= 102:
+        return d - 87
+    return -1
+
+# Text between quotes, its escapes read. A lone surrogate becomes three bytes, which str_v takes back.
+fn cook(s: str, a: int, b: int) str:
+    out = ""
+    i = a
+    while i < b:
+        c = s.byte(i)
+        if c == 13 and i + 1 < b and s.byte(i + 1) == 10:
+            i += 1
+            continue
+        if c != 92:
+            out += chr(c)
+            i += 1
+            continue
+        i += 1
+        c = s.byte(i)
+        i += 1
+        match c:
+            110:
+                out += "\n"
+            116:
+                out += "\t"
+            114:
+                out += "\r"
+            98:
+                out += chr(8)
+            102:
+                out += chr(12)
+            118:
+                out += chr(11)
+            10:
+                pass
+            13:
+                if s.byte(i) == 10:
+                    i += 1
+            120:
+                utf8(&out, hex_of(s.byte(i)) * 16 + hex_of(s.byte(i + 1)))
+                i += 2
+            117:
+                x = 0
+                if s.byte(i) == 123:
+                    i += 1
+                    while s.byte(i) != 125:
+                        x = x * 16 + hex_of(s.byte(i))
+                        i += 1
+                    i += 1
+                else:
+                    for k in 0..4:
+                        x = x * 16 + hex_of(s.byte(i + k))
+                    i += 4
+                utf8(&out, x)
+            48:
+                out += chr(0)
+            _:
+                out += chr(c)
+                if c >= 192:
+                    while i < b and s.byte(i) >= 128 and s.byte(i) < 192:
+                        out += chr(s.byte(i))
+                        i += 1
+    return out

@@ -1,0 +1,299 @@
+# js: setting up the built-in objects, and running a file.
+import crypto
+import fs
+import os
+import task
+import time
+
+fn proto(vm: mut Vm, up: int, class_: int) int:
+    return new_of(&vm, up, class_)
+
+fn base_vm(raw: bool) Vm:
+    vm = new_vm()
+    vm.toks.push(T_EOF)                          # (token 0 means none)
+    vm.tpos.push(0)
+    for i in 0..256:
+        vm.chars[i] = byte(i)
+        c = str_cell(&vm, S_ONE, 1, i)
+        vm.one.push(c)
+    vm.ctop = 256
+    e = str_cell(&vm, S_ONE, 0, 0)
+    vm.one.push(e)
+    vm.atom_val.push(e)
+    vm.atom_idx.push(-1)
+    vm.atom_tab[(5381 ^ (5381 >> 13)) & (len(vm.atom_tab) - 1)] = 5381 << 32
+    put(&vm, addr(e) + 3, 1)
+    for w in KEYWORDS.split(" "):
+        atom(&vm, w)
+    for w in ["string", "function", "object", "undefined", "boolean", "number", "symbol", "bigint"]:
+        a = atom(&vm, w)
+        vm.type_vals.push(vm.atom_val[a])
+    vm.a_last = atom(&vm, "lastIndex")
+    vm.a_proto = atom(&vm, "__proto__")
+    vm.a_index = atom(&vm, "index")
+    vm.a_input = atom(&vm, "input")
+    vm.a_groups = atom(&vm, "groups")
+    vm.a_tojson = atom(&vm, "toJSON")
+    vm.p_object = proto(&vm, NULL, C_OBJECT)
+    o = vm.p_object
+    vm.p_function = proto(&vm, o, C_OBJECT)
+    vm.p_array = proto(&vm, o, C_OBJECT)
+    vm.p_string = proto(&vm, o, C_OBJECT)
+    vm.p_number = proto(&vm, o, C_OBJECT)
+    vm.p_boolean = proto(&vm, o, C_OBJECT)
+    vm.p_symbol = proto(&vm, o, C_OBJECT)
+    vm.p_error = proto(&vm, o, C_OBJECT)
+    vm.p_regexp = proto(&vm, o, C_OBJECT)
+    vm.p_map = proto(&vm, o, C_OBJECT)
+    vm.p_set = proto(&vm, o, C_OBJECT)
+    vm.p_weakmap = proto(&vm, o, C_OBJECT)
+    vm.p_weakset = proto(&vm, o, C_OBJECT)
+    vm.p_promise = proto(&vm, o, C_OBJECT)
+    vm.p_date = proto(&vm, o, C_OBJECT)
+    vm.p_gen = proto(&vm, o, C_OBJECT)
+    vm.p_iter = proto(&vm, o, C_OBJECT)
+    vm.p_bytes = proto(&vm, o, C_OBJECT)
+    vm.p_bigint = proto(&vm, o, C_OBJECT)
+    vm.global = proto(&vm, o, C_OBJECT)
+    m = new_map(&vm, o, C_MAP)
+    vm.empty_table = vm.heap[addr(m) + O_DATA]
+    names = ["Object", "Function", "Array", "String", "Number", "Boolean", "Symbol", "Error", "RegExp", "Map", "Set", "BigInt"]
+    protos = [vm.p_object, vm.p_function, vm.p_array, vm.p_string, vm.p_number, vm.p_boolean, vm.p_symbol, vm.p_error, vm.p_regexp, vm.p_map, vm.p_set, vm.p_bigint]
+    dollar = proto(&vm, o, C_OBJECT)
+    places: {str: int} = {"$": dollar, "": vm.global}
+    for w in ["Math", "JSON", "Reflect"]:
+        x = proto(&vm, o, C_OBJECT)
+        places[w] = x
+        g = vm.global
+        define_s(&vm, g, w, x)
+    for i in 0..len(names):
+        places[names[i] + ".prototype"] = protos[i]
+    entries = NATIVES.split(",")
+    for i in 0..len(entries):                    # constructors first: others hang from them
+        w = entries[i].split(" ")
+        if w[0].contains("."):
+            continue
+        f = new_native(&vm, i, w[0], w[1].to_int(0))
+        g = vm.global
+        define_s(&vm, g, w[0], f)
+        places[w[0]] = f
+        if w[0] + ".prototype" in places:
+            q = places[w[0] + ".prototype"]
+            define(&vm, addr(f), K_PROTOTYPE, q, 0)
+            define(&vm, addr(q), K_CONSTRUCTOR, f, A_HIDDEN)
+    for i in 0..len(entries):
+        w = entries[i].split(" ")
+        k = len(w[0]) - 1
+        while k >= 0 and w[0].byte(k) != 46:
+            k -= 1
+        if k < 0:
+            continue
+        f = new_native(&vm, i, w[0][k + 1..], w[1].to_int(0))
+        if w[0][..k] in places:
+            to = places[w[0][..k]]
+            define_s(&vm, to, w[0][k + 1..], f)
+            if w[0] == "Function.prototype.apply":
+                define_s(&vm, dollar, "apply", f)
+            if w[0] == "Function.prototype.toString":
+                define_s(&vm, dollar, "fn_text", f)
+            if w[0] == "Object.prototype.propertyIsEnumerable":
+                define_s(&vm, dollar, "is_enumerable", f)
+    sym = places["Symbol"]
+    for w in ["iterator", "toPrimitive", "hasInstance", "toStringTag", "asyncIterator", "replace", "match", "matchAll", "search", "split", "species", "unscopables", "isConcatSpreadable", "dispose", "asyncDispose"]:
+        d = str_v(&vm, "Symbol." + w)
+        s = new_symbol(&vm, d)
+        define_s(&vm, sym, w, s)
+        match w:
+            "iterator":
+                vm.sym_iter = addr(s)
+            "toPrimitive":
+                vm.sym_prim = addr(s)
+            "hasInstance":
+                vm.sym_inst = addr(s)
+            "toStringTag":
+                vm.sym_tag = addr(s)
+            "asyncIterator":
+                vm.sym_async = addr(s)
+            _:
+                pass
+    more = {"p_function": vm.p_function, "p_symbol": vm.p_symbol, "p_regexp": vm.p_regexp, "p_map": vm.p_map, "p_set": vm.p_set, "p_weakmap": vm.p_weakmap, "p_weakset": vm.p_weakset, "p_promise": vm.p_promise, "p_gen": vm.p_gen, "p_iter": vm.p_iter, "p_bytes": vm.p_bytes, "p_bigint": vm.p_bigint, "global": vm.global}
+    for k, v in more:
+        define_s(&vm, dollar, k, v)
+    vm.dollar = dollar
+    if raw:
+        return vm
+    f = load_module(&vm, "<library>", PRELUDE)
+    call_fn(&vm, f, UNDEF, [dollar])
+    return vm
+
+fn report(vm: mut Vm):                           # an error nobody caught
+    vm.throwing = false
+    e = vm.error
+    d = vm.dollar
+    k = atom(&vm, "show")
+    f = get(&vm, d, k)
+    s = UNDEF
+    if is_callable(vm, f):
+        s = call_fn(&vm, f, d, [e])
+    elif is_obj(e):
+        s = get(&vm, e, K_STACK)
+    vm.throwing = false
+    os.flush()
+    os.eprint(to_text(&vm, s))
+
+fn drain(vm: mut Vm) bool:                       # promise callbacks, then timers, until there are none
+    d = vm.dollar
+    while true:
+        i = 0
+        while i < len(vm.jobs):
+            f = vm.jobs[i]
+            x = vm.jobs[i + 1]
+            i += 2
+            call_fn(&vm, f, UNDEF, [x])
+            if vm.throwing:
+                return false
+            if wants_collect(vm):
+                vm.jobs = vm.jobs[i..]
+                i = 0
+                collect(&vm)
+                d = vm.dollar
+        vm.jobs = []
+        k = atom(&vm, "tick")
+        f = get(&vm, d, k)
+        v = call_fn(&vm, f, d, [])
+        if vm.throwing:
+            return false
+        if v != TRUE:
+            return true
+    return true
+
+# js --each PLUGIN.js OUTDIR FILES...: PLUGIN's exports.run(code, path) on each file, one transaction each.
+fn each_file():
+    a = os.args()
+    t0 = time.now()
+    vm = base_vm(false)
+    vm.poison = os.env("JS_POISON", "") != ""
+    o = vm.p_object
+    v = new_of(&vm, o, C_OBJECT)
+    d = vm.dollar
+    k = atom(&vm, "load")
+    f = get(&vm, d, k)
+    p = str_v(&vm, a[2])
+    vm.keep = [call_fn(&vm, f, d, [p])]
+    if vm.throwing or not drain(&vm):
+        report(&vm)
+        os.exit(1)
+    m = vm.keep[0]
+    k = atom(&vm, "run")
+    f = get(&vm, m, k)
+    vm.keep = [f, m]
+    collect(&vm)
+    mark(&vm)
+    t1 = time.now()
+    small_ = 4                                   # the smallest goes first: it is the warm-up
+    for i in 4..len(a):
+        if len(fs.read(a[i])) < len(fs.read(a[small_])):
+            small_ = i
+    x = a[4]
+    a[4] = a[small_]
+    a[small_] = x
+    # one core until the plugin's functions are compiled, then all of them
+    cores = os.env("JS_CORES", "1").to_int(1)
+    i = 4
+    kept = 0
+    while i < len(a) and (cores == 1 or i < 4 + 3):
+        kept += one_file(&vm, a[i], a[3])
+        i += 1
+    if i < len(a):
+        next_ = task.atomic(i)
+        jobs: [fn() int] = []
+        for w in 0..cores:
+            jobs.push(fn() some_files(vm, a, next_))
+        for n in task.all(jobs):
+            kept += n
+    os.eprint(f"loaded in {int((t1 - t0) * 1000.0)} ms; {len(a) - 4} files in {int((time.now() - t1) * 1000.0)} ms; {kept} functions compiled; {vm.kept_shapes} shapes; epoch {vm.epoch}; heap {(vm.mark - FIRST) / 131072} MB, at most {(max(vm.peak, vm.top) - FIRST) / 131072} MB; text {vm.cmark / 1048576} MB")
+
+fn some_files(base: Vm, a: [str], next_: task.Atomic) int:
+    vm = twin(base)
+    kept = 0
+    while true:
+        i = next_.add(1) - 1
+        if i >= len(a):
+            return kept
+        kept += one_file(&vm, a[i], a[3])
+    return kept
+
+fn one_file(vm: mut Vm, path: str, out_dir: str) int:
+    code = str_v(&vm, fs.read(path))
+    name = str_v(&vm, path)
+    f = vm.keep[0]
+    m = vm.keep[1]
+    out = call_fn(&vm, f, m, [code, name])
+    if vm.throwing or not drain(&vm):
+        report(&vm)
+        vm.throwing = false
+    else:
+        fs.write(out_dir + "/" + flat_name(path), text(&vm, out))
+    return end_file(&vm)
+
+fn flat_name(p: str) str:
+    out = ""
+    for i in 0..len(p):
+        c = p.byte(i)
+        out += p[i..i + 1] if c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122 or c == 95 else "_"
+    return out
+
+fn main():
+    if len(os.args()) < 2:
+        print("usage: js FILE.js")
+        os.exit(2)
+    raw = os.args()[1] == "--raw"
+    if os.args()[1] == "--each":
+        each_file()
+        return
+    if os.args()[1] == "--drive":
+        drive_project()
+        return
+    vm = base_vm(raw)
+    vm.poison = os.env("JS_POISON", "") != ""
+    if vm.poison:
+        vm.limit = FIRST
+    if raw:
+        f = load_module(&vm, os.args()[2], fs.read(os.args()[2]))
+        d = vm.dollar
+        if not vm.throwing:
+            call_fn(&vm, f, UNDEF, [d])
+        if len(os.args()) > 3:
+            n = len(vm.code)
+            dump(&vm, 0, n)
+        if vm.throwing:
+            report(&vm)
+        return
+    if vm.throwing:
+        report(&vm)
+        os.exit(1)
+    d = vm.dollar
+    k = atom(&vm, "run")
+    f = get(&vm, d, k)
+    p = str_v(&vm, os.args()[1])
+    call_fn(&vm, f, d, [p])
+    ok = not vm.throwing
+    if ok:
+        ok = drain(&vm)
+    if not ok:
+        report(&vm)
+        os.flush()
+        os.exit(1)
+    d = vm.dollar
+    k = atom(&vm, "waiting")
+    f = get(&vm, d, k)
+    os.flush()
+    late = call_fn(&vm, f, d, [])
+    if vm.throwing:                              # a promise nobody caught
+        report(&vm)
+        os.exit(1)
+    if vm.poison:
+        os.eprint(f"collected {vm.collected} times")
+    if late == TRUE:           # as Node: `await` of something that never comes
+        os.eprint("Warning: the main module's top-level await never finished")
+        os.exit(13)

@@ -1,0 +1,16 @@
+# js: prints a function's bytecode (for working on the compiler).
+const OP_NAMES = "MOV LOADK LOADI LOADV THIS SETTHIS CALLEE NEWT GETE SETE GETU SETU ENV ENVCOPY GETG SETG JMP JF JT JNULL JNNULL JDEF JNEI RET GET SETP GETM GETX SETX INIT DEF OBJ ARR PUSH PUSHALL ASSIGN CLOSURE CLASS INITF CALL NEW CALLV NEWV SUPER SUPERV SGET THROW TRY ENDTRY KEYS ITER NEXTJ NEXTV REST CLOSE OBJREST CAT NOT NEG TONUM BNOT TYPEOF INC DEC ADD SUB MUL DIV MOD POW AND OR XOR SHL SHR USHR LT LE GT GE EQ NE SEQ SNE IN INSTOF DEL YIELD YSTAR ARGS TDZ SLICE REGEX ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ADDK SUBK ? ? ? ? ANDK ? ? ? ? ? LTK LEK GTK GEK EQK NEK SEQK SNEK ? ? ? ? ? ? ? ? ? ? ? ?"
+
+fn dump(vm: mut Vm, from_: int, to: int):
+    names = OP_NAMES.split(" ")
+    i = from_
+    while i < to:
+        w = vm.code[i]
+        op = w & 0xFF
+        s = f"{i}\t{names[op]}\t{(w >> 8) & 0xFFFF} {(w >> 24) & 0xFFFF} {w >> 40}"
+        i += 1
+        if op == OP_GET or op == OP_GETM or op == OP_SETP or op == OP_INIT or op == OP_GETG or op == OP_SETG:
+            k = vm.code[i] & LOW32
+            s += "\t" + atom_text(&vm, k)
+            i += 1
+        print(s)

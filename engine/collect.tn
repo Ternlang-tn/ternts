@@ -1,0 +1,523 @@
+# Memory for scripts that keep going: a host that serves a project's plugins has no moment at which everything
+# can be undone, as undo.tn does. So between two promise callbacks, when no script is running and nothing is on
+# the stack, what is still reachable is slid together and the rest is used again.
+#
+# A bit per word says what lives. A thing's new address is the number of live words before it: a count kept for
+# every 64 words, and a popcount. So addresses inside things move as well as their starts, nothing is written
+# into the things themselves, and no second heap is needed. Text is the same with a bit for every 8 bytes, which
+# keeps strings cut from one another sharing their bytes.
+#
+# Weak maps let go of keys nothing else holds; shapes nobody has any more go, and the property caches with them.
+# Arrays, objects and generators give back the room they had to grow.
+import math
+
+const FIRST = 1048576                # the heap proper; below it are modules' variables, which never move
+const CELL = 0x7FF9                  # the word before a scope's variables: this << 48 | how many
+const LEAST = 1048576                # words of growth worth collecting for
+
+const E_OBJ = 0
+const E_STR = 1
+const E_SHAPE = 2
+const E_CELL = 3
+const E_PAIR = 4
+const E_GEN = 5
+const E_MAP = 6
+const E_BOUND = 7
+
+struct Live:
+    bits: [int]                      # of the heap's words, from FIRST
+    rank: [int]
+    cbits: [int]                     # of the text's 8-byte pieces
+    crank: [int]
+    things: [int]                    # address << 3 | what it is: both the work left and, after, the list of all
+    weak: [int]                      # weak maps' tables
+    pairs: [int]                     # slots with a getter and setter's address
+
+fn set_bits(bits: mut [int], at: int, count: int):
+    p = at
+    n = count
+    while n > 0:
+        b = p & 63
+        k = min(64 - b, n)
+        bits[p >> 6] = bits[p >> 6] | (-1 if k == 64 else ((1 << k) - 1) << b)
+        p += k
+        n -= k
+
+fn lives(g: Live, p: int) bool:
+    return p < FIRST or (g.bits[(p - FIRST) >> 6] >>> ((p - FIRST) & 63)) & 1 == 1
+
+fn claim(g: mut Live, p: int, n: int) bool:      # false: seen already
+    if lives(g, p):
+        return false
+    set_bits(&g.bits, p - FIRST, n)
+    return true
+
+fn hold(g: mut Live, p: int, n: int):
+    set_bits(&g.bits, p - FIRST, n)
+
+fn hold_text(g: mut Live, off: int, n: int):
+    set_bits(&g.cbits, off >> 3, ((off + n + 7) >> 3) - (off >> 3))
+
+fn slid(g: Live, p: int) int:
+    if p < FIRST:
+        return p
+    q = p - FIRST
+    return FIRST + g.rank[q >> 6] + math.popcount(g.bits[q >> 6] & ((1 << (q & 63)) - 1))
+
+fn text_of(g: Live, off: int) int:
+    q = off >> 3
+    return ((g.crank[q >> 6] + math.popcount(g.cbits[q >> 6] & ((1 << (q & 63)) - 1))) << 3) | (off & 7)
+
+fn is_cell(vm: Vm, v: int) bool:                 # a register or variable may hold a scope's address
+    return v > FIRST and v < vm.top and vm.heap[v - 1] >> 48 == CELL
+
+fn see(vm: Vm, g: mut Live, v: int):
+    t = v >> 48
+    p = v & LOW48
+    if t == G_OBJ:
+        if claim(&g, p, O_WORDS):
+            g.things.push(p << 3 | E_OBJ)
+    elif t == G_STR:
+        if claim(&g, p, 4):
+            g.things.push(p << 3 | E_STR)
+    elif t == G_BIG:
+        claim(&g, p, vm.heap[p] + 2)
+    elif t >= 0 and is_cell(vm, v):
+        if claim(&g, v - 1, (vm.heap[v - 1] & LOW32) + 1):
+            g.things.push(v << 3 | E_CELL)
+
+fn shifted(vm: Vm, g: Live, v: int) int:
+    t = v >> 48
+    if t == G_OBJ or t == G_STR or t == G_BIG:
+        return (t << 48) | slid(g, v & LOW48)
+    if t >= 0 and is_cell(vm, v):
+        return slid(g, v - 1) + 1
+    return v
+
+fn see_shape(g: mut Live, s: int):
+    if s != 0 and claim(&g, s, H_WORDS):
+        g.things.push(s << 3 | E_SHAPE)
+
+fn slot_attrs(vm: Vm, s: int, slot: int) int:
+    if vm.heap[s + H_DICT] != 0:
+        key = vm.heap[vm.heap[s + H_KEYS] + 1 + slot]
+        at = table_get(vm, vm.heap[s + H_TABLE], key) if key >= 0 else -1
+        return at >> 32 if at >= 0 else 0
+    x = s
+    n = vm.heap[s + H_COUNT] - 1
+    while n > slot:
+        x = vm.heap[x]
+        n -= 1
+    return vm.heap[x + H_ATTRS]
+
+fn see_table(vm: Vm, g: mut Live, t: int) bool:  # a map's
+    if not claim(&g, t, 6):
+        return false
+    hold(&g, vm.heap[t + 3], vm.heap[t] + 1)
+    hold(&g, vm.heap[t + 4], vm.heap[t + 5] * 4)
+    return true
+
+fn see_object(vm: mut Vm, g: mut Live, o: int):
+    s = vm.heap[o]
+    see_shape(&g, s)
+    n = vm.heap[s + H_COUNT]
+    p = vm.heap[o + O_SLOTS]
+    if n == 0:
+        p = o + O_WORDS
+        vm.heap[o + O_SLOTS] = p
+    vm.heap[o + O_META] = (vm.heap[o + O_META] & LOW32) | (n << 32)
+    hold(&g, p, n)
+    for i in 0..n:
+        v = vm.heap[p + i]
+        if v >> 48 < 0:
+            see(vm, &g, v)
+        elif v >= FIRST and v < vm.top and slot_attrs(vm, s, i) & A_GETSET != 0:
+            g.pairs.push(p + i)
+            if claim(&g, v, 2):
+                g.things.push(v << 3 | E_PAIR)
+    d = vm.heap[o + O_DATA]
+    x = vm.heap[o + O_EXTRA]
+    match vm.heap[o + O_META] & 0xFF:
+        C_ARRAY:
+            if d != 0:
+                vm.heap[d - 1] = x
+                hold(&g, d - 1, x + 1)
+                for i in 0..x:
+                    v = vm.heap[d + i]
+                    if v >> 48 < 0:
+                        see(vm, &g, v)
+        C_FUNC:
+            see(vm, &g, x)
+        C_BYTES:
+            k = x * elem_size(elem_kind(vm, o))
+            if k == 0:
+                vm.heap[o + O_DATA] = 0
+            else:
+                hold_text(&g, d, k)
+        C_MAP | C_SET:
+            if d != 0 and see_table(vm, &g, d):
+                g.things.push(d << 3 | E_MAP)
+        C_WEAKMAP | C_WEAKSET:
+            if d != 0 and see_table(vm, &g, d):
+                g.weak.push(d)
+        C_GEN:
+            if d != 0 and claim(&g, d, GN_REGS + 2 + vm.heap[d + 3]):
+                g.things.push(d << 3 | E_GEN)
+        C_BOUND:
+            if d != 0 and claim(&g, d, 3):
+                g.things.push(d << 3 | E_BOUND)
+        _:
+            if d >> 48 < 0:
+                see(vm, &g, d)
+            if x >> 48 < 0:
+                see(vm, &g, x)
+
+fn see_inside(vm: mut Vm, g: mut Live, kind: int, p: int):
+    match kind:
+        E_OBJ:
+            see_object(&vm, &g, p)
+        E_STR:
+            k = vm.heap[p]
+            if k >= S_JOIN1:
+                see(vm, &g, vm.heap[p + 2])
+                see(vm, &g, vm.heap[p + 3])
+            elif vm.heap[p + 1] == 0:
+                vm.heap[p + 2] = 0
+            else:
+                hold_text(&g, vm.heap[p + 2], vm.heap[p + 1] * k)
+        E_SHAPE:
+            see_shape(&g, vm.heap[p])
+            see(vm, &g, vm.heap[p + H_PROTO])
+            t = vm.heap[p + H_TABLE]
+            if t != 0:
+                hold(&g, t, 2 + (vm.heap[t] + 1) * 2)
+            t = vm.heap[p + H_KEYS]
+            if t != 0:
+                hold(&g, t, vm.heap[t] + 1)
+        E_CELL:
+            for i in 0..vm.heap[p - 1] & LOW32:
+                see(vm, &g, vm.heap[p + i])
+        E_PAIR:
+            see(vm, &g, vm.heap[p])
+            see(vm, &g, vm.heap[p + 1])
+        E_GEN:
+            n = vm.heap[p + 3] + 2
+            if vm.heap[p + 1] == GS_DONE:        # it won't need them
+                vm.heap[p + 4] = 0
+                for i in 0..n:
+                    vm.heap[p + GN_REGS + i] = UNDEF
+            t = vm.heap[p + 4]
+            if t != 0:
+                hold(&g, t, 1 + vm.heap[t] * 2)
+            see(vm, &g, vm.heap[p + 6])
+            for i in 0..n:
+                see(vm, &g, vm.heap[p + GN_REGS + i])
+        E_MAP:
+            e = vm.heap[p + 4]
+            for i in 0..vm.heap[p + 1]:
+                see(vm, &g, vm.heap[e + i * 4])
+                see(vm, &g, vm.heap[e + i * 4 + 2])
+        _:
+            for i in 0..3:
+                see(vm, &g, vm.heap[p + i])
+
+fn see_all(vm: mut Vm, g: mut Live, from_: int) int:
+    i = from_
+    while i < len(g.things):
+        x = g.things[i]
+        i += 1
+        see_inside(&vm, &g, x & 7, x >> 3)
+    return i
+
+fn key_lives(g: Live, k: int) bool:
+    return k != HOLE and (k >> 48 != G_OBJ or lives(g, k & LOW48))
+
+fn counts(bits: [int], rank: mut [int]) int:
+    n = 0
+    for i in 0..len(bits):
+        rank[i] = n
+        n += math.popcount(bits[i])
+    return n
+
+fn move_map(vm: mut Vm, g: Live, t: int):        # objects' places in it depend on their addresses
+    b = vm.heap[t + 3]
+    e = vm.heap[t + 4]
+    mask = vm.heap[t]
+    for i in 0..mask + 1:
+        vm.heap[b + i] = 0
+    for i in 0..vm.heap[t + 1]:
+        x = e + i * 4
+        k = vm.heap[x]
+        if k == HOLE:
+            continue
+        vm.heap[x] = shifted(vm, g, k)
+        if k >> 48 == G_OBJ:
+            vm.heap[x + 1] = vm.heap[x]          # (text and big numbers are told apart by their atoms)
+        vm.heap[x + 2] = shifted(vm, g, vm.heap[x + 2])
+        h = b + (hash_v(vm.heap[x + 1]) & mask)
+        vm.heap[x + 3] = vm.heap[h]
+        vm.heap[h] = slid(g, x)
+    vm.heap[t + 3] = slid(g, b)
+    vm.heap[t + 4] = slid(g, e)
+
+fn move_inside(vm: mut Vm, g: Live, kind: int, p: int):
+    match kind:
+        E_OBJ:
+            n = vm.heap[vm.heap[p] + H_COUNT]
+            q = vm.heap[p + O_SLOTS]
+            for i in 0..n:
+                v = vm.heap[q + i]
+                if v >> 48 < 0:
+                    vm.heap[q + i] = shifted(vm, g, v)
+            vm.heap[p] = slid(g, vm.heap[p])
+            vm.heap[p + O_SLOTS] = slid(g, p) + O_WORDS if q == p + O_WORDS else slid(g, q)
+            d = vm.heap[p + O_DATA]
+            x = vm.heap[p + O_EXTRA]
+            match vm.heap[p + O_META] & 0xFF:
+                C_ARRAY:
+                    if d != 0:
+                        for i in 0..x:
+                            v = vm.heap[d + i]
+                            if v >> 48 < 0:
+                                vm.heap[d + i] = shifted(vm, g, v)
+                        vm.heap[p + O_DATA] = slid(g, d - 1) + 1
+                C_FUNC:
+                    vm.heap[p + O_EXTRA] = shifted(vm, g, x)
+                C_BYTES:
+                    if x != 0:
+                        vm.heap[p + O_DATA] = text_of(g, d)
+                C_MAP | C_SET | C_WEAKMAP | C_WEAKSET | C_GEN | C_BOUND:
+                    if d != 0:
+                        vm.heap[p + O_DATA] = slid(g, d)
+                _:
+                    if d >> 48 < 0:
+                        vm.heap[p + O_DATA] = shifted(vm, g, d)
+                    if x >> 48 < 0:
+                        vm.heap[p + O_EXTRA] = shifted(vm, g, x)
+        E_STR:
+            if vm.heap[p] >= S_JOIN1:
+                vm.heap[p + 2] = shifted(vm, g, vm.heap[p + 2])
+                vm.heap[p + 3] = shifted(vm, g, vm.heap[p + 3])
+            elif vm.heap[p + 1] != 0:
+                vm.heap[p + 2] = text_of(g, vm.heap[p + 2])
+        E_SHAPE:
+            vm.heap[p] = slid(g, vm.heap[p])
+            vm.heap[p + H_PROTO] = shifted(vm, g, vm.heap[p + H_PROTO])
+            vm.heap[p + H_TABLE] = slid(g, vm.heap[p + H_TABLE])
+            vm.heap[p + H_KEYS] = slid(g, vm.heap[p + H_KEYS])
+        E_CELL:
+            for i in 0..vm.heap[p - 1] & LOW32:
+                vm.heap[p + i] = shifted(vm, g, vm.heap[p + i])
+        E_PAIR:
+            vm.heap[p] = shifted(vm, g, vm.heap[p])
+            vm.heap[p + 1] = shifted(vm, g, vm.heap[p + 1])
+        E_GEN:
+            vm.heap[p + 4] = slid(g, vm.heap[p + 4])
+            vm.heap[p + 6] = shifted(vm, g, vm.heap[p + 6])
+            for i in 0..vm.heap[p + 3] + 2:
+                vm.heap[p + GN_REGS + i] = shifted(vm, g, vm.heap[p + GN_REGS + i])
+        E_MAP:
+            move_map(&vm, g, p)
+        _:
+            for i in 0..3:
+                vm.heap[p + i] = shifted(vm, g, vm.heap[p + i])
+
+fn wants_collect(vm: Vm) bool:
+    return vm.mark == 0 and (vm.top > vm.limit or vm.ctop > vm.climit)
+
+# Everything the engine itself holds.
+fn roots(vm: Vm) [int]:
+    return [vm.p_object, vm.p_function, vm.p_array, vm.p_string, vm.p_number, vm.p_boolean, vm.p_symbol, vm.p_error, vm.p_regexp, vm.p_map, vm.p_set, vm.p_weakmap, vm.p_weakset, vm.p_promise, vm.p_date, vm.p_gen, vm.p_iter, vm.p_bytes, vm.p_bigint, vm.p_asyncgen, vm.global, vm.dollar]
+
+fn collect(vm: mut Vm):
+    words = (vm.top - FIRST) / 64 + 1
+    pieces = vm.ctop / 512 + 1
+    g = Live([0] * words, [0] * words, [0] * pieces, [0] * pieces, [], [], [])
+    for i in 0..len(vm.stack):                   # nothing is on it, but what was could be taken for something
+        vm.stack[i] = UNDEF
+    vm.error = UNDEF
+    for v in roots(vm):
+        see(vm, &g, v)
+    for i in 16..vm.places:
+        see(vm, &g, vm.heap[i])
+    for i in 0..len(vm.keep):
+        see(vm, &g, vm.keep[i])
+    for i in 0..len(vm.jobs):
+        see(vm, &g, vm.jobs[i])
+    for i in 0..len(vm.one):
+        see(vm, &g, vm.one[i])
+    for i in 0..len(vm.type_vals):
+        see(vm, &g, vm.type_vals[i])
+    for i in 0..len(vm.consts):
+        see(vm, &g, vm.consts[i])
+    for i in 0..len(vm.atom_val):
+        see(vm, &g, vm.atom_val[i])
+    if see_table(vm, &g, vm.empty_table):
+        g.things.push(vm.empty_table << 3 | E_MAP)
+    names: [int] = []                            # symbols' descriptions
+    for k, p in vm.trans:
+        if (k >> 61) & 3 == 3:
+            names.push(p)
+    for p in names:
+        if claim(&g, p, 1):
+            see(vm, &g, vm.heap[p])
+    at = see_all(&vm, &g, 0)
+    more = true
+    while more:                                  # a weak map's value lives if its key does
+        z = 0
+        while z < len(g.weak):
+            t = g.weak[z]
+            e = vm.heap[t + 4]
+            for i in 0..vm.heap[t + 1]:
+                k = vm.heap[e + i * 4]
+                if key_lives(g, k):
+                    see(vm, &g, k)
+                    see(vm, &g, vm.heap[e + i * 4 + 2])
+            z += 1
+        more = at < len(g.things)
+        at = see_all(&vm, &g, at)
+    for z in 0..len(g.weak):
+        t = g.weak[z]
+        e = vm.heap[t + 4]
+        n = 0
+        for i in 0..vm.heap[t + 1]:
+            if key_lives(g, vm.heap[e + i * 4]):
+                for j in 0..3:
+                    vm.heap[e + n * 4 + j] = vm.heap[e + i * 4 + j]
+                n += 1
+        vm.heap[t + 1] = n
+        vm.heap[t + 2] = n
+        g.things.push(t << 3 | E_MAP)
+    live = counts(g.bits, &g.rank)
+    ctext = counts(g.cbits, &g.crank)
+    # shapes by how they are reached, and the caches
+    trans: {int: int} = {}
+    again: [int] = []
+    for k, p in vm.trans:
+        if lives(g, p):
+            again.push(k)
+            again.push(p)
+    for x in g.things:
+        kind = x & 7
+        if kind != E_SHAPE:
+            move_inside(&vm, g, kind, x >> 3)    # (objects ask their shapes how many keys they have)
+    for x in g.things:
+        if x & 7 == E_SHAPE:
+            move_inside(&vm, g, E_SHAPE, x >> 3)
+    for i in 0..len(again) / 2:
+        k = again[i * 2]
+        p = again[i * 2 + 1]
+        if (k >> 61) & 3 == 3:
+            vm.heap[p] = shifted(vm, g, vm.heap[p])
+        elif (k >> 62) & 1 == 1:
+            k = (1 << 62) | (vm.heap[p + H_PROTO] & 0xFFFFFFFFFFFFF)
+        else:
+            k = (slid(g, k >> 28) << 28) | (k & 0xFFFFFFF)
+        trans[k] = slid(g, p)
+    vm.trans = trans
+    for p in g.pairs:
+        vm.heap[p] = slid(g, vm.heap[p])
+    i = 0
+    while i + 3 < len(vm.ic):
+        x = vm.ic[i]
+        y = vm.ic[i + 1]
+        if x < IC_STRING:                        # nothing here
+            i += 4
+            continue
+        if x > IC_STRING and not lives(g, x) or y > 0 and not lives(g, y):
+            vm.ic[i] = -1
+        else:
+            vm.ic[i] = slid(g, x)
+            if y > 0:
+                vm.ic[i + 1] = slid(g, y)
+        i += 4
+    for i in 0..len(vm.wide_ic):
+        vm.wide_ic[i] = 0
+    vm.const_of = {}
+    move_list(&vm, g)
+    # slide it all down
+    to = FIRST
+    for w in 0..words:
+        m = g.bits[w]
+        from_ = FIRST + w * 64
+        if m == -1:
+            if to != from_:
+                for i in 0..64:
+                    vm.heap[to + i] = vm.heap[from_ + i]
+            to += 64
+            continue
+        while m != 0:
+            z = math.popcount((m & -m) - 1)
+            vm.heap[to] = vm.heap[from_ + z]
+            to += 1
+            m = m & (m - 1)
+    to = 0
+    for w in 0..pieces:
+        m = g.cbits[w]
+        from_ = w * 512
+        if m == -1:
+            if to != from_:
+                for i in 0..512:
+                    vm.chars[to + i] = vm.chars[from_ + i]
+            to += 512
+            continue
+        while m != 0:
+            z = math.popcount((m & -m) - 1) * 8
+            for i in 0..8:
+                vm.chars[to + i] = vm.chars[from_ + z + i]
+            to += 8
+            m = m & (m - 1)
+    if vm.poison:
+        end = vm.top
+        for q in FIRST + live..end:
+            vm.heap[q] = 0x7123456789
+        end = vm.ctop
+        for q in ctext * 8..end:
+            vm.chars[q] = 0xEE
+    vm.peak = max(vm.peak, vm.top)
+    vm.top = FIRST + live
+    vm.ctop = ctext * 8
+    vm.limit = vm.top + max(LEAST, live * 3 / 4)
+    vm.climit = vm.ctop + max(LEAST * 8, vm.ctop * 3 / 4)
+    if vm.poison:                                # tests: far more often than it pays
+        vm.limit = vm.top + 1000
+    vm.collected += 1
+
+fn move_list(vm: mut Vm, g: Live):               # what roots() and collect() began from
+    vm.p_object = shifted(vm, g, vm.p_object)
+    vm.p_function = shifted(vm, g, vm.p_function)
+    vm.p_array = shifted(vm, g, vm.p_array)
+    vm.p_string = shifted(vm, g, vm.p_string)
+    vm.p_number = shifted(vm, g, vm.p_number)
+    vm.p_boolean = shifted(vm, g, vm.p_boolean)
+    vm.p_symbol = shifted(vm, g, vm.p_symbol)
+    vm.p_error = shifted(vm, g, vm.p_error)
+    vm.p_regexp = shifted(vm, g, vm.p_regexp)
+    vm.p_map = shifted(vm, g, vm.p_map)
+    vm.p_set = shifted(vm, g, vm.p_set)
+    vm.p_weakmap = shifted(vm, g, vm.p_weakmap)
+    vm.p_weakset = shifted(vm, g, vm.p_weakset)
+    vm.p_promise = shifted(vm, g, vm.p_promise)
+    vm.p_date = shifted(vm, g, vm.p_date)
+    vm.p_gen = shifted(vm, g, vm.p_gen)
+    vm.p_iter = shifted(vm, g, vm.p_iter)
+    vm.p_bytes = shifted(vm, g, vm.p_bytes)
+    vm.p_bigint = shifted(vm, g, vm.p_bigint)
+    vm.p_asyncgen = shifted(vm, g, vm.p_asyncgen)
+    vm.global = shifted(vm, g, vm.global)
+    vm.dollar = shifted(vm, g, vm.dollar)
+    vm.empty_table = slid(g, vm.empty_table)
+    for i in 16..vm.places:
+        vm.heap[i] = shifted(vm, g, vm.heap[i])
+    for i in 0..len(vm.keep):
+        vm.keep[i] = shifted(vm, g, vm.keep[i])
+    for i in 0..len(vm.jobs):
+        vm.jobs[i] = shifted(vm, g, vm.jobs[i])
+    for i in 0..len(vm.one):
+        vm.one[i] = shifted(vm, g, vm.one[i])
+    for i in 0..len(vm.type_vals):
+        vm.type_vals[i] = shifted(vm, g, vm.type_vals[i])
+    for i in 0..len(vm.consts):
+        vm.consts[i] = shifted(vm, g, vm.consts[i])
+    for i in 0..len(vm.atom_val):
+        vm.atom_val[i] = shifted(vm, g, vm.atom_val[i])

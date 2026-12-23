@@ -1,0 +1,976 @@
+# js: what the language says about objects: reading, writing, converting, comparing.
+import math
+
+const IC_STRING = 1                  # stands for a shape in a cache when the value is a string
+
+fn type_error(vm: mut Vm, what: str):
+    throw_error(&vm, "TypeError", what)
+
+fn throw_error(vm: mut Vm, kind: str, what: str):
+    vm.error = make_error(&vm, kind, what)
+    vm.throwing = true
+
+fn make_error(vm: mut Vm, kind: str, what: str) int:
+    k = atom(&vm, kind)
+    g = vm.global
+    ctor = get(&vm, g, k)
+    proto = vm.p_error
+    if is_obj(ctor):
+        proto = get(&vm, ctor, K_PROTOTYPE)
+    e = new_of(&vm, proto, C_ERROR)
+    m = str_v(&vm, what)
+    define(&vm, addr(e), K_MESSAGE, m, A_HIDDEN)
+    set_stack(&vm, e)
+    return e
+
+fn set_stack(vm: mut Vm, e: int):                # "Name: message" and where it was made
+    n = get(&vm, e, K_NAME)
+    m = get(&vm, e, K_MESSAGE)
+    head = to_text(&vm, n)
+    msg = to_text(&vm, m)
+    s = head + (": " + msg if msg != "" else "") + trace(&vm)
+    v = str_v(&vm, s)
+    define(&vm, addr(e), K_STACK, v, A_HIDDEN)
+
+fn trace(vm: mut Vm) str:
+    out = ""
+    pc = vm.pc
+    s = vm.sp - 1
+    n = 0
+    while s >= 0 and n < 10:
+        f = vm.frames[s * FR + 3]
+        id = vm.fns[f].name
+        name = atom_text(&vm, id)
+        out += "\n    at " + (name if name != "" else "<anonymous>") + " (" + place(&vm, pc) + ")"
+        pc = vm.frames[s * FR]
+        s -= 1
+        n += 1
+    return out
+
+fn place(vm: mut Vm, pc: int) str:                   # an instruction's file:line:column
+    if pc < 1 or pc > len(vm.lines):
+        return "native"
+    t = vm.lines[pc - 1]
+    return place_of(&vm, t)
+
+fn place_of(vm: mut Vm, tok: int) str:
+    k = 0
+    while k + 1 < len(vm.srcs) and vm.srcs[k + 1].tok0 <= tok:
+        k += 1
+    p = vm.tpos[min(tok, len(vm.tpos) - 1)] & LOW32
+    if len(vm.srcs[k].starts) == 0:              # where its lines start, once
+        s = [vm.srcs[k].pos0]
+        end = vm.srcs[k + 1].pos0 if k + 1 < len(vm.srcs) else len(vm.src)
+        for i in vm.srcs[k].pos0..end:
+            if vm.src.byte(i) == 10:
+                s.push(i + 1)
+        vm.srcs[k].starts = s
+    lo = 0
+    hi = len(vm.srcs[k].starts)
+    while hi - lo > 1:
+        mid = (lo + hi) / 2
+        if vm.srcs[k].starts[mid] <= p:
+            lo = mid
+        else:
+            hi = mid
+    return f"{vm.srcs[k].name}:{lo + 1}:{p - vm.srcs[k].starts[lo] + 1}"
+
+# ---------------------------------------------------------------- functions as objects
+
+fn new_native(vm: mut Vm, id: int, name: str, n: int) int:
+    proto = vm.p_function
+    f = new_of(&vm, proto, C_NATIVE)
+    put(&vm, addr(f) + O_DATA, id)
+    define(&vm, addr(f), K_LENGTH, small(n), A_CONFIG)
+    v = str_v(&vm, name)
+    define(&vm, addr(f), K_NAME, v, A_CONFIG)
+    return f
+
+fn new_closure(vm: mut Vm, id: int, env: int) int:
+    proto = vm.p_function
+    s = root_shape(&vm, proto)
+    o = new_obj(&vm, s, C_FUNC, 0)
+    vm.heap[o + O_DATA] = id
+    vm.heap[o + O_EXTRA] = env
+    vm.heap[o + O_META] = C_FUNC | F_LAZY
+    return T_OBJ | o
+
+fn make_props(vm: mut Vm, o: int):               # a function's length, name and prototype
+    m = vm.heap[o + O_META]
+    if m & F_LAZY == 0:
+        return
+    put(&vm, o + O_META, m & ~F_LAZY)
+    id = vm.heap[o + O_DATA]
+    n = vm.fns[id].length
+    define(&vm, o, K_LENGTH, small(n), A_CONFIG)
+    name = vm.fns[id].name
+    v = vm.atom_val[max(name, 0)]
+    if v >> 48 == G_SYM and vm.atom_idx[name] == -2:
+        v = symbol_text(vm, v)
+    elif v >> 48 == G_SYM:
+        s = "[" + atom_text(&vm, name) + "]"
+        v = str_v(&vm, s)
+    define(&vm, o, K_NAME, v, A_CONFIG)
+    k = vm.fns[id].kind
+    if k & (F_ARROW | F_METHOD) == 0 and (k & F_ASYNC == 0 or k & F_GEN != 0):
+        p = 0
+        if k & F_GEN != 0:
+            proto = vm.p_gen
+            p = new_of(&vm, proto, C_OBJECT)
+        else:
+            p = new_object(&vm)
+            define(&vm, addr(p), K_CONSTRUCTOR, T_OBJ | o, A_HIDDEN)
+        define(&vm, o, K_PROTOTYPE, p, A_WRITE if k & F_CTOR == 0 else 0)
+
+fn is_callable(vm: Vm, v: int) bool:
+    if v >> 48 != G_OBJ:
+        return false
+    c = vm.heap[(v & LOW48) + O_META] & 0xFF
+    return c == C_FUNC or c == C_NATIVE or c == C_BOUND or c == C_PROXY and vm.heap[(v & LOW48) + O_META] & F_CALL != 0
+
+# ---------------------------------------------------------------- reading
+
+fn proto_for(vm: Vm, v: int) int:                # where a primitive's methods are
+    match v >> 48:
+        G_STR:
+            return vm.p_string
+        G_INT:
+            return vm.p_number
+        G_SYM:
+            return vm.p_symbol
+        G_BIG:
+            return vm.p_bigint
+        G_SPC:
+            return vm.p_boolean if v == TRUE or v == FALSE else UNDEF
+        _:
+            return vm.p_number
+    return UNDEF
+
+const ASK_PROXY = 0xFFFC000000000007      # own_special's answer for a proxy
+
+fn own_special(vm: mut Vm, o: int, key: int) int:        # an array's length and elements, by name; HOLE: none
+    m = vm.heap[o + O_META]
+    match m & 0xFF:
+        C_ARRAY:
+            if key == K_LENGTH:
+                return int_v(vm.heap[o + O_EXTRA])
+            i = vm.atom_idx[key]
+            if i >= 0 and i < vm.heap[o + O_EXTRA]:
+                return vm.heap[vm.heap[o + O_DATA] + i]
+        C_FUNC:
+            if m & F_LAZY != 0 and (key == K_LENGTH or key == K_NAME or key == K_PROTOTYPE):
+                make_props(&vm, o)
+        C_BYTES:
+            if key == K_LENGTH:
+                return int_v(vm.heap[o + O_EXTRA])
+            i = vm.atom_idx[key]
+            if i >= 0 and i < vm.heap[o + O_EXTRA]:
+                return elem_get(&vm, o, i)
+        C_BOX:
+            s = vm.heap[o + O_EXTRA]
+            if is_str(s):
+                if key == K_LENGTH:
+                    return small(str_len(vm, s))
+                i = vm.atom_idx[key]
+                if i >= 0 and i < str_len(vm, s):
+                    p = flat(&vm, s)
+                    return unit_str(&vm, unit(vm, p, i))
+        C_PROXY:
+            return ASK_PROXY
+        _:
+            pass
+    return HOLE
+
+fn get(vm: mut Vm, v: int, key: int) int:
+    return get_as(&vm, v, v, key, -1)
+
+# v[key], with `this` for getters; keeps where it was found in the cache at `at` (-1: no cache).
+fn get_as(vm: mut Vm, v: int, this: int, key: int, at: int) int:
+    o = 0
+    first = 0
+    if v >> 48 == G_OBJ:
+        o = v & LOW48
+        x = own_special(&vm, o, key)
+        if x != HOLE:
+            return x if x != ASK_PROXY else proxy_get(&vm, v, this, key)
+        first = vm.heap[o]
+    else:
+        if v >> 48 == G_STR:
+            if key == K_LENGTH:
+                return small(str_len(vm, v))
+            i = vm.atom_idx[key]
+            if i >= 0:
+                if i >= str_len(vm, v):
+                    return UNDEF
+                q = flat(&vm, v)
+                return unit_str(&vm, unit(vm, q, i))
+            first = IC_STRING
+        p = proto_for(vm, v)
+        if p == UNDEF:
+            type_error(&vm, f"Cannot read properties of {spelled(&vm, v)} (reading '{atom_text(&vm, key)}')")
+            return UNDEF
+        o = p & LOW48
+    start = o
+    while true:
+        s = vm.heap[o]
+        k = find_key(&vm, s, key)
+        if k >= 0:
+            slot = k & LOW32
+            x = vm.heap[vm.heap[o + O_SLOTS] + slot]
+            if (k >> 32) & A_GETSET != 0:
+                f = vm.heap[x]
+                if f == UNDEF:
+                    return UNDEF
+                return call_fn(&vm, f, this, [])
+            if at >= 0 and first != 0 and (o == start and first != IC_STRING or vm.heap[max(first, 16) + H_DICT] == 0 or first == IC_STRING):
+                keep(&vm, at, first, key, 0 if o == start and first != IC_STRING else o, slot)
+            return x
+        p = vm.heap[s + H_PROTO]
+        if p >> 48 != G_OBJ:
+            if vm.atom_idx[key] == -2:
+                type_error(&vm, f"Cannot read private member {atom_text(&vm, key)} from an object whose class did not declare it")
+                return UNDEF
+            if at >= 0 and first > IC_STRING and key != K_LENGTH and key != K_PROTOTYPE and vm.heap[start + O_META] & 0xFF == C_OBJECT and vm.atom_idx[key] < 0 and vm.heap[first + H_DICT] == 0 and vm.heap[first + H_PROTO] != vm.p_function:
+                keep(&vm, at, first, key, -2, 0)     # nobody has it: that is worth remembering too
+            return UNDEF
+        o = p & LOW48
+        x = own_special(&vm, o, key)
+        if x != HOLE:
+            return x if x != ASK_PROXY else proxy_get(&vm, p, this, key)
+    return UNDEF
+
+fn keep(vm: mut Vm, at: int, shape: int, key: int, holder: int, slot: int):      # remembers where a property was
+    if vm.ic[at] > 0 and vm.ic[at] != shape and shape > 0:
+        x = shape | (key << 28)                  # the second shape here
+        i = ((x * 0x9E3779B97F4A7C15) >>> 51) * 4
+        vm.wide_ic[i] = x
+        vm.wide_ic[i + 1] = holder
+        vm.wide_ic[i + 2] = slot
+        vm.wide_ic[i + 3] = vm.epoch
+        return
+    vm.ic[at] = shape
+    vm.ic[at + 1] = holder
+    vm.ic[at + 2] = slot
+    vm.ic[at + 3] = vm.epoch
+
+fn spelled(vm: mut Vm, v: int) str:
+    if v == UNDEF:
+        return "undefined"
+    if v == NULL:
+        return "null"
+    return to_text(&vm, v)
+
+fn int_atom(vm: mut Vm, i: int) int:
+    if i >= 0 and i < 4096:
+        if vm.int_atoms[i] < 0:
+            a = atom(&vm, str(i))
+            vm.int_atoms[i] = a
+        return vm.int_atoms[i]
+    return atom(&vm, str(i))
+
+fn to_key(vm: mut Vm, v: int) int:               # a value as a property name
+    match v >> 48:
+        G_STR:
+            return atom_of(&vm, v)
+        G_INT:
+            return int_atom(&vm, as_int(v))
+        G_SYM:
+            return v & LOW48
+        G_OBJ:
+            p = to_prim(&vm, v, 1)
+            return to_key(&vm, p) if not is_obj(p) else 0
+        _:
+            s = to_text(&vm, v)
+            return atom(&vm, s)
+    return 0
+
+fn get_item(vm: mut Vm, v: int, k: int) int:     # v[k]
+    if k >> 48 == G_INT:
+        i = as_int(k)
+        if v >> 48 == G_OBJ:
+            o = v & LOW48
+            c = vm.heap[o + O_META] & 0xFF
+            if c == C_ARRAY:
+                if i >= 0 and i < vm.heap[o + O_EXTRA]:
+                    x = vm.heap[vm.heap[o + O_DATA] + i]
+                    return x if x != HOLE else UNDEF
+                if i >= 0:
+                    return UNDEF
+            elif c == C_BYTES and i >= 0:
+                return elem_get(&vm, o, i) if i < vm.heap[o + O_EXTRA] else UNDEF
+        elif v >> 48 == G_STR and i >= 0:
+            if i >= str_len(vm, v):
+                return UNDEF
+            p = flat(&vm, v)
+            return unit_str(&vm, unit(vm, p, i))
+    if v == UNDEF or v == NULL:
+        type_error(&vm, f"Cannot read properties of {spelled(&vm, v)} (reading '{spelled(&vm, k)}')")
+        return UNDEF
+    key = to_key(&vm, k)
+    if vm.throwing:
+        return UNDEF
+    return get(&vm, v, key)
+
+# The property itself, not inherited: (found, value or pair, attributes)
+fn own(vm: mut Vm, v: int, key: int) (bool, int, int):
+    o = v & LOW48
+    x = own_special(&vm, o, key)
+    if x == ASK_PROXY:
+        return proxy_own(&vm, v, key)
+    if x != HOLE:
+        frozen = vm.heap[o + O_META] & F_NOWRITE != 0
+        return true, x, (A_WRITE if key == K_LENGTH else A_ALL) if not frozen else A_ENUM
+    s = vm.heap[o]
+    k = find_key(&vm, s, key)
+    if k < 0:
+        return false, UNDEF, 0
+    return true, vm.heap[vm.heap[o + O_SLOTS] + (k & LOW32)], k >> 32
+
+fn has(vm: mut Vm, v: int, key: int) bool:
+    x = v
+    while is_obj(x):
+        if is_proxy(vm, x):
+            return proxy_has(&vm, x, key)
+        yes, a, b = own(&vm, x, key)
+        if yes:
+            return true
+        x = proto_of(vm, x & LOW48)
+    return false
+
+# ---------------------------------------------------------------- writing
+
+fn refuse(vm: mut Vm, what: str):                # a write that isn't allowed: an error, except in sloppy code
+    type_error(&vm, what)
+    vm.refused = vm.sp
+
+fn forgive(vm: mut Vm):                          # after a write that threw, in the function that wrote
+    if vm.refused == vm.sp and vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 5] & F_STRICT == 0:
+        vm.throwing = false
+    vm.refused = 0
+
+fn set(vm: mut Vm, v: int, key: int, x: int):
+    set_as(&vm, v, key, x, -1)
+
+fn set_as(vm: mut Vm, v: int, key: int, x: int, at: int):
+    if v >> 48 != G_OBJ:
+        if v == UNDEF or v == NULL:
+            type_error(&vm, f"Cannot set properties of {spelled(&vm, v)} (setting '{atom_text(&vm, key)}')")
+        return
+    o = v & LOW48
+    m = vm.heap[o + O_META]
+    c = m & 0xFF
+    if c == C_PROXY:
+        proxy_set(&vm, v, key, x)
+        return
+    if c == C_ARRAY:
+        if m & F_NOWRITE != 0 and (key == K_LENGTH or vm.atom_idx[key] >= 0):
+            refuse(&vm, "Cannot assign to read only property of a frozen array")
+            return
+        if key == K_LENGTH:
+            array_len(&vm, o, int(to_num(&vm, x)))
+            return
+        i = vm.atom_idx[key]
+        if i >= 0:
+            array_set(&vm, o, i, x)
+            return
+    elif c == C_FUNC and m & F_LAZY != 0 and (key == K_PROTOTYPE or key == K_NAME or key == K_LENGTH):
+        make_props(&vm, o)
+    elif c == C_BYTES and vm.atom_idx[key] >= 0:
+        if vm.atom_idx[key] < vm.heap[o + O_EXTRA]:
+            i = vm.atom_idx[key]
+            elem_set(&vm, o, i, x)
+        return
+    s = vm.heap[o]
+    k = find_key(&vm, s, key)
+    if k >= 0:
+        a = k >> 32
+        p = vm.heap[o + O_SLOTS] + (k & LOW32)
+        if a & A_GETSET != 0:
+            f = vm.heap[vm.heap[p] + 1]
+            if f != UNDEF:
+                call_fn(&vm, f, v, [x])
+            else:
+                refuse(&vm, f"Cannot set property {atom_text(&vm, key)} which has only a getter")
+            return
+        if a & A_WRITE == 0:
+            refuse(&vm, f"Cannot assign to read only property '{atom_text(&vm, key)}' of object")
+            return
+        put(&vm, p, x)
+        if at >= 0:
+            vm.ic[at] = s
+            vm.ic[at + 1] = 0
+            vm.ic[at + 2] = k & LOW32
+        return
+    # inherited setters and read-only properties
+    p = vm.heap[s + H_PROTO]
+    while p >> 48 == G_OBJ:
+        q = p & LOW48
+        t = vm.heap[q]
+        k = find_key(&vm, t, key)
+        if k >= 0:
+            if (k >> 32) & A_GETSET != 0:
+                f = vm.heap[vm.heap[vm.heap[q + O_SLOTS] + (k & LOW32)] + 1]
+                if f != UNDEF:
+                    call_fn(&vm, f, v, [x])
+                else:
+                    refuse(&vm, f"Cannot set property {atom_text(&vm, key)} which has only a getter")
+                return
+            if (k >> 32) & A_WRITE == 0:
+                refuse(&vm, f"Cannot assign to read only property '{atom_text(&vm, key)}' of object")
+                return
+            break
+        p = vm.heap[t + H_PROTO]
+        if is_proxy(vm, p):
+            break
+    if vm.atom_idx[key] == -2:
+        type_error(&vm, f"Cannot write private member {atom_text(&vm, key)} to an object whose class did not declare it")
+        return
+    if m & F_FROZEN != 0:
+        refuse(&vm, f"Cannot add property {atom_text(&vm, key)}, object is not extensible")
+        return
+    add_key(&vm, o, key, x, A_ALL)
+    t = vm.heap[o]
+    if at >= 0 and vm.heap[t + H_DICT] == 0 and m & F_PROTO == 0:
+        vm.ic[at] = s
+        vm.ic[at + 1] = t
+        vm.ic[at + 2] = vm.heap[t + H_COUNT] - 1
+        vm.ic[at + 3] = vm.epoch
+
+fn set_item(vm: mut Vm, v: int, k: int, x: int):
+    if k >> 48 == G_INT and v >> 48 == G_OBJ:
+        i = as_int(k)
+        o = v & LOW48
+        m = vm.heap[o + O_META]
+        if i >= 0 and m & 0xFF == C_ARRAY and m & F_NOWRITE == 0:
+            array_set(&vm, o, i, x)
+            return
+        if m & 0xFF == C_BYTES and i >= 0:
+            elem_set(&vm, o, i, x)
+            return
+    key = to_key(&vm, k)
+    if not vm.throwing:
+        set(&vm, v, key, x)
+
+fn remove_key(vm: mut Vm, v: int, key: int) bool:
+    if not is_obj(v):
+        return true
+    o = v & LOW48
+    m = vm.heap[o + O_META]
+    if m & 0xFF == C_PROXY:
+        return proxy_delete(&vm, v, key)
+    if m & 0xFF == C_ARRAY:
+        i = vm.atom_idx[key]
+        if i >= 0:
+            if i < vm.heap[o + O_EXTRA]:
+                p = vm.heap[o + O_DATA] + i
+                put(&vm, p, HOLE)
+            return true
+    if m & F_LAZY != 0:
+        make_props(&vm, o)
+    s = vm.heap[o]
+    k = find_key(&vm, s, key)
+    if k < 0:
+        return true
+    if (k >> 32) & A_CONFIG == 0:
+        refuse(&vm, f"Cannot delete property '{atom_text(&vm, key)}'")
+        return false
+    drop_key(&vm, o, key)
+    return true
+
+fn define_item(vm: mut Vm, v: int, key: int, x: int, attrs: int):        # on the object itself; arrays' elements too
+    o = v & LOW48
+    m = vm.heap[o + O_META]
+    if m & 0xFF == C_ARRAY and attrs & A_GETSET == 0:
+        if vm.atom_idx[key] >= 0:
+            i = vm.atom_idx[key]
+            array_set(&vm, o, i, x)
+            return
+        if key == K_LENGTH:
+            array_len(&vm, o, as_int(x))
+            return
+    if m & F_LAZY != 0:
+        make_props(&vm, o)
+    define(&vm, o, key, x, attrs)
+
+fn define_accessor(vm: mut Vm, v: int, key: int, getter: int, setter: int, attrs: int):  # HOLE: keep what is there
+    yes, old, a = own(&vm, v, key)
+    g = getter
+    s = setter
+    if yes and a & A_GETSET != 0:
+        if g == HOLE:
+            g = vm.heap[old]
+        if s == HOLE:
+            s = vm.heap[old + 1]
+    p = alloc(&vm, 2)
+    vm.heap[p] = g if g != HOLE else UNDEF
+    vm.heap[p + 1] = s if s != HOLE else UNDEF
+    define_item(&vm, v, key, p, (attrs & (A_ENUM | A_CONFIG)) | A_GETSET)
+
+# An object's own keys as atoms: indexes in order, then names, then (with `symbols`) symbols.
+fn own_keys(vm: mut Vm, v: int, hidden: bool, symbols: bool) [int]:
+    o = v & LOW48
+    out: [int] = []
+    m = vm.heap[o + O_META]
+    if m & 0xFF == C_PROXY:
+        return proxy_keys(&vm, v, hidden, symbols)
+    match m & 0xFF:
+        C_ARRAY:
+            for i in 0..vm.heap[o + O_EXTRA]:
+                if vm.heap[vm.heap[o + O_DATA] + i] != HOLE:
+                    a = int_atom(&vm, i)
+                    out.push(a)
+            if hidden:
+                out.push(K_LENGTH)
+        C_BYTES:
+            for i in 0..vm.heap[o + O_EXTRA]:
+                a = int_atom(&vm, i)
+                out.push(a)
+        C_BOX:
+            if is_str(vm.heap[o + O_EXTRA]):
+                for i in 0..str_len(vm, vm.heap[o + O_EXTRA]):
+                    a = int_atom(&vm, i)
+                    out.push(a)
+                if hidden:
+                    out.push(K_LENGTH)
+        C_FUNC:
+            if hidden:
+                make_props(&vm, o)
+        _:
+            pass
+    s = vm.heap[o]
+    nums: [int] = []
+    names: [int] = []
+    syms: [int] = []
+    for k in keys_of(vm, o):
+        if k < 0 or k == K_INIT:
+            continue
+        a = find_key(&vm, s, k) >> 32
+        if a & A_ENUM == 0 and not hidden:
+            continue
+        if is_sym_atom(vm, k):
+            if symbols and vm.atom_idx[k] != -2:
+                syms.push(k)
+        elif vm.atom_idx[k] >= 0:
+            nums.push((vm.atom_idx[k] << 32) | k)
+        else:
+            names.push(k)
+    if len(nums) > 0:
+        for x in nums.sorted():
+            out.push(x & LOW32)
+    append(&out, names)
+    append(&out, syms)
+    return out
+
+
+# ---------------------------------------------------------------- converting
+
+fn truthy(vm: Vm, v: int) bool:
+    match v >> 48:
+        G_SPC:
+            return v == TRUE
+        G_INT:
+            return v & LOW32 != 0
+        G_OBJ | G_SYM:
+            return true
+        G_STR:
+            return vm.heap[(v & LOW48) + 1] != 0
+        G_BIG:
+            return vm.heap[v & LOW48] != 0
+        _:
+            x = math.from_bits(v)
+            return x != 0.0 and x == x
+    return true
+
+fn to_prim(vm: mut Vm, v: int, hint: int) int:   # hint 0: either, 1: text, 2: a number
+    if v >> 48 != G_OBJ:
+        return v
+    k = vm.sym_prim
+    f = get(&vm, v, k)
+    if is_callable(vm, f):
+        h = str_v(&vm, ["default", "string", "number"][hint])
+        r = call_fn(&vm, f, v, [h])
+        if vm.throwing or not is_obj(r):
+            return r
+        type_error(&vm, "Cannot convert object to primitive value")
+        return UNDEF
+    for i in 0..2:
+        a = atom(&vm, "toString" if (i == 0) == (hint == 1) else "valueOf")
+        f = get(&vm, v, a)
+        if vm.throwing:
+            return UNDEF
+        if is_callable(vm, f):
+            r = call_fn(&vm, f, v, [])
+            if vm.throwing or not is_obj(r):
+                return r
+    type_error(&vm, "Cannot convert object to primitive value")
+    return UNDEF
+
+fn to_num(vm: mut Vm, v: int) float:
+    match v >> 48:
+        G_INT:
+            return float(as_int(v))
+        G_SPC:
+            if v == NULL or v == FALSE:
+                return 0.0
+            return 1.0 if v == TRUE else math.from_bits(NAN)
+        G_STR:
+            return text_num(text(&vm, v))
+        G_OBJ:
+            p = to_prim(&vm, v, 2)
+            return to_num(&vm, p) if not is_obj(p) else math.from_bits(NAN)
+        G_BIG:
+            return big_float(big_of(vm, v))
+        G_SYM:
+            type_error(&vm, "Cannot convert a Symbol value to a number")
+            return 0.0
+        _:
+            return math.from_bits(v)
+    return 0.0
+
+fn text_num(s: str) float:
+    t = s.trim()
+    if t == "":
+        return 0.0
+    c = t.byte(0)
+    if c == 48 and len(t) > 2 and (t.byte(1) | 32 == 120 or t.byte(1) | 32 == 111 or t.byte(1) | 32 == 98):
+        base = 16 if t.byte(1) | 32 == 120 else 8 if t.byte(1) | 32 == 111 else 2
+        for i in 2..len(t):
+            h = hex_of(t.byte(i))
+            if h < 0 or h >= base:
+                return math.from_bits(NAN)
+        x, e, big = number_at(t + " ", 0)
+        return x
+    if t == "Infinity" or t == "+Infinity":
+        return math.from_bits(0x7FF0000000000000)
+    if t == "-Infinity":
+        return math.from_bits(0xFFF0000000000000)
+    n = number_length(t)
+    if n != len(t):
+        return math.from_bits(NAN)
+    return parse_num(t)
+
+fn number_length(t: str) int:                    # how much of t is a decimal number
+    n = len(t)
+    i = 0
+    if i < n and (t.byte(i) == 43 or t.byte(i) == 45):
+        i += 1
+    digits = 0
+    while i < n and t.byte(i) >= 48 and t.byte(i) <= 57:
+        i += 1
+        digits += 1
+    if i < n and t.byte(i) == 46:
+        k = i + 1
+        while k < n and t.byte(k) >= 48 and t.byte(k) <= 57:
+            k += 1
+            digits += 1
+        if digits > 0:
+            i = k
+    if digits == 0:
+        return 0
+    if i < n and t.byte(i) | 32 == 101:
+        k = i + 1
+        if k < n and (t.byte(k) == 43 or t.byte(k) == 45):
+            k += 1
+        if k < n and t.byte(k) >= 48 and t.byte(k) <= 57:
+            while k < n and t.byte(k) >= 48 and t.byte(k) <= 57:
+                k += 1
+            i = k
+    return i
+
+fn parse_num(t: str) float:
+    neg = t.starts_with("-")
+    s = t[1..] if neg or t.starts_with("+") else t
+    if s.starts_with("."):
+        s = "0" + s
+    s = s.replace(".e", ".0e").replace(".E", ".0e")
+    if s.ends_with("."):
+        s += "0"
+    x = s.to_float(0.0)
+    return -x if neg else x
+
+fn to_i32(vm: mut Vm, v: int) int:
+    if v >> 48 == G_INT:
+        return as_int(v)
+    return wrap32(to_num(&vm, v))
+
+fn wrap32(x: float) int:
+    if x > -9.0e18 and x < 9.0e18:
+        return (int(x) << 32) >> 32
+    if x != x or x - x != 0.0:
+        return 0
+    m = x - math.floor(x / 4294967296.0) * 4294967296.0
+    return (int(m) << 32) >> 32
+
+fn num_text(x: float) str:                       # as JavaScript writes it: the shortest digits
+    if x != x:
+        return "NaN"
+    if x == 0.0:
+        return "0"
+    if x - x != 0.0:
+        return "Infinity" if x > 0.0 else "-Infinity"
+    if abs(x) < 9007199254740992.0 and x == float(int(x)):
+        return str(int(x))
+    s = str(abs(x))
+    e = 0
+    k = s.find("e")
+    if k >= 0:
+        t = s[k + 1..]
+        e = t.replace("+", "").to_int(0)
+        s = s[..k]
+    dot = s.find(".")
+    digits = s.replace(".", "")
+    point = (dot if dot >= 0 else len(s)) + e    # digits before the point
+    while len(digits) > 1 and digits.byte(0) == 48:
+        digits = digits[1..]
+        point -= 1
+    while len(digits) > 1 and digits.byte(len(digits) - 1) == 48:
+        digits = digits[..len(digits) - 1]
+    n = len(digits)
+    out = ""
+    if point > 0 and point <= 21:
+        out = digits + "0".repeat(point - n) if n <= point else digits[..point] + "." + digits[point..]
+    elif point <= 0 and point > -6:
+        out = "0." + "0".repeat(-point) + digits
+    else:
+        out = digits[..1] + ("." + digits[1..] if n > 1 else "") + "e" + ("+" if point > 0 else "-") + str(abs(point - 1))
+    return "-" + out if x < 0.0 else out
+
+fn to_text(vm: mut Vm, v: int) str:
+    match v >> 48:
+        G_STR:
+            return text(&vm, v)
+        G_INT:
+            return str(as_int(v))
+        G_SPC:
+            if v == UNDEF or v == HOLE:
+                return "undefined"
+            return "null" if v == NULL else "true" if v == TRUE else "false"
+        G_OBJ:
+            p = to_prim(&vm, v, 1)
+            return to_text(&vm, p) if not is_obj(p) else ""
+        G_SYM:
+            type_error(&vm, "Cannot convert a Symbol value to a string")
+            return ""
+        G_BIG:
+            return big_text(big_of(vm, v), 10)
+        _:
+            return num_text(math.from_bits(v))
+    return ""
+
+fn to_str(vm: mut Vm, v: int) int:               # as a string value
+    if v >> 48 == G_STR:
+        return v
+    if v >> 48 == G_INT:
+        return vm.atom_val[int_atom(&vm, as_int(v))] if as_int(v) >= 0 and as_int(v) < 4096 else str_v(&vm, str(as_int(v)))
+    if v >> 48 == G_OBJ:
+        p = to_prim(&vm, v, 1)
+        return to_str(&vm, p) if not is_obj(p) else vm.one[256]
+    s = to_text(&vm, v)
+    return str_v(&vm, s)
+
+fn type_name(vm: Vm, v: int) int:                # typeof, as the name's number below
+    match v >> 48:
+        G_STR:
+            return 0
+        G_OBJ:
+            return 1 if is_callable(vm, v) else 2
+        G_SPC:
+            if v == NULL:
+                return 2
+            return 4 if v == TRUE or v == FALSE else 3
+        G_SYM:
+            return 6
+        G_BIG:
+            return 7
+        _:
+            return 5
+    return 3
+
+const TYPE_NAMES = ["string", "function", "object", "undefined", "boolean", "number", "symbol", "bigint"]
+
+# ---------------------------------------------------------------- operators
+
+fn same(vm: mut Vm, a: int, b: int) bool:        # ===
+    if a == b:
+        return a != NAN
+    x = a >> 48
+    y = b >> 48
+    if x == G_STR and y == G_STR:
+        return same_str(&vm, a, b)
+    if is_num(a) and is_num(b):
+        return num_of(a) == num_of(b)
+    if x == G_BIG and y == G_BIG:
+        return big_same(vm, a, b)
+    return false
+
+fn loose(vm: mut Vm, a: int, b: int) bool:       # ==
+    na = a == UNDEF or a == NULL
+    nb = b == UNDEF or b == NULL
+    if na or nb:
+        return na and nb
+    x = a >> 48
+    y = b >> 48
+    if x == y or (is_num(a) and is_num(b)):
+        return same(&vm, a, b)
+    if x == G_OBJ:
+        p = to_prim(&vm, a, 0)
+        return not vm.throwing and not is_obj(p) and loose(&vm, p, b)
+    if y == G_OBJ:
+        p = to_prim(&vm, b, 0)
+        return not vm.throwing and not is_obj(p) and loose(&vm, a, p)
+    if x == G_SYM or y == G_SYM:
+        return false
+    m = to_num(&vm, a)
+    n = to_num(&vm, b)
+    return m == n
+
+fn add(vm: mut Vm, a0: int, b0: int) int:
+    a = a0
+    b = b0
+    if a >> 48 == G_STR and b >> 48 == G_STR:
+        return concat(&vm, a, b)
+    if is_num(a) and is_num(b):
+        return num_v(num_of(a) + num_of(b))
+    a = to_prim(&vm, a, 0)
+    if vm.throwing:
+        return UNDEF
+    b = to_prim(&vm, b, 0)
+    if vm.throwing:
+        return UNDEF
+    if a >> 48 == G_STR or b >> 48 == G_STR:
+        a = to_str(&vm, a)
+        b = to_str(&vm, b)
+        return concat(&vm, a, b)
+    if a >> 48 == G_BIG and b >> 48 == G_BIG:
+        return big_op(&vm, OP_ADD, a, b)
+    if a >> 48 == G_BIG or b >> 48 == G_BIG:
+        type_error(&vm, "Cannot mix BigInt and other types, use explicit conversions")
+        return UNDEF
+    m = to_num(&vm, a)
+    n = to_num(&vm, b)
+    return num_v(m + n)
+
+fn arith(vm: mut Vm, op: int, a: int, b: int) int:
+    if a >> 48 == G_BIG and b >> 48 == G_BIG:
+        return big_op(&vm, op, a, b)
+    if (a >> 48 == G_BIG or b >> 48 == G_BIG) and not is_obj(a) and not is_obj(b):
+        type_error(&vm, "Cannot mix BigInt and other types, use explicit conversions")
+        return UNDEF
+    match op:
+        OP_AND:
+            x = to_i32(&vm, a)
+            y = to_i32(&vm, b)
+            return small(x & y)
+        OP_OR:
+            x = to_i32(&vm, a)
+            y = to_i32(&vm, b)
+            return small(x | y)
+        OP_XOR:
+            x = to_i32(&vm, a)
+            y = to_i32(&vm, b)
+            return small(x ^ y)
+        OP_SHL:
+            x = to_i32(&vm, a)
+            y = to_i32(&vm, b)
+            return small(x << (y & 31))
+        OP_SHR:
+            x = to_i32(&vm, a)
+            y = to_i32(&vm, b)
+            return small(x >> (y & 31))
+        OP_USHR:
+            x = to_i32(&vm, a)
+            y = to_i32(&vm, b)
+            return int_v((x & LOW32) >> (y & 31))
+        _:
+            pass
+    x = to_num(&vm, a)
+    if vm.throwing:
+        return UNDEF
+    y = to_num(&vm, b)
+    match op:
+        OP_SUB:
+            return num_v(x - y)
+        OP_MUL:
+            return num_v(x * y)
+        OP_DIV:
+            return num_v(x / y)
+        OP_MOD:
+            return num_v(fmod(x, y))
+        _:
+            return num_v(power(x, y))
+    return UNDEF
+
+fn fmod(x: float, y: float) float:
+    if y == 0.0 or x != x or y != y or x - x != 0.0:
+        return math.from_bits(NAN)
+    if y - y != 0.0:
+        return x
+    if abs(x) < 9.0e15 and abs(y) < 9.0e15 and x == float(int(x)) and y == float(int(y)):
+        r = int(x) % int(y)
+        return float(r) if r != 0 or x > 0.0 else -0.0 if x < 0.0 else 0.0
+    q = x / y
+    t = float(int(q)) if abs(q) < 9.0e15 else math.floor(q)
+    return x - t * y
+
+fn power(x: float, y: float) float:
+    if y != y:
+        return y
+    return math.pow(x, y)
+
+fn less(vm: mut Vm, op: int, a0: int, b0: int) bool:
+    a = a0
+    b = b0
+    if a >> 48 == G_OBJ:
+        a = to_prim(&vm, a, 2)
+    if b >> 48 == G_OBJ:
+        b = to_prim(&vm, b, 2)
+    if vm.throwing:
+        return false
+    if a >> 48 == G_STR and b >> 48 == G_STR:
+        d = cmp_str(&vm, a, b)
+        match op:
+            OP_LT:
+                return d < 0
+            OP_LE:
+                return d <= 0
+            OP_GT:
+                return d > 0
+            _:
+                return d >= 0
+    if a >> 48 == G_BIG and b >> 48 == G_BIG:
+        d = big_cmp(big_of(vm, a), big_of(vm, b))
+        return d < 0 if op == OP_LT else d <= 0 if op == OP_LE else d > 0 if op == OP_GT else d >= 0
+    x = to_num(&vm, a)
+    y = to_num(&vm, b)
+    match op:
+        OP_LT:
+            return x < y
+        OP_LE:
+            return x <= y
+        OP_GT:
+            return x > y
+        _:
+            return x >= y
+    return false
+
+fn instance(vm: mut Vm, v: int, f: int) bool:
+    if not is_obj(f):
+        type_error(&vm, "Right-hand side of 'instanceof' is not callable")
+        return false
+    k = vm.sym_inst
+    h = get(&vm, f, k)
+    if is_callable(vm, h):
+        r = call_fn(&vm, h, f, [v])
+        return truthy(vm, r)
+    if not is_obj(v):
+        return false
+    t = f
+    if class_of(vm, f) == C_BOUND:
+        t = vm.heap[vm.heap[addr(f) + O_DATA]]
+    p = get(&vm, t, K_PROTOTYPE)
+    x = get_proto(&vm, v)
+    while is_obj(x):
+        if x == p:
+            return true
+        x = get_proto(&vm, x)
+    return false

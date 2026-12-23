@@ -1,0 +1,185 @@
+# Proxy: data is the target, extra the handler (null: revoked). Its shape is its own, so no cache ever holds it.
+const C_PROXY = 18
+const F_CALL = 8192                  # its target can be called
+
+fn new_proxy(vm: mut Vm, target: int, handler: int) int:
+    if not is_obj(target) or not is_obj(handler):
+        type_error(&vm, "Cannot create proxy with a non-object as target or handler")
+        return UNDEF
+    proto = proto_of(vm, addr(target))
+    s = new_shape(&vm, 0, -1, 0, 0, proto)
+    o = new_obj(&vm, s, C_PROXY, 0)
+    vm.heap[o + O_DATA] = target
+    vm.heap[o + O_EXTRA] = handler
+    if is_callable(vm, target):
+        vm.heap[o + O_META] = vm.heap[o + O_META] | F_CALL
+    return T_OBJ | o
+
+fn is_proxy(vm: Vm, v: int) bool:
+    return v >> 48 == G_OBJ and vm.heap[(v & LOW48) + O_META] & 0xFF == C_PROXY
+
+fn proxy_target(vm: Vm, v: int) int:
+    return vm.heap[(v & LOW48) + O_DATA]
+
+fn trap(vm: mut Vm, v: int, name: str) int:      # the handler's function; UNDEF: none
+    h = vm.heap[(v & LOW48) + O_EXTRA]
+    if h == NULL:
+        type_error(&vm, f"Cannot perform '{name}' on a proxy that has been revoked")
+        return UNDEF
+    k = atom(&vm, name)
+    f = get(&vm, h, k)
+    return UNDEF if f == NULL else f
+
+fn call_trap(vm: mut Vm, v: int, f: int, args: [int]) int:
+    h = vm.heap[(v & LOW48) + O_EXTRA]
+    all = joined([[proxy_target(vm, v)], args])
+    return call_fn(&vm, f, h, all)
+
+fn proxy_get(vm: mut Vm, v: int, this: int, key: int) int:
+    if vm.atom_idx[key] == -2:
+        type_error(&vm, f"Cannot read private member {atom_text(&vm, key)} from an object whose class did not declare it")
+        return UNDEF
+    f = trap(&vm, v, "get")
+    if vm.throwing:
+        return UNDEF
+    if f == UNDEF:
+        t = proxy_target(vm, v)
+        return get_as(&vm, t, t if this == v and not is_obj(this) else this, key, -1)
+    return call_trap(&vm, v, f, [vm.atom_val[key], this])
+
+fn proxy_set(vm: mut Vm, v: int, key: int, x: int):
+    if vm.atom_idx[key] == -2:
+        type_error(&vm, f"Cannot write private member {atom_text(&vm, key)} to an object whose class did not declare it")
+        return
+    f = trap(&vm, v, "set")
+    if vm.throwing:
+        return
+    if f == UNDEF:
+        t = proxy_target(vm, v)
+        set(&vm, t, key, x)
+        return
+    r = call_trap(&vm, v, f, [vm.atom_val[key], x, v])
+    if not vm.throwing and not truthy(vm, r):
+        refuse(&vm, f"'set' on proxy: trap returned falsish for property '{atom_text(&vm, key)}'")
+
+fn proxy_has(vm: mut Vm, v: int, key: int) bool:
+    if vm.atom_idx[key] == -2:
+        return false
+    f = trap(&vm, v, "has")
+    if vm.throwing:
+        return false
+    if f == UNDEF:
+        t = proxy_target(vm, v)
+        return has(&vm, t, key)
+    r = call_trap(&vm, v, f, [vm.atom_val[key]])
+    return truthy(vm, r)
+
+fn proxy_delete(vm: mut Vm, v: int, key: int) bool:
+    f = trap(&vm, v, "deleteProperty")
+    if vm.throwing:
+        return false
+    if f == UNDEF:
+        t = proxy_target(vm, v)
+        return remove_key(&vm, t, key)
+    r = call_trap(&vm, v, f, [vm.atom_val[key]])
+    if not vm.throwing and not truthy(vm, r):
+        refuse(&vm, f"'deleteProperty' on proxy: trap returned falsish for property '{atom_text(&vm, key)}'")
+        return false
+    return true
+
+fn proxy_own(vm: mut Vm, v: int, key: int) (bool, int, int):     # as own() answers
+    f = trap(&vm, v, "getOwnPropertyDescriptor")
+    if vm.throwing:
+        return false, UNDEF, 0
+    if f == UNDEF:
+        t = proxy_target(vm, v)
+        return own(&vm, t, key)
+    d = call_trap(&vm, v, f, [vm.atom_val[key]])
+    if not is_obj(d):
+        return false, UNDEF, 0
+    a = 0
+    for i in 0..3:
+        k = atom(&vm, ["writable", "enumerable", "configurable"][i])
+        x = get(&vm, d, k)
+        if truthy(vm, x):
+            a |= 1 << i
+    kg = atom(&vm, "get")
+    ks = atom(&vm, "set")
+    if has(&vm, d, kg) or has(&vm, d, ks):
+        g = get(&vm, d, kg)
+        s = get(&vm, d, ks)
+        p = alloc(&vm, 2)
+        vm.heap[p] = g
+        vm.heap[p + 1] = s
+        return true, p, (a & 6) | A_GETSET
+    x = get(&vm, d, K_VALUE)
+    return true, x, a
+
+fn proxy_keys(vm: mut Vm, v: int, hidden: bool, symbols: bool) [int]:
+    f = trap(&vm, v, "ownKeys")
+    if vm.throwing:
+        return []
+    if f == UNDEF and hidden:
+        t = proxy_target(vm, v)
+        return own_keys(&vm, t, hidden, symbols)
+    keys: [int] = []
+    if f == UNDEF:
+        t = proxy_target(vm, v)
+        keys = own_keys(&vm, t, true, symbols)
+    else:
+        l = call_trap(&vm, v, f, [])
+        if vm.throwing:
+            return []
+        for x in list_like(&vm, l):
+            k = to_key(&vm, x)
+            if symbols or not is_sym_atom(vm, k):
+                keys.push(k)
+    if hidden:
+        return keys
+    out: [int] = []
+    for k in keys:
+        yes, x, a = proxy_own(&vm, v, k)
+        if yes and a & A_ENUM != 0:
+            out.push(k)
+    return out
+
+fn proxy_define(vm: mut Vm, v: int, key: int, d: int):
+    f = trap(&vm, v, "defineProperty")
+    if vm.throwing:
+        return
+    if f == UNDEF:
+        t = proxy_target(vm, v)
+        define_from(&vm, t, key, d)
+        return
+    r = call_trap(&vm, v, f, [vm.atom_val[key], d])
+    if not vm.throwing and not truthy(vm, r):
+        type_error(&vm, f"'defineProperty' on proxy: trap returned falsish for property '{atom_text(&vm, key)}'")
+
+fn proxy_proto(vm: mut Vm, v: int) int:
+    f = trap(&vm, v, "getPrototypeOf")
+    if vm.throwing:
+        return NULL
+    if f == UNDEF:
+        t = proxy_target(vm, v)
+        return get_proto(&vm, t)
+    return call_trap(&vm, v, f, [])
+
+fn get_proto(vm: mut Vm, v: int) int:            # of an object
+    if is_proxy(vm, v):
+        return proxy_proto(&vm, v)
+    return proto_of(vm, addr(v))
+
+fn proxy_call(vm: mut Vm, v: int, this: int, args: [int], target: int) int:
+    f = trap(&vm, v, "apply" if target == UNDEF else "construct")
+    if vm.throwing:
+        return UNDEF
+    t = proxy_target(vm, v)
+    if f == UNDEF:
+        return invoke(&vm, t, this, args, t if target == v else target)
+    list = array_v(&vm, args)
+    if target == UNDEF:
+        return call_trap(&vm, v, f, [this, list])
+    r = call_trap(&vm, v, f, [list, target])
+    if not vm.throwing and not is_obj(r):
+        type_error(&vm, "proxy [[Construct]] must return an object")
+    return r

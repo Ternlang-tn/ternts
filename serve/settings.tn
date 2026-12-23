@@ -40,11 +40,13 @@ struct Settings:
     scss_head: str          # css.preprocessorOptions.scss.additionalData
     tsconfig: str           # vite-tsconfig-paths' project ("": the nearest)
     eval: Eval              # for the functions in it (a proxy's rewrite)
+    plugins: bool           # it has some that aren't built in
+    unknown: [str]          # what to say of them if they can't run
 
 const CONFIGS = ["vite.config.ts", "vite.config.mts", "vite.config.js", "vite.config.mjs", "vite.config.cts", "vite.config.cjs"]
 
 fn no_settings(root: str) Settings:
-    return Settings("", [], root, "/", "", "", ["VITE_"], [], [], 0, "", [], false, false, V.VUndef, "", "", evaluator("", root + "/x"))
+    return Settings("", [], root, "/", "", "", ["VITE_"], [], [], 0, "", [], false, false, V.VUndef, "", "", evaluator("", root + "/x"), false, [])
 
 fn read_settings(dir: str) Settings:
     s = no_settings(dir)
@@ -223,11 +225,14 @@ fn read_plugin(s: mut Settings, v: V):
         VRef(mod, name):
             known_plugin(&s, mod, name, [])
         VObj(keys, vals):
-            s.notes.push(f"plugin \"{text_or(member(s.eval, v, "name"), "(written in the config)")}\": the config's own plugins don't run here")
+            s.unknown.push(f"plugin \"{text_or(member(s.eval, v, "name"), "(written in the config)")}\": the config's own plugins don't run here")
+            s.plugins = true
         VUnk(w):
-            s.notes.push(f"a plugin it can't work out ({w}): it doesn't run here")
+            s.unknown.push(f"a plugin it can't work out ({w}): it doesn't run here")
+            s.plugins = true
         VFn(id):
-            s.notes.push("a plugin that's a function: it doesn't run here")
+            s.unknown.push("a plugin that's a function: it doesn't run here")
+            s.plugins = true
         _:
             pass                                 # false, null, undefined: off
 
@@ -235,12 +240,17 @@ fn known_plugin(s: mut Settings, mod: str, name: str, args: [V]):
     e = s.eval
     opt = cfg_arg(args, 0)
     if mod in FRAMEWORKS:
-        fail(f"{FRAMEWORKS[mod]} isn't supported: this server is for React and plain TypeScript apps")
+        if not (mod in ["@vitejs/plugin-vue", "@sveltejs/vite-plugin-svelte", "vite-plugin-solid"]):
+            fail(f"{FRAMEWORKS[mod]} isn't supported: this server is for apps with an index.html")
+        s.plugins = true
+        return
     if mod == "vite-tsconfig-paths":
         for p in texts(member_or(e, opt, "projects")):
             if s.tsconfig == "":
                 s.tsconfig = tsconfig.join_path(tsconfig.dir_of(s.file), p)
         return
+    if mod == "@vitejs/plugin-react" and not is_missing(member_or(e, opt, "babel")):
+        s.plugins = true
     if FINE.find(" " + mod + " ") >= 0:
         return
     match mod:
@@ -266,7 +276,8 @@ fn known_plugin(s: mut Settings, mod: str, name: str, args: [V]):
             pass                                 # (built in: tw/)
         _:
             who = "this app's own plugin" if mod.starts_with(".") else "it"
-            s.notes.push(f"plugin {name if name != "default" else mod} ({mod}): {who} doesn't run here")
+            s.unknown.push(f"plugin {name if name != "default" else mod} ({mod}): {who} doesn't run here")
+            s.plugins = true
 
 # ---------------------------------------------------------------- aliases
 

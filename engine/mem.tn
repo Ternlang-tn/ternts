@@ -1,0 +1,964 @@
+# js: a JavaScript engine for running build plugins. This file: memory.
+#
+# Everything a script makes lives in one flat array of 64-bit words (`heap`), allocated by moving
+# `top`; text lives in one byte array (`chars`). Nothing is freed while a script runs. Instead a
+# file is a transaction: after a plugin is loaded `mark` is set, writes below it are logged, and
+# rollback() undoes them and moves `top` back. So memory per file is reclaimed at once, without a
+# collector, and each file sees the plugin as it was when loaded.
+#
+# A value is one word. Numbers are doubles as they are; the space of negative NaNs holds the rest:
+import math
+
+const T_INT = 0xFFF9000000000000     # a 32-bit int in the low bits
+const T_OBJ = 0xFFFA000000000000     # an object's address
+const T_STR = 0xFFFB000000000000     # a string's address
+const T_SPC = 0xFFFC000000000000     # undefined, null, false, true, a hole
+const T_SYM = 0xFFFD000000000000     # a symbol: its atom
+const T_BIG = 0xFFFE000000000000     # a BigInt that fits 48 bits
+const UNDEF = 0xFFFC000000000000
+const NULL = 0xFFFC000000000001
+const FALSE = 0xFFFC000000000002
+const TRUE = 0xFFFC000000000003
+const HOLE = 0xFFFC000000000004      # an array's missing element; a variable before its declaration
+const G_INT = -7                     # v >> 48 of each
+const G_OBJ = -6
+const G_STR = -5
+const G_SPC = -4
+const G_SYM = -3
+const G_BIG = -2
+const LOW32 = 0xFFFFFFFF
+const LOW48 = 0xFFFFFFFFFFFF
+const NAN = 0x7FF8000000000000
+
+# Strings: [kind, length, offset in chars, atom + 1] or, joined but not yet copied, [kind, length, left, right]
+const S_ONE = 1                      # a byte per unit (Latin-1)
+const S_TWO = 2                      # UTF-16
+const S_JOIN1 = 3
+const S_JOIN2 = 4
+
+# Objects: [shape, slots' address, data, extra, class | flags << 8 | slots' capacity << 32]
+const O_SHAPE = 0
+const O_SLOTS = 1
+const O_DATA = 2                     # arrays: the elements' address (capacity in the word before)
+const O_EXTRA = 3                    # arrays: the length; functions: the scope
+const O_META = 4
+const O_WORDS = 5
+
+const C_OBJECT = 0
+const C_ARRAY = 1
+const C_FUNC = 2                     # data: its function's number, extra: its scope
+const C_NATIVE = 3                   # data: which one, extra: a value of its own
+const C_ERROR = 4
+const C_REGEXP = 5                   # data: the program, extra: the source
+const C_MAP = 6                      # data: a table
+const C_SET = 7
+const C_BOX = 8                      # new String(x), Object(1): extra is the value
+const C_DATE = 9
+const C_GEN = 10                     # data: its saved frame
+const C_PROMISE = 11
+const C_ARGS = 12
+const C_BYTES = 13                   # data: offset in chars, extra: length (Uint8Array, Buffer)
+const C_WEAKMAP = 14
+const C_WEAKSET = 15
+const C_ITER = 16                    # an array's, map's or string's iterator
+const C_BOUND = 17                   # data: [function, this, arguments]
+
+const F_LAZY = 256                   # a function whose name, length and prototype aren't made yet
+const F_FROZEN = 512                 # not extensible
+const F_PROTO = 1024                 # something inherits from it: changing its keys moves the epoch
+const F_NOWRITE = 2048               # Object.freeze on an array's elements
+const F_CLASS = 4096                 # a class: needs `new`
+
+# Shapes: [parent, key, attributes, count, prototype, table, dictionary?, keys by slot]
+const H_PARENT = 0
+const H_KEY = 1
+const H_ATTRS = 2
+const H_COUNT = 3
+const H_PROTO = 4
+const H_TABLE = 5
+const H_DICT = 6
+const H_KEYS = 7
+const H_WORDS = 8
+
+const A_WRITE = 1
+const A_ENUM = 2
+const A_CONFIG = 4
+const A_GETSET = 8                   # the slot holds a pair's address: [getter, setter]
+const A_ALL = 7
+const A_HIDDEN = 5                   # writable, configurable: what built-ins have
+
+const DICT_AT = 64                   # more keys than this: the object gets a table of its own
+
+struct Vm:
+    heap: [int]
+    top: int
+    mark: int                        # below this, writes are logged
+    log: [int]
+    cmark: int                       # the same for chars
+    clog: [int]
+    at: Mark
+    tab_new: [int]                   # places in atom_tab filled since the mark
+    tab_grown: bool
+    fns_new: [int]                   # functions compiled
+    names_new: [int]                 # function, the name it had
+    regs_new: [str]
+    peak: int
+    kept_shapes: int
+    warm: bool
+    poison: bool
+    chars: [byte]
+    ctop: int
+    stack: [int]
+    frames: [int]
+    sp: int                          # frames in use
+    code: [int]
+    lines: [int]                     # code position -> token, for error positions
+    cases: [int]                     # tables of the switches on text
+    wide_ic: [int]                   # where properties were, for places that see many shapes: 8192 of 4 words
+    ic: [int]
+    epoch: int                       # moves when an object others inherit from changes its keys
+    # atoms: property names and symbols
+    atom_val: [int]
+    atom_idx: [int]                  # the array index a name spells, or -1
+    atom_tab: [int]
+    atoms_mark: int
+    one: [int]                       # the 256 one-letter strings
+    trans: {int: int}                # (shape, key, attributes) -> the next shape
+    trans_new: [int]                 # keys added since the mark
+    # built-in objects
+    p_object, p_function, p_array, p_string, p_number, p_boolean, p_symbol, p_error, p_regexp, p_map, p_set, p_weakmap, p_weakset, p_promise, p_date, p_gen, p_iter, p_bytes, p_bigint, p_asyncgen: int
+    global: int
+    throwing: bool
+    error: int
+    jobs: [int]                      # promise callbacks waiting: [kind, a, b, c, d]
+    # the compiled program (compile.tn)
+    toks, tpos: [int]                # tokens; position | partner << 32
+    src: str
+    srcs: [Source]
+    fns: [Fn]
+    scopes: [Scope]
+    nums: [float]
+    consts: [int]
+    tries: [int]                     # handlers: [frame, where to go, fp, register]
+    finfo: [int]                     # per function: code, registers, parameters, fill, argv, kind
+    free: int                        # the first stack slot a native may use
+    yielded: bool
+    left: bool                       # a generator told to return has run its finally blocks
+    waits: bool                      # an async generator's pause is an await, not a yield
+    sent: int                        # how a generator was resumed: 0 next, 1 throw, 2 return
+    a_last: int                      # lastIndex
+    a_index, a_input, a_groups, a_tojson, empty_table, dollar: int
+    a_proto: int                     # the name __proto__
+    type_vals: [int]
+    pc: int                          # where the running function is, for error traces
+    int_atoms: [int]
+    sym_iter, sym_prim, sym_inst, sym_tag, sym_async: int
+    out: str
+    random: int
+    regs: [Prog]
+    const_of: {int: int}             # where a constant already is
+    reg_cache: {str: int}
+    modules: {str: int}
+    depth: int
+
+    withs: {int: bool}               # the names `with` statements keep their objects under
+    star: bool                       # a generator stopped to hand over to another (yield* in an async one)
+    refused: int                     # the frame whose last write wasn't allowed: sloppy code never hears of it
+    places: int                      # the next of the modules' variables, which are below FIRST (collect.tn)
+    limit: int                       # past these it's time to collect
+    climit: int
+    keep: [int]                      # what the host holds
+    collected: int
+    lits_new: [int]                  # regular expression literals whose program was made since the mark
+    cwd: str
+    tracing: bool                    # keeps a list of what is looked at outside (trace.tn)
+    seen: {str: str}
+    clock: [int]                     # the times given out
+    diced: bool                      # a random number was
+
+struct Source:
+    name: str
+    tok0: int
+    pos0: int
+    starts: [int]                    # of its lines, once asked
+
+struct Fn:                           # a function, compiled when it is first called
+    code: int                        # -1: not yet
+    name: int                        # atom
+    params: int                      # its "(" or its one parameter
+    body: int                        # "{", or the first token of an expression
+    finish: int                      # one past its last token
+    kind: int
+    scope: int                       # where it was written
+    regs: int
+    nparams: int
+    length: int
+    start: int                       # its first token, for toString
+    cls: int                         # a constructor's fields: the class body's "{"
+    fill: int                        # registers that start as undefined
+    argv: int                        # the register that gets every argument in an array, or -1
+
+struct Scope:
+    parent: int
+    env: bool                        # its variables are in the heap (a closure uses one)
+    cell: int                        # the register with that memory's address
+    fn_: int
+    names: [int]
+    regs: [int]                      # a register, or a place in the scope's cell
+    kinds: [int]
+    count: int                       # places in the cell
+    index: {int: int}                # past 12 names
+
+struct Prog:                         # a regular expression
+    code: [int]
+    groups: int
+    flags: int
+    names: [int]                     # atom, group, ...
+    first: [int]                     # the bytes a match can start with (256 flags), or empty
+    fixed: bool                      # matches at the text's start or not at all
+
+fn new_vm() Vm:
+    return Vm([0] * 268435456, FIRST, 0, [], 0, [], Mark(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), [], false, [], [], [], 0, 0, false, false, [byte(0)] * 1073741824, 0, [UNDEF] * 1048576, [0] * 262144, 0, [], [], [], [0] * 32768, [], 1, [], [], [-1] * 65536, 0, [], {}, [], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, UNDEF, [], [], [], "", [], [], [], [], [], [], [], 0, false, false, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, [], 0, [-1] * 4096, 0, 0, 0, 0, 0, "", 88172645463325252, [], {}, {}, {}, 0, {}, false, 0, 16, FIRST + LEAST * 2, LEAST * 16, [], 0, [], os.cwd(), false, {}, [], false)
+
+# ---------------------------------------------------------------- values
+
+fn int_v(x: int) int:
+    return T_INT | (x & LOW32) if x == (x << 32) >> 32 else math.bits(float(x))
+
+fn small(x: int) int:                            # (known to fit 32 bits)
+    return T_INT | (x & LOW32)
+
+fn num_v(x: float) int:                          # as an int when it is one: they compare and index faster
+    if x >= -2147483648.0 and x <= 2147483647.0:
+        n = int(x)
+        if float(n) == x and (n != 0 or math.bits(x) == 0):
+            return T_INT | (n & LOW32)
+        return math.bits(x)
+    return math.bits(x) if x == x else NAN
+
+fn as_int(v: int) int:
+    return (v << 32) >> 32
+
+fn is_num(v: int) bool:
+    t = v >> 48
+    return t == G_INT or t < -7 or t >= 0
+
+fn is_dbl(v: int) bool:
+    t = v >> 48
+    return t < -7 or t >= 0
+
+fn num_of(v: int) float:                         # of a number
+    return float((v << 32) >> 32) if v >> 48 == G_INT else math.from_bits(v)
+
+fn bool_v(b: bool) int:
+    return TRUE if b else FALSE
+
+fn is_obj(v: int) bool:
+    return v >> 48 == G_OBJ
+
+fn is_str(v: int) bool:
+    return v >> 48 == G_STR
+
+fn addr(v: int) int:
+    return v & LOW48
+
+# ---------------------------------------------------------------- the heap
+
+fn alloc(vm: mut Vm, n: int) int:
+    p = vm.top
+    vm.top = p + n
+    return p
+
+fn put(vm: mut Vm, p: int, v: int):              # every write to memory that may be older than the mark
+    if p < vm.mark:
+        vm.log.push(p)
+        vm.log.push(vm.heap[p])
+    vm.heap[p] = v
+
+fn poke(vm: mut Vm, p: int, v: int):             # the same for a byte array's bytes
+    if p < vm.cmark:
+        vm.clog.push(p)
+        vm.clog.push(int(vm.chars[p]))
+    vm.chars[p] = byte(v)
+
+# ---------------------------------------------------------------- strings
+
+fn str_cell(vm: mut Vm, kind: int, n: int, off: int) int:
+    p = alloc(&vm, 4)
+    vm.heap[p] = kind
+    vm.heap[p + 1] = n
+    vm.heap[p + 2] = off
+    vm.heap[p + 3] = 0
+    return T_STR | p
+
+fn str_len(vm: Vm, v: int) int:
+    return vm.heap[(v & LOW48) + 1]
+
+# Joined text is copied into one piece when something looks inside it.
+fn flat(vm: mut Vm, v: int) int:
+    p = v & LOW48
+    if vm.heap[p] >= S_JOIN1:
+        flatten(&vm, p)
+    return p
+
+fn flatten(vm: mut Vm, p: int):
+    two = vm.heap[p] == S_JOIN2
+    n = vm.heap[p + 1]
+    w = 2 if two else 1
+    if two and vm.ctop & 1 == 1:
+        vm.ctop += 1
+    off = vm.ctop
+    vm.ctop += n * w
+    todo = [p]
+    ends = [off + n * w]                         # from the end back: a += b makes a long left side
+    while len(todo) > 0:
+        q = todo.pop()
+        e = ends.pop()
+        k = vm.heap[q]
+        m = vm.heap[q + 1]
+        if k >= S_JOIN1:
+            r = vm.heap[q + 3] & LOW48
+            todo.push(vm.heap[q + 2] & LOW48)
+            ends.push(e - vm.heap[r + 1] * w)
+            todo.push(r)
+            ends.push(e)
+            continue
+        from_ = vm.heap[q + 2]
+        if k == S_TWO:
+            to = e - m * 2
+            for i in 0..m * 2:
+                vm.chars[to + i] = vm.chars[from_ + i]
+        elif two:
+            to = e - m * 2
+            for i in 0..m:
+                vm.chars[to + i * 2] = vm.chars[from_ + i]
+                vm.chars[to + i * 2 + 1] = 0
+        else:
+            to = e - m
+            for i in 0..m:
+                vm.chars[to + i] = vm.chars[from_ + i]
+    put(&vm, p, S_TWO if two else S_ONE)
+    put(&vm, p + 2, off)
+    put(&vm, p + 3, 0)
+
+fn unit(vm: Vm, p: int, i: int) int:             # a flat string's i-th code unit
+    if vm.heap[p] == S_ONE:
+        return int(vm.chars[vm.heap[p + 2] + i])
+    q = vm.heap[p + 2] + i * 2
+    return vm.chars[q] | (vm.chars[q + 1] << 8)
+
+fn unit_str(vm: mut Vm, c: int) int:
+    if c < 256:
+        return vm.one[c]
+    if vm.ctop & 1 == 1:
+        vm.ctop += 1
+    vm.chars[vm.ctop] = byte(c)
+    vm.chars[vm.ctop + 1] = byte(c >> 8)
+    vm.ctop += 2
+    return str_cell(&vm, S_TWO, 1, vm.ctop - 2)
+
+fn sub_str(vm: mut Vm, v: int, a: int, b: int) int:      # a view: nothing is copied
+    p = flat(&vm, v)
+    n = b - a
+    if n <= 0:
+        return vm.one[256]
+    if n == vm.heap[p + 1]:
+        return v
+    if n == 1:
+        return unit_str(&vm, unit(vm, p, a))
+    kind = vm.heap[p]
+    off = vm.heap[p + 2] + a * kind
+    return str_cell(&vm, kind, n, off)
+
+fn concat(vm: mut Vm, a: int, b: int) int:
+    p = a & LOW48
+    q = b & LOW48
+    n = vm.heap[p + 1]
+    m = vm.heap[q + 1]
+    if n == 0:
+        return b
+    if m == 0:
+        return a
+    two = vm.heap[p] == S_TWO or vm.heap[p] == S_JOIN2 or vm.heap[q] == S_TWO or vm.heap[q] == S_JOIN2
+    if n + m < 24 and not two and vm.heap[p] == S_ONE and vm.heap[q] == S_ONE:
+        off = vm.ctop
+        vm.ctop += n + m
+        x = vm.heap[p + 2]
+        for i in 0..n:
+            vm.chars[off + i] = vm.chars[x + i]
+        x = vm.heap[q + 2]
+        for i in 0..m:
+            vm.chars[off + n + i] = vm.chars[x + i]
+        return str_cell(&vm, S_ONE, n + m, off)
+    r = alloc(&vm, 4)
+    vm.heap[r] = S_JOIN2 if two else S_JOIN1
+    vm.heap[r + 1] = n + m
+    vm.heap[r + 2] = a
+    vm.heap[r + 3] = b
+    return T_STR | r
+
+# UTF-8 in, UTF-8 out.
+fn str_v(vm: mut Vm, s: str) int:
+    n = len(s)
+    if n == 0:
+        return vm.one[256]
+    if n == 1 and s.byte(0) < 128 and len(vm.one) > 0:
+        return vm.one[s.byte(0)]
+    units = 0
+    big = false
+    for i in 0..n:
+        c = s.byte(i)
+        if c < 128 or c >= 192:
+            units += 1
+            if c >= 196:
+                big = true
+            if c >= 240:
+                units += 1
+    if units == n:
+        off = vm.ctop
+        for i in 0..n:
+            vm.chars[off + i] = byte(s.byte(i))
+        vm.ctop += n
+        return str_cell(&vm, S_ONE, n, off)
+    if big and vm.ctop & 1 == 1:
+        vm.ctop += 1
+    off = vm.ctop
+    o = off
+    i = 0
+    while i < n:
+        c, w = rune_at(s, i)
+        i += w
+        if not big:
+            vm.chars[o] = byte(c)
+            o += 1
+            continue
+        if c >= 0x10000:
+            hi = 0xD800 + ((c - 0x10000) >> 10)
+            vm.chars[o] = byte(hi)
+            vm.chars[o + 1] = byte(hi >> 8)
+            o += 2
+            c = 0xDC00 + ((c - 0x10000) & 1023)
+        vm.chars[o] = byte(c)
+        vm.chars[o + 1] = byte(c >> 8)
+        o += 2
+    vm.ctop = o
+    return str_cell(&vm, S_TWO if big else S_ONE, units, off)
+
+fn rune_at(s: str, i: int) (int, int):
+    c = s.byte(i)
+    n = len(s)
+    if c < 128:
+        return c, 1
+    if c < 224 and i + 1 < n:
+        return ((c & 31) << 6) | (s.byte(i + 1) & 63), 2
+    if c < 240 and i + 2 < n:
+        return ((c & 15) << 12) | ((s.byte(i + 1) & 63) << 6) | (s.byte(i + 2) & 63), 3
+    if i + 3 < n:
+        return ((c & 7) << 18) | ((s.byte(i + 1) & 63) << 12) | ((s.byte(i + 2) & 63) << 6) | (s.byte(i + 3) & 63), 4
+    return 0xFFFD, 1
+
+fn utf8(out: mut str, c: int):
+    if c < 128:
+        out += chr(c)
+    elif c < 0x800:
+        out += chr(192 | (c >> 6)) + chr(128 | (c & 63))
+    elif c < 0x10000:
+        out += chr(224 | (c >> 12)) + chr(128 | ((c >> 6) & 63)) + chr(128 | (c & 63))
+    else:
+        out += chr(240 | (c >> 18)) + chr(128 | ((c >> 12) & 63)) + chr(128 | ((c >> 6) & 63)) + chr(128 | (c & 63))
+
+fn text(vm: mut Vm, v: int) str:                 # a string value's text, as UTF-8
+    p = flat(&vm, v)
+    n = vm.heap[p + 1]
+    off = vm.heap[p + 2]
+    out = ""
+    out.reserve(n)
+    if vm.heap[p] == S_ONE:
+        for i in 0..n:
+            c = int(vm.chars[off + i])
+            if c < 128:
+                out += chr(c)
+            else:
+                utf8(&out, c)
+        return out
+    i = 0
+    while i < n:
+        c = unit(vm, p, i)
+        i += 1
+        if c >= 0xD800 and c < 0xDC00 and i < n:
+            d = unit(vm, p, i)
+            if d >= 0xDC00 and d < 0xE000:
+                c = 0x10000 + ((c - 0xD800) << 10) + (d - 0xDC00)
+                i += 1
+        if c >= 0xD800 and c < 0xE000:
+            c = 0xFFFD
+        utf8(&out, c)
+    return out
+
+fn same_str(vm: mut Vm, a: int, b: int) bool:
+    if a == b:
+        return true
+    if vm.heap[(a & LOW48) + 1] != vm.heap[(b & LOW48) + 1]:
+        return false
+    p = flat(&vm, a)
+    q = flat(&vm, b)
+    x = vm.heap[p + 3]
+    y = vm.heap[q + 3]
+    if x != 0 and y != 0:
+        return x == y
+    n = vm.heap[p + 1]
+    if vm.heap[p] == S_ONE and vm.heap[q] == S_ONE:
+        x = vm.heap[p + 2]
+        y = vm.heap[q + 2]
+        for i in 0..n:
+            if vm.chars[x + i] != vm.chars[y + i]:
+                return false
+        return true
+    for i in 0..n:
+        if unit(vm, p, i) != unit(vm, q, i):
+            return false
+    return true
+
+fn cmp_str(vm: mut Vm, a: int, b: int) int:
+    p = flat(&vm, a)
+    q = flat(&vm, b)
+    n = vm.heap[p + 1]
+    m = vm.heap[q + 1]
+    for i in 0..min(n, m):
+        d = unit(vm, p, i) - unit(vm, q, i)
+        if d != 0:
+            return d
+    return n - m
+
+# ---------------------------------------------------------------- atoms
+
+fn atom_of(vm: mut Vm, v: int) int:              # a string value's atom
+    p = flat(&vm, v)
+    if vm.heap[p + 3] != 0:
+        return vm.heap[p + 3] - 1
+    n = vm.heap[p + 1]
+    h = 5381
+    if vm.heap[p] == S_ONE:
+        off = vm.heap[p + 2]
+        for i in 0..n:
+            h = ((h * 33) ^ vm.chars[off + i]) & 0xFFFFFFF
+    else:
+        for i in 0..n:
+            h = ((h * 33) ^ unit(vm, p, i)) & 0xFFFFFFF
+    size = len(vm.atom_tab)
+    k = (h ^ (h >> 13)) & (size - 1)
+    while vm.atom_tab[k] != -1:
+        e = vm.atom_tab[k]
+        if e >> 32 == h:
+            id = e & LOW32
+            q = vm.atom_val[id] & LOW48
+            if vm.heap[q + 1] == n and same_units(vm, p, q, n):
+                put(&vm, p + 3, id + 1)
+                return id
+        k = (k + 1) & (size - 1)
+    id = len(vm.atom_val)
+    cell = v
+    vm.atom_tab[k] = id | (h << 32)
+    vm.tab_new.push(k)
+    vm.atom_val.push(cell)
+    vm.atom_idx.push(index_in(vm, p, n))
+    put(&vm, p + 3, id + 1)
+    if len(vm.atom_val) * 2 > size:
+        grow_atoms(&vm)
+    return id
+
+fn same_units(vm: Vm, p: int, q: int, n: int) bool:
+    if vm.heap[p] == S_ONE and vm.heap[q] == S_ONE:
+        x = vm.heap[p + 2]
+        y = vm.heap[q + 2]
+        for i in 0..n:
+            if vm.chars[x + i] != vm.chars[y + i]:
+                return false
+        return true
+    for i in 0..n:
+        if unit(vm, p, i) != unit(vm, q, i):
+            return false
+    return true
+
+fn grow_atoms(vm: mut Vm):
+    old = vm.atom_tab
+    size = len(old) * 4
+    vm.atom_tab = [-1] * size
+    vm.tab_grown = true
+    for e in old:
+        if e != -1:
+            h = e >> 32
+            k = (h ^ (h >> 13)) & (size - 1)
+            while vm.atom_tab[k] != -1:
+                k = (k + 1) & (size - 1)
+            vm.atom_tab[k] = e
+
+fn index_in(vm: Vm, p: int, n: int) int:         # "12" is 12; "012", "x" are -1
+    if n == 0 or n > 9:
+        return -1
+    x = 0
+    for i in 0..n:
+        c = unit(vm, p, i)
+        if c < 48 or c > 57:
+            return -1
+        x = x * 10 + c - 48
+    if unit(vm, p, 0) == 48 and n > 1:
+        return -1
+    return x
+
+fn atom(vm: mut Vm, s: str) int:
+    v = str_v(&vm, s)
+    return atom_of(&vm, v)
+
+fn new_symbol(vm: mut Vm, what: int) int:        # its description is kept beside it
+    id = len(vm.atom_val)
+    vm.atom_val.push(T_SYM | id)
+    vm.atom_idx.push(-1)                         # (-2: a class's #name)
+    p = alloc(&vm, 1)
+    vm.heap[p] = what
+    vm.trans[(1 << 62) | (1 << 61) | id] = p
+    vm.trans_new.push((1 << 62) | (1 << 61) | id)
+    return T_SYM | id
+
+fn symbol_text(vm: Vm, v: int) int:
+    return vm.heap[vm.trans[(1 << 62) | (1 << 61) | (v & LOW48)]]
+
+fn is_sym_atom(vm: Vm, a: int) bool:
+    return vm.atom_val[a] >> 48 == G_SYM
+
+# ---------------------------------------------------------------- shapes
+
+fn new_shape(vm: mut Vm, parent: int, key: int, attrs: int, count: int, proto: int) int:
+    s = alloc(&vm, H_WORDS)
+    vm.heap[s] = parent
+    vm.heap[s + H_KEY] = key
+    vm.heap[s + H_ATTRS] = attrs
+    vm.heap[s + H_COUNT] = count
+    vm.heap[s + H_PROTO] = proto
+    vm.heap[s + H_TABLE] = 0
+    vm.heap[s + H_DICT] = 0
+    vm.heap[s + H_KEYS] = 0
+    return s
+
+fn root_shape(vm: mut Vm, proto: int) int:       # no keys, inheriting from proto
+    k = (1 << 62) | (proto & 0xFFFFFFFFFFFFF)
+    s = vm.trans.get(k, 0)
+    if s != 0:
+        return s
+    s = new_shape(&vm, 0, -1, 0, 0, proto)
+    vm.trans[k] = s
+    vm.trans_new.push(k)
+    if proto >> 48 == G_OBJ:
+        m = (proto & LOW48) + O_META
+        v = vm.heap[m] | F_PROTO
+        put(&vm, m, v)
+    return s
+
+fn next_shape(vm: mut Vm, s: int, key: int, attrs: int) int:
+    k = (s << 28) | (key << 4) | attrs
+    t = vm.trans.get(k, 0)
+    if t != 0:
+        return t
+    n = vm.heap[s + H_COUNT] + 1
+    proto = vm.heap[s + H_PROTO]
+    t = new_shape(&vm, s, key, attrs, n, proto)
+    vm.trans[k] = t
+    vm.trans_new.push(k)
+    return t
+
+# Where a shape keeps a key: slot | attributes << 32, or -1.
+fn find_key(vm: mut Vm, shape: int, key: int) int:
+    n = vm.heap[shape + H_COUNT]
+    if vm.heap[shape + H_DICT] == 0 and n <= 8:
+        s = shape
+        while n > 0:
+            if vm.heap[s + H_KEY] == key:
+                return (n - 1) | (vm.heap[s + H_ATTRS] << 32)
+            s = vm.heap[s]
+            n -= 1
+        return -1
+    t = vm.heap[shape + H_TABLE]
+    if t == 0:
+        t = new_table(&vm, n * 2 + 2)
+        s = shape
+        while n > 0:
+            at = vm.heap[s + H_KEY]
+            slot = (n - 1) | (vm.heap[s + H_ATTRS] << 32)
+            table_put(&vm, t, at, slot)
+            s = vm.heap[s]
+            n -= 1
+        put(&vm, shape + H_TABLE, t)
+    return table_get(vm, t, key)
+
+fn new_table(vm: mut Vm, least: int) int:        # [mask, used, (key + 1, slot | attributes << 32)...]
+    size = 16
+    while size < least:
+        size *= 2
+    t = alloc(&vm, 2 + size * 2)
+    vm.heap[t] = size - 1
+    for i in 1..2 + size * 2:
+        vm.heap[t + i] = 0
+    return t
+
+fn table_at(vm: Vm, t: int, key: int) int:       # the key's place, or the empty one it would take
+    mask = vm.heap[t]
+    k = ((key * 0x9E3779B1) >> 12) & mask
+    while true:
+        e = vm.heap[t + 2 + k * 2]
+        if e == 0 or e == key + 1:
+            return t + 2 + k * 2
+        k = (k + 1) & mask
+    return 0
+
+fn table_get(vm: Vm, t: int, key: int) int:
+    p = table_at(vm, t, key)
+    return vm.heap[p + 1] if vm.heap[p] != 0 else -1
+
+fn table_put(vm: mut Vm, t: int, key: int, slot: int):
+    p = table_at(vm, t, key)
+    if vm.heap[p] == 0:
+        put(&vm, p, key + 1)
+        n = vm.heap[t + 1] + 1
+        put(&vm, t + 1, n)
+    put(&vm, p + 1, slot)
+
+# Gives an object a shape of its own, whose table changes in place.
+fn to_dict(vm: mut Vm, o: int) int:
+    s = vm.heap[o]
+    if vm.heap[s + H_DICT] != 0:
+        return s
+    n = vm.heap[s + H_COUNT]
+    cap = max(n * 2, 16)
+    proto = vm.heap[s + H_PROTO]
+    d = new_shape(&vm, 0, -1, 0, n, proto)
+    t = new_table(&vm, cap * 2)
+    ks = alloc(&vm, cap + 1)
+    vm.heap[ks] = cap
+    x = s
+    i = n
+    while i > 0:
+        key = vm.heap[x + H_KEY]
+        vm.heap[ks + i] = key
+        slot = (i - 1) | (vm.heap[x + H_ATTRS] << 32)
+        table_put(&vm, t, key, slot)
+        x = vm.heap[x]
+        i -= 1
+    vm.heap[d + H_TABLE] = t
+    vm.heap[d + H_DICT] = 1
+    vm.heap[d + H_KEYS] = ks
+    put(&vm, o, d)
+    return d
+
+fn fresh_dict(vm: mut Vm, o: int) int:           # the same keys, but caches made for the old shape miss
+    s = to_dict(&vm, o)
+    d = alloc(&vm, H_WORDS)
+    for i in 0..H_WORDS:
+        vm.heap[d + i] = vm.heap[s + i]
+    put(&vm, o, d)
+    return d
+
+# ---------------------------------------------------------------- objects
+
+fn new_obj(vm: mut Vm, shape: int, class_: int, cap: int) int:
+    o = alloc(&vm, O_WORDS + cap)
+    vm.heap[o] = shape
+    vm.heap[o + O_SLOTS] = o + O_WORDS
+    vm.heap[o + O_DATA] = 0
+    vm.heap[o + O_EXTRA] = 0
+    vm.heap[o + O_META] = class_ | (cap << 32)
+    return o
+
+fn new_object(vm: mut Vm) int:
+    proto = vm.p_object
+    s = root_shape(&vm, proto)
+    return T_OBJ | new_obj(&vm, s, C_OBJECT, 4)
+
+fn new_of(vm: mut Vm, proto: int, class_: int) int:
+    s = root_shape(&vm, proto)
+    return T_OBJ | new_obj(&vm, s, class_, 2)
+
+fn class_of(vm: Vm, v: int) int:                 # of an object value
+    return vm.heap[(v & LOW48) + O_META] & 0xFF
+
+fn proto_of(vm: Vm, o: int) int:
+    return vm.heap[vm.heap[o] + H_PROTO]
+
+fn set_proto(vm: mut Vm, o: int, proto: int):
+    if proto_of(vm, o) == proto:
+        return
+    if vm.heap[vm.heap[o] + H_COUNT] == 0 and vm.heap[vm.heap[o] + H_DICT] == 0:
+        s = root_shape(&vm, proto)
+        put(&vm, o, s)
+    else:
+        root_shape(&vm, proto)                   # (marks it as inherited from)
+        d = fresh_dict(&vm, o)
+        put(&vm, d + H_PROTO, proto)
+    vm.epoch += 1
+
+# Adds a key the object doesn't have.
+fn add_key(vm: mut Vm, o: int, key: int, v: int, attrs: int):
+    s = vm.heap[o]
+    n = vm.heap[s + H_COUNT]
+    meta = vm.heap[o + O_META]
+    if meta & F_PROTO != 0:
+        vm.epoch += 1
+    if vm.heap[s + H_DICT] == 0 and n >= DICT_AT:
+        s = to_dict(&vm, o)
+    if vm.heap[s + H_DICT] != 0:
+        t = vm.heap[s + H_TABLE]
+        if (vm.heap[t + 1] + 1) * 2 > vm.heap[t] + 1:
+            t2 = new_table(&vm, (vm.heap[t] + 1) * 2)
+            for i in 0..vm.heap[t] + 1:
+                e = vm.heap[t + 2 + i * 2]
+                if e != 0 and vm.heap[t + 3 + i * 2] != -1:
+                    slot = vm.heap[t + 3 + i * 2]
+                    table_put(&vm, t2, e - 1, slot)
+            put(&vm, s + H_TABLE, t2)
+            t = t2
+        ks = vm.heap[s + H_KEYS]
+        if n >= vm.heap[ks]:
+            cap = vm.heap[ks] * 2
+            k2 = alloc(&vm, cap + 1)
+            vm.heap[k2] = cap
+            for i in 1..n + 1:
+                vm.heap[k2 + i] = vm.heap[ks + i]
+            put(&vm, s + H_KEYS, k2)
+            ks = k2
+        put(&vm, ks + n + 1, key)
+        table_put(&vm, t, key, n | (attrs << 32))
+        put(&vm, s + H_COUNT, n + 1)
+    else:
+        s = next_shape(&vm, s, key, attrs)
+        put(&vm, o, s)
+    cap = meta >> 32
+    if n >= cap:
+        grow_slots(&vm, o, n, cap)
+    p = vm.heap[o + O_SLOTS] + n
+    put(&vm, p, v)
+
+fn grow_slots(vm: mut Vm, o: int, n: int, cap: int):
+    c2 = max(cap * 2, 4)
+    q = alloc(&vm, c2)
+    p = vm.heap[o + O_SLOTS]
+    for i in 0..n:
+        vm.heap[q + i] = vm.heap[p + i]
+    put(&vm, o + O_SLOTS, q)
+    m = (vm.heap[o + O_META] & LOW32) | (c2 << 32)
+    put(&vm, o + O_META, m)
+
+fn set_attrs(vm: mut Vm, o: int, key: int, attrs: int):
+    s = fresh_dict(&vm, o)
+    t = vm.heap[s + H_TABLE]
+    slot = table_get(vm, t, key) & LOW32
+    table_put(&vm, t, key, slot | (attrs << 32))
+    if vm.heap[o + O_META] & F_PROTO != 0:
+        vm.epoch += 1
+
+fn drop_key(vm: mut Vm, o: int, key: int):
+    s = fresh_dict(&vm, o)
+    t = vm.heap[s + H_TABLE]
+    slot = table_get(vm, t, key) & LOW32
+    table_put(&vm, t, key, -1)
+    p = vm.heap[o + O_SLOTS] + slot
+    put(&vm, p, UNDEF)
+    put(&vm, vm.heap[s + H_KEYS] + slot + 1, -1)
+    if vm.heap[o + O_META] & F_PROTO != 0:
+        vm.epoch += 1
+
+fn keys_of(vm: Vm, o: int) [int]:                # atoms, in the order they were added (-1: deleted)
+    s = vm.heap[o]
+    n = vm.heap[s + H_COUNT]
+    if vm.heap[s + H_DICT] != 0:
+        ks = vm.heap[s + H_KEYS]
+        return vm.heap[ks + 1..ks + 1 + n]
+    out = [0] * n
+    while n > 0:
+        n -= 1
+        out[n] = vm.heap[s + H_KEY]
+        s = vm.heap[s]
+    return out
+
+# Defines (or replaces) a property on the object itself.
+fn define(vm: mut Vm, o: int, key: int, v: int, attrs: int):
+    shape = vm.heap[o]
+    at = find_key(&vm, shape, key)
+    if at < 0:
+        add_key(&vm, o, key, v, attrs)
+        return
+    if at >> 32 != attrs:
+        set_attrs(&vm, o, key, attrs)
+    p = vm.heap[o + O_SLOTS] + (at & LOW32)
+    put(&vm, p, v)
+
+fn define_s(vm: mut Vm, o: int, name: str, v: int):
+    k = atom(&vm, name)
+    define(&vm, addr(o), k, v, A_HIDDEN)
+
+# ---------------------------------------------------------------- arrays
+
+fn new_array(vm: mut Vm, cap: int) int:
+    proto = vm.p_array
+    s = root_shape(&vm, proto)
+    o = new_obj(&vm, s, C_ARRAY, 0)
+    c = max(cap, 2)
+    e = alloc(&vm, c + 1)
+    vm.heap[e] = c
+    vm.heap[o + O_DATA] = e + 1
+    return T_OBJ | o
+
+fn array_v(vm: mut Vm, items: [int]) int:
+    a = new_array(&vm, len(items))
+    e = vm.heap[addr(a) + O_DATA]
+    for i in 0..len(items):
+        vm.heap[e + i] = items[i]
+    vm.heap[addr(a) + O_EXTRA] = len(items)
+    return a
+
+fn array_room(vm: mut Vm, o: int, n: int):       # room for n elements
+    e = vm.heap[o + O_DATA]
+    cap = vm.heap[e - 1]
+    if n <= cap:
+        return
+    c2 = max(n, cap * 2)
+    q = alloc(&vm, c2 + 1)
+    vm.heap[q] = c2
+    for i in 0..vm.heap[o + O_EXTRA]:
+        vm.heap[q + 1 + i] = vm.heap[e + i]
+    put(&vm, o + O_DATA, q + 1)
+
+fn array_push(vm: mut Vm, a: int, v: int):
+    o = a & LOW48
+    n = vm.heap[o + O_EXTRA]
+    array_room(&vm, o, n + 1)
+    p = vm.heap[o + O_DATA] + n
+    put(&vm, p, v)
+    put(&vm, o + O_EXTRA, n + 1)
+
+fn array_set(vm: mut Vm, o: int, i: int, v: int):
+    n = vm.heap[o + O_EXTRA]
+    if i >= n:
+        array_room(&vm, o, i + 1)
+        e = vm.heap[o + O_DATA]
+        for k in n..i:
+            put(&vm, e + k, HOLE)
+        put(&vm, o + O_EXTRA, i + 1)
+    p = vm.heap[o + O_DATA] + i
+    put(&vm, p, v)
+
+fn array_len(vm: mut Vm, o: int, n: int):
+    old = vm.heap[o + O_EXTRA]
+    if n > old:
+        array_room(&vm, o, n)
+        e = vm.heap[o + O_DATA]
+        for k in old..n:
+            put(&vm, e + k, HOLE)
+    put(&vm, o + O_EXTRA, n)
+
+fn items_of(vm: Vm, a: int) [int]:               # an array's elements, copied
+    o = a & LOW48
+    e = vm.heap[o + O_DATA]
+    out = vm.heap[e..e + vm.heap[o + O_EXTRA]]
+    for i in 0..len(out):
+        if out[i] == HOLE:
+            out[i] = UNDEF
+    return out
