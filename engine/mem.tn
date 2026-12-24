@@ -574,10 +574,28 @@ fn utf8(out: mut str, c: int):
     else:
         out += chr(240 | (c >> 18)) + chr(128 | ((c >> 12) & 63)) + chr(128 | ((c >> 6) & 63)) + chr(128 | (c & 63))
 
+fn high_bytes(vm: Vm, p: int, n: int) int:       # how many of n bytes from p on are above 127
+    k = 0
+    for i in p..p + n:
+        k += int(vm.chars[i]) >> 7
+    return k
+
+fn is_ascii(vm: Vm, p: int, n: int) bool:
+    x = 0
+    for i in p..p + n:
+        x = x | int(vm.chars[i])
+    return x < 128
+
+fn copy_chars(vm: mut Vm, to: int, from_: int, n: int):          # (they don't overlap)
+    for i in 0..n:
+        vm.chars[to + i] = vm.chars[from_ + i]
+
 fn text(vm: mut Vm, v: int) str:                 # a string value's text, as UTF-8
     p = flat(&vm, v)
     n = vm.heap[p + 1]
     off = vm.heap[p + 2]
+    if vm.heap[p] == S_ONE and is_ascii(vm, off, n):
+        return vm.chars[off..off + n].to_str()
     out = ""
     out.reserve(n)
     if vm.heap[p] == S_ONE:

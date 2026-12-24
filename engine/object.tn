@@ -291,8 +291,7 @@ fn get_as(vm: mut Vm, v: int, this: int, key: int, at: int) int:
             if vm.atom_idx[key] == -2:
                 type_error(&vm, f"Cannot read private member {atom_text(&vm, key)} from an object whose class did not declare it")
                 return UNDEF
-            c = vm.heap[start + O_META] & 0xFF
-            if first > IC_STRING and key != K_LENGTH and key != K_PROTOTYPE and (c == C_OBJECT or c == C_ARRAY) and vm.atom_idx[key] < 0 and vm.heap[first + H_DICT] == 0 and vm.heap[first + H_PROTO] != vm.p_function:
+            if first > IC_STRING and none_has(vm, start, key):
                 keep(&vm, at, first, key, -2, 0)     # nobody has it: that is worth remembering too
             return UNDEF
         o = p & LOW48
@@ -333,6 +332,88 @@ fn keep_wide(vm: mut Vm, shape: int, key: int, holder: int, slot: int):
     vm.wide_ic[i + 1] = holder
     vm.wide_ic[i + 2] = slot
     vm.wide_ic[i + 3] = vm.epoch
+
+# Where the shared cache has what it knows of an object's key, or -1. For keys that are no index and not `length`; not for
+# proxies, nor for functions whose properties aren't made yet: those may share their shape with an object that is neither.
+fn seek(vm: Vm, o: int, key: int) int:
+    x = vm.heap[o] | (key << 28)
+    i = wide_place(x)
+    if vm.wide_ic[i] != x or vm.wide_ic[i + 3] != vm.epoch:
+        return -1
+    m = vm.heap[o + O_META]
+    return -1 if m & 0xFF == C_PROXY or m & F_LAZY != 0 else i
+
+fn known_key(vm: Vm, k: int) int:                # a value as a property name for seek(), or -1
+    if k >> 48 == G_SYM:
+        return k & LOW48
+    if k >> 48 != G_STR or vm.heap[k & LOW48] >= S_JOIN1:
+        return -1
+    a = vm.heap[(k & LOW48) + 3] - 1
+    return a if a >= 0 and a != K_LENGTH and vm.atom_idx[a] < 0 else -1
+
+# v[k], `k in v` and `v instanceof f` as far as the shared cache can tell, which changes nothing.
+fn quick_item(vm: Vm, v: int, k: int) int:       # HOLE: it can't
+    if v >> 48 != G_OBJ:
+        return HOLE
+    key = known_key(vm, k)
+    i = seek(vm, v & LOW48, key) if key >= 0 else -1
+    if i < 0:
+        return HOLE
+    h = vm.wide_ic[i + 1]
+    return vm.heap[vm.heap[(h if h > 0 else v & LOW48) + O_SLOTS] + vm.wide_ic[i + 2]] if h >= 0 else UNDEF
+
+fn quick_has(vm: Vm, v: int, key: int) int:      # whose the property is, 0 being its own, -2 nobody; -1: it can't tell
+    if v >> 48 != G_OBJ or key < 0:
+        return -1
+    i = seek(vm, v & LOW48, key)
+    if i < 0:
+        i = seek(vm, v & LOW48, key | GETTER)
+        if i < 0:
+            return -1
+    h = vm.wide_ic[i + 1]                        # (a key that an object with a table of its own loses isn't noticed)
+    return -1 if h == 0 and vm.heap[vm.heap[v & LOW48] + H_DICT] != 0 else h
+
+fn quick_instance(vm: Vm, v: int, f: int) int:   # 0, 1; -1: it can't tell
+    if f >> 48 != G_OBJ or vm.heap[(f & LOW48) + O_META] & 0xFF != C_FUNC:
+        return -1
+    h = quick_item(vm, f, vm.sym_inst | (G_SYM << 48))
+    if h >> 48 != G_OBJ or vm.heap[(h & LOW48) + O_META] & 0xFF != C_NATIVE or vm.heap[(h & LOW48) + O_DATA] != N_ISOF:
+        return -1
+    if v >> 48 != G_OBJ:
+        return 0
+    i = seek(vm, f & LOW48, K_PROTOTYPE)
+    if i < 0 or vm.wide_ic[i + 1] != 0:
+        return -1
+    p = vm.heap[vm.heap[(f & LOW48) + O_SLOTS] + vm.wide_ic[i + 2]]
+    if p >> 48 != G_OBJ:
+        return -1
+    x = v
+    while x >> 48 == G_OBJ:
+        if vm.heap[(x & LOW48) + O_META] & 0xFF == C_PROXY:
+            return -1
+        x = proto_of(vm, x & LOW48)
+        if x == p:
+            return 1
+    return 0
+
+fn quick_same(vm: Vm, a: int, b: int) int:       # a === b; -1: it can't tell without changing something
+    if a == b:
+        return 1 if a != NAN else 0
+    if a >> 48 == G_STR and b >> 48 == G_STR:
+        p = a & LOW48
+        q = b & LOW48
+        if vm.heap[p + 1] != vm.heap[q + 1]:
+            return 0
+        if vm.heap[p] >= S_JOIN1 or vm.heap[q] >= S_JOIN1:
+            return -1
+        x = vm.heap[p + 3]
+        y = vm.heap[q + 3]
+        if x != 0 and y != 0:
+            return 1 if x == y else 0
+        return 1 if same_units(vm, p, q, vm.heap[p + 1]) else 0
+    if is_num(a) and is_num(b):
+        return 1 if num_of(a) == num_of(b) else 0
+    return -1 if a >> 48 == G_BIG and b >> 48 == G_BIG else 0
 
 fn spelled(vm: mut Vm, v: int) str:
     if v == UNDEF:
@@ -411,15 +492,37 @@ fn own(vm: mut Vm, v: int, key: int) (bool, int, int):
     return true, vm.heap[vm.heap[o + O_SLOTS] + (k & LOW32)], k >> 32
 
 fn has(vm: mut Vm, v: int, key: int) bool:
+    if key != K_LENGTH and vm.atom_idx[key] < 0:
+        h = quick_has(vm, v, key)
+        if h != -1:
+            return h >= 0
     x = v
     while is_obj(x):
         if is_proxy(vm, x):
             return proxy_has(&vm, x, key)
         yes, a, b = own(&vm, x, key)
         if yes:
+            keep_found(&vm, v & LOW48, x & LOW48, key)
             return true
         x = proto_of(vm, x & LOW48)
+    if is_obj(v) and none_has(vm, v & LOW48, key):
+        s = vm.heap[v & LOW48]
+        keep_wide(&vm, s, key, -2, 0)
     return false
+
+# For the shared cache: an object has a property from o. (Its shape may be one of its own only if others look past it.)
+fn keep_found(vm: mut Vm, start: int, o: int, key: int):
+    s = vm.heap[o]
+    k = find_key(&vm, s, key)
+    first = vm.heap[start]
+    if k >= 0 and key != K_LENGTH and vm.atom_idx[key] < 0 and (o == start or tells(&vm, start, first)):
+        keep_wide(&vm, first, key | GETTER if (k >> 32) & A_GETSET != 0 else key, 0 if o == start else o, k & LOW32)
+
+# Whether it can be remembered that nobody has a key of an object's, when nobody does.
+fn none_has(vm: Vm, o: int, key: int) bool:
+    s = vm.heap[o]
+    c = vm.heap[o + O_META] & 0xFF
+    return key != K_LENGTH and key != K_PROTOTYPE and (c == C_OBJECT or c == C_ARRAY) and vm.atom_idx[key] == -1 and vm.heap[s + H_DICT] == 0 and vm.heap[s + H_PROTO] != vm.p_function
 
 # ---------------------------------------------------------------- writing
 

@@ -917,7 +917,8 @@ fn compile_fn(vm: mut Vm, id: int):
             starts.push(f.params)
     np = len(names)
     c.nreg = np
-    all = f.kind & (F_ARROW | F_SCRIPT) == 0 and (-1 in c.nested or mentions(vm, from_, f.finish, K_ARGUMENTS)) or (f.body == 0 and f.kind & F_DERIVED != 0)
+    unwritten = f.body == 0 and f.kind & F_FIELDS == 0     # (a constructor: only one that calls super() needs its arguments)
+    all = f.kind & F_DERIVED != 0 if unwritten else f.kind & (F_ARROW | F_SCRIPT) == 0 and (-1 in c.nested or mentions(vm, from_, f.finish, K_ARGUMENTS))
     argv = -1
     if rest >= 0 or all:
         argv = temp(&c)

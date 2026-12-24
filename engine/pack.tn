@@ -304,8 +304,10 @@ fn pack_bytes(vm: mut Vm, k: mut Packing, v: int, deep: int):
         put_n(&k.out, n)
         put_bytes(vm, &k.out, d, n)
         return
-    a = atom(&vm, "%buf")
-    b = own(&vm, v, a).1
+    a = atom(&vm, "%src")
+    part = is_obj(own(&vm, v, a).1)              # (its ArrayBuffer may not have been asked for)
+    a = atom(&vm, "buffer" if part else "%buf")
+    b = get(&vm, v, a) if part else own(&vm, v, a).1
     if b == UNDEF or b == HOLE:
         k.out.push(byte(PK_BYTES))
         k.out.push(byte(kind))
@@ -313,8 +315,8 @@ fn pack_bytes(vm: mut Vm, k: mut Packing, v: int, deep: int):
         put_n(&k.out, n)
         put_bytes(vm, &k.out, d, n)
         return
-    a = atom(&vm, "%off")
-    x = own(&vm, v, a).1
+    a = atom(&vm, "byteOffset" if part else "%off")
+    x = get(&vm, v, a) if part else own(&vm, v, a).1
     k.out.push(byte(PK_VIEW))
     k.out.push(byte(kind))
     put_n(&k.out, as_int(x) if x >> 48 == G_INT else 0)

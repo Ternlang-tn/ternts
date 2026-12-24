@@ -13,7 +13,14 @@ extern "jit.h":
     fn jit_put(mem: int, at: int, words: [int], n: int) bool = "js_jit_put"
     fn jit_tests() = "js_jit_tests"
     fn jit_in_tests() bool = "js_jit_in_tests"
-    fn jit_run(mem: int, at: int, stack: [int], nstack: int, heap: [int], nheap: int, frames: [int], ic: [int], finfo: [int], code: [int], consts: [int], wide: [int], chars: [byte], one: [int], bits: [int], mark: int, notes: bool, limit: int, worker: int, epoch: int, global: int, shapes: [int], cmark: int, fp: mut int, sp: mut int, top: mut int, deep: mut int, pc: mut int) int = "js_jit_run"
+    fn jit_room() int = "js_jit_room"
+    fn jit_unroom(at: int) = "js_jit_unroom"
+    fn jit_fill(at: int, shared: bool, mem: int, stack: [int], nstack: int, heap: [int], nheap: int, frames: [int], ic: [int], finfo: [int], code: [int], consts: [int], wide: [int], chars: [byte], one: [int], bits: [int], mark: int, notes: bool, limit: int, epoch: int, global: int, shapes: [int], cmark: int, fp: int, sp: int, top: int, deep: int, pc: int) = "js_jit_fill"
+    fn jit_same(at: int, stack: [int], heap: [int], frames: [int], ic: [int], finfo: [int], code: [int], consts: [int], wide: [int], chars: [byte], one: [int], bits: [int], nstack: int, nheap: int, mark: int, notes: bool, cmark: int, global: int, shapes: [int]) bool = "js_jit_same"
+    fn jit_now(at: int, fp: int, sp: int, top: int, deep: int, limit: int, epoch: int) = "js_jit_now"
+    fn jit_fp(at: int) int = "js_jit_fp"
+    fn jit_back(at: int, fp: mut int, sp: mut int, top: mut int, deep: mut int, pc: mut int) = "js_jit_back"
+    fn jit_go(vm: mut Vm, step: fn(mut Vm, int, int) int, mem: int, at: int, to: int) int = "js_jit_go"
 
 const CALLS = 200                    # a function is compiled when it is called so often,
 const LOOPS = 512                    #   a loop when it is met twice at every so many-th backward jump
@@ -85,6 +92,7 @@ struct Jit:
     fns: [int]                       # the functions that have machine code
     enters: [int]                    # the places of all ENTERs
     mem, top: int                    # its address; instructions written
+    room: int                        # address of what machine code knows of the engine
     stubs: [int]                     # places of the shared pieces (S_)
     shapes: [int]                    # those new objects, arrays and functions start with; arguments', sloppy and strict, and
                                      #   what they are iterated with
@@ -93,7 +101,7 @@ struct Jit:
     m_fns, m_enters, m_top: int      # the lengths of all this at the mark
 
 fn new_jit() Jit:
-    return Jit(true, CALLS, LOOPS, 0, {}, -1, {}, [], [], 0, 0, [], [0, 0, 0, 0, 0, 0], true, 0, 0, 0, 0)
+    return Jit(true, CALLS, LOOPS, 0, {}, -1, {}, [], [], 0, 0, 0, [], [0, 0, 0, 0, 0, 0], true, 0, 0, 0, 0)
 
 fn first_shapes(vm: mut Vm):
     p = vm.p_object
@@ -158,6 +166,7 @@ const S_WIDE = 4
 const S_BYTES = 5
 const S_LETTER = 6
 const S_SETBYTES = 7
+const S_STEP = 8                     # as S_EXIT, for an operation that step() does
 
 # ---------------------------------------------------------------- when
 
@@ -208,10 +217,153 @@ fn saw_double(vm: mut Vm, pc: int):
 fn enter(vm: mut Vm, w: int, fp: mut int) int:
     if vm.jit.stale:
         first_shapes(&vm)
+    at = vm.engine if vm.engine != 0 else vm.loop.alarm if vm.loop.alarm != 0 else vm.jit.room
+    refill(vm, at, fp, false)
+    mem = vm.jit.mem
+    pc = jit_go(&vm, step, mem, at, (w >> 8) & LOW32)
+    jit_back(at, &fp, &vm.sp, &vm.top, &vm.deep, &vm.pc)
+    return pc
+
+fn refill(vm: Vm, at: int, fp: int, again: bool):       # again: machine code was only interrupted (step)
     limit = 1 << 60
     if vm.busy == 0 and (vm.gen or vm.mark == 0):
         limit = vm.limit if vm.ctop <= vm.climit else -1
-    return jit_run(vm.jit.mem, (w >> 8) & LOW32, vm.stack, len(vm.stack), vm.heap, len(vm.heap), vm.frames, vm.ic, vm.finfo, vm.code, vm.consts, vm.wide_ic, vm.chars, vm.one, vm.slot_bits, vm.mark, vm.gen or vm.mark == 0, limit, vm.engine if vm.engine != 0 else vm.loop.alarm, vm.epoch, vm.global & LOW48, vm.jit.shapes, vm.cmark, &fp, &vm.sp, &vm.top, &vm.deep, &vm.pc)
+    if again and at == vm.jit.room and jit_same(at, vm.stack, vm.heap, vm.frames, vm.ic, vm.finfo, vm.code, vm.consts, vm.wide_ic, vm.chars, vm.one, vm.slot_bits, len(vm.stack), len(vm.heap), vm.mark, vm.gen or vm.mark == 0, vm.cmark, vm.global & LOW48, vm.jit.shapes):
+        jit_now(at, fp, vm.sp, vm.top, vm.deep, limit, vm.epoch)
+        return
+    jit_fill(at, at != vm.jit.room, vm.jit.mem, vm.stack, len(vm.stack), vm.heap, len(vm.heap), vm.frames, vm.ic, vm.finfo, vm.code, vm.consts, vm.wide_ic, vm.chars, vm.one, vm.slot_bits, vm.mark, vm.gen or vm.mark == 0, limit, vm.epoch, vm.global & LOW48, vm.jit.shapes, vm.cmark, fp, vm.sp, vm.top, vm.deep, vm.pc)
+
+# Whether step() may do an operation. Others go on in the interpreter.
+fn steps(op: int) bool:
+    match op:
+        OP_GET | OP_GETM | OP_GETX | OP_SETP | OP_SETX | OP_CALL | OP_CALLF | OP_NEW | OP_TRY | OP_ENDTRY | OP_JSEQ | OP_JSNE | OP_JSEQC | OP_JSNEC | OP_SEQ | OP_SNE | OP_SEQC | OP_SNEC | OP_ADD | OP_DEF | OP_PUSH | OP_PUSHALL | OP_ASSIGN | OP_CLOSURE | OP_CLASS | OP_INITF | OP_SGET | OP_KEYS | OP_ITER | OP_NEXTJ | OP_NEXTV | OP_REST | OP_OBJREST | OP_CAT | OP_TYPEOF | OP_EQ | OP_NE | OP_EQK | OP_NEK | OP_IN | OP_INSTOF | OP_DEL | OP_SLICE | OP_REGEX | OP_GETG | OP_SETG:
+            return true
+        _:
+            return false
+
+# Machine code calls this for an operation it can't do itself, the copy at p, and needn't be left and entered again for it.
+# Gives the address of the machine code to go on with; or ~p where the interpreter goes on, or 0: something was thrown.
+fn step(vm: mut Vm, at: int, p: int) int:
+    w = vm.code[p]
+    pc = p + 1
+    fp = jit_fp(at)
+    q = quick_op(&vm, w, fp)
+    if q >= 0:                                   # (all else is as machine code left it)
+        if q > 0:
+            pc += w >> 40
+        return machine_at(vm, pc)
+    jit_back(at, &fp, &vm.sp, &vm.top, &vm.deep, &vm.pc)
+    a = fp + ((w >> 8) & 0xFFFF)
+    b = fp + ((w << 24) >> 48)
+    c = w >> 40
+    op = w & 127
+    if op == OP_TRY:                             # (machine code knows nothing of these)
+        vm.tries.push(vm.sp)
+        vm.tries.push(pc + c)
+        vm.tries.push(fp)
+        vm.tries.push((a - fp) | (((w >> 24) & 0xFFFF) << 20))
+        return machine_at(vm, pc)
+    if op == OP_ENDTRY:
+        for i in 0..4:
+            vm.tries.pop()
+        return machine_at(vm, pc)
+    n = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+    match op:
+        OP_CALL | OP_CALLF | OP_NEW:
+            v = vm.stack[b]
+            if v >> 48 == G_OBJ and vm.heap[(v & LOW48) + O_META] & 0xFF == C_FUNC:
+                if not call_there(&vm, w, &pc, &fp):
+                    return ~p
+                refill(vm, at, fp, true)
+                return machine_at(vm, pc) if not vm.throwing else 0
+            if v >> 48 != G_OBJ or vm.heap[(v & LOW48) + O_META] & 0xFF != C_NATIVE or op == OP_CALL and by_call(vm, b):
+                return ~p
+            if op == OP_CALLF:
+                vm.stack[b + 1] = UNDEF
+            vm.free = n
+            vm.pc = pc
+            id = vm.heap[(v & LOW48) + O_DATA]
+            t = vm.stack[b + 1]
+            vm.clean = true
+            x = native(&vm, id, t, b + 2, c, v, v if op == OP_NEW else UNDEF)
+            vm.stack[a] = x
+        OP_GET | OP_GETM:
+            get_slow(&vm, w, &pc, &fp)
+        OP_SETP:
+            set_slow(&vm, w, &pc, fp)
+        OP_JSEQ | OP_JSNE:
+            v = vm.stack[a]
+            k = vm.stack[b]
+            y = same(&vm, v, k)
+            if y == (op == OP_JSEQ):
+                pc += c
+        OP_JSEQC | OP_JSNEC:
+            v = vm.stack[a]
+            k = vm.consts[(w >> 24) & 0xFFFF]
+            y = same(&vm, v, k)
+            if y == (op == OP_JSEQC):
+                pc += c
+        OP_SEQ | OP_SNE | OP_SEQC | OP_SNEC:
+            v = vm.stack[b]
+            k = vm.stack[fp + c] if op == OP_SEQ or op == OP_SNE else vm.consts[c]
+            y = same(&vm, v, k)
+            vm.stack[a] = TRUE if y == (op == OP_SEQ or op == OP_SEQC) else FALSE
+        OP_ADD:
+            v = vm.stack[b]
+            k = vm.stack[fp + c]
+            vm.free = n
+            vm.pc = pc
+            x = add(&vm, v, k)
+            vm.stack[a] = x
+        OP_CLOSURE:
+            e = vm.stack[b] if b - fp != -1 else vm.heap[(vm.stack[fp - 2] & LOW48) + O_EXTRA]
+            vm.stack[a] = new_closure(&vm, c, e)
+        OP_PUSH:
+            x = vm.stack[b]
+            o = vm.stack[a]
+            array_push(&vm, o, x)
+        _:
+            other_op(&vm, w, &pc, &fp)
+    refill(vm, at, fp, true)
+    if vm.throwing:
+        return 0
+    return machine_at(vm, pc)
+
+# A call of a script's function that machine code can't make itself: one with ...rest or `arguments`, not compiled yet, async, the
+# first `new` of it. As run() does it; false when that is to: errors, and when it's time to collect.
+fn call_there(vm: mut Vm, w: int, pc: mut int, fp: mut int) bool:
+    a = fp + ((w >> 8) & 0xFFFF)
+    b = fp + ((w << 24) >> 48)
+    c = w >> 40
+    op = w & 127
+    v = vm.stack[b]
+    f = vm.heap[(v & LOW48) + O_DATA]
+    fk = vm.finfo[f * 8 + 5]
+    if wants_collect(vm) or fk & (F_ARROW | F_METHOD if op == OP_NEW else F_CTOR) != 0:
+        return false
+    if op == OP_CALLF:
+        vm.stack[b + 1] = UNDEF
+    if op == OP_NEW:
+        vm.free = b + 2 + c
+        vm.stack[b + 1] = HOLE if fk & F_DERIVED != 0 else new_this(&vm, v, C_OBJECT)
+        if vm.throwing:
+            return true
+    elif fk & (F_GEN | F_ASYNC) != 0:
+        vm.free = max(b + 2 + c, fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1])
+        vm.pc = pc
+        vm.clean = true
+        x = start_gen(&vm, b, c)
+        vm.stack[a] = x
+        return true
+    vm.pc = pc
+    if push_frame(&vm, pc, fp, a, b, c, FL_NEW if op == OP_NEW else 0, v if op == OP_NEW else UNDEF):
+        fp = b + 2
+        pc = vm.finfo[f * 8]
+    return true
+
+fn machine_at(vm: Vm, pc: int) int:
+    w = vm.code[pc]
+    return vm.jit.mem + ((w >> 8) & LOW32) * 4 if w & 127 == OP_ENTER else ~pc
 
 # Back to the bytecode alone, for everything compiled after the given lengths.
 fn forget(vm: mut Vm, fns: int, enters: int, top: int):
@@ -248,6 +400,7 @@ fn let_go(vm: mut Vm):                           # before an engine is dropped
     forget_all(&vm)
     if vm.jit.mem != 0:
         jit_unmap(vm.jit.mem, CODE_MOST * 4)
+        jit_unroom(vm.jit.room)
         vm.jit.mem = 0
     end_crypt(&vm)
     end_wasm(&vm)
@@ -1035,6 +1188,18 @@ fn jit_may_write(j: mut As, x: int, bad: int):
     here(&j, back)
     j.cold.push(Cold(COLD_NOTE, l, back, j.k, x, 0, 0, 0, bad))
 
+fn into_old(j: mut As, x: int, t: int, ok: int):         # goes to ok unless the value x is a new thing; uses register t
+    thing_ = label(&j)
+    asr(&j, t, x, 48)
+    for g in [G_OBJ, G_STR, G_BIG]:
+        cmp_i(&j, t, g)
+        b_if(&j, EQ, thing_)
+    b_to(&j, ok)
+    here(&j, thing_)
+    j.m.push(0xD340BC00 | (x << 5) | t)          # its address
+    cmp(&j, t, MARK)
+    b_if(&j, LO, ok)
+
 fn slot_of(j: mut As, r: int, o: int, slot: int):        # r = the slot-th property of the object at o; uses x10
     ldr(&j, 10, o, O_SLOTS)
     add_x(&j, 10, 10, slot, 0)
@@ -1069,7 +1234,7 @@ fn get_op(j: mut As, vm: mut Vm, a: int, b: int, w2: int, method: bool):
         b_if(&j, NE, l)
         j.cold.push(Cold(COLD_WIDE, l, back, j.k, r, key, 0, 0, bad))
         l2 = label(&j)
-        if vm.ic[at + 1] > 0:                    # it was inherited so far
+        if vm.ic[at + 1] != 0:                   # it was inherited so far, or nobody had it
             cbz(&j, 13, l2)
             get_inherited(&j, r, l)
             j.cold.push(Cold(COLD_OWN, l2, back, j.k, r, 0, 0, 0, bad))
@@ -1083,15 +1248,21 @@ fn get_op(j: mut As, vm: mut Vm, a: int, b: int, w2: int, method: bool):
         set_x(&j, a + 1, v, KN_OBJ)
     set_x(&j, a, r, 0)
 
-fn get_inherited(j: mut As, r: int, miss: int):  # x13: who has it; x11: the cache
+fn get_inherited(j: mut As, r: int, miss: int):  # x13: who has it, or -2: nobody does; x11: the cache
+    gone = label(&j)
+    done = label(&j)
     ldp(&j, 12, 14, 11, 2)
     ldr(&j, 8, 0, C_EPOCH)
     cmp(&j, 14, 8)
     b_if(&j, NE, miss)
     cmp_i(&j, 13, 0)
-    b_if(&j, LT, miss)
+    b_if(&j, LT, gone)
     add_x(&j, 13, HEAP, 13, 3)
     slot_of(&j, r, 13, 12)
+    b_to(&j, done)
+    here(&j, gone)
+    undef(&j, r)
+    here(&j, done)
 
 fn set_op(j: mut As, vm: mut Vm, a: int, b: int, w2: int):       # b.key = a
     bad = slow(&j, &vm)
@@ -1758,7 +1929,7 @@ fn write_cold(vm: mut Vm, j: mut As, q: Cold):
     match q.kind:
         COLD_EXIT:
             imm(&j, 15, q.a)
-            go(&j, 0x14000000, S_EXIT)
+            go(&j, 0x14000000, S_STEP if steps(vm.code[j.ops[q.k]] & 127) else S_EXIT)
         COLD_INT_D:
             scvtf(&j, q.a, q.b)
             b_to(&j, q.back)
@@ -1967,10 +2138,14 @@ fn write_cold(vm: mut Vm, j: mut As, q: Cold):
             cmp(&j, 13, 14)
             b_if(&j, HS, q.slow)
             add_x(&j, 10, 10, 13, 0)
-            cmp(&j, 10, MARK)
-            b_if(&j, LO, q.slow)
             ldr(&j, 14, 0, C_NOTES)
             cbz(&j, 14, q.slow)
+            young = label(&j)
+            cmp(&j, 10, MARK)
+            b_if(&j, HS, young)
+            into_old(&j, q.a, 14, young)
+            b_to(&j, q.slow)
+            here(&j, young)
             stx(&j, q.a, HEAP, 10)
             add_i(&j, 13, 13, 1)
             str_(&j, 13, 9, O_EXTRA)
@@ -2166,6 +2341,17 @@ fn write_call(j: mut As, exit: int):
     for id in [N_FLOOR, N_CEIL, N_SQRT, N_ABS]:
         cmp_i(&j, 13, id)
         b_if(&j, EQ, math_)
+    for id in [N_INTAT, N_INTPUT, N_MIN, N_MAX]:
+        l = label(&j)
+        cmp_i(&j, 13, id)
+        b_if(&j, NE, l)
+        if id == N_INTAT:
+            write_int_at(&j, exit)
+        elif id == N_INTPUT:
+            write_int_put(&j, exit)
+        else:
+            write_most(&j, 11 if id == N_MIN else 12, exit)      # (LT, GT)
+        here(&j, l)
     cmp_i(&j, 13, N_CALL)
     b_if(&j, NE, exit)
     # f.call(...): f, with everything one place down. (Not for a call without `this`: that throws, below.)
@@ -2218,6 +2404,8 @@ fn write_call(j: mut As, exit: int):
     put_w(&j, 0xD65F03C0)
     # push of one thing, where there is room
     here(&j, push1)
+    old = label(&j)
+    young = label(&j)
     cmp_i(&j, 11, 1)
     b_if(&j, NE, exit)
     ldp(&j, 8, 11, 10, 1)
@@ -2238,13 +2426,16 @@ fn write_call(j: mut As, exit: int):
     b_if(&j, GE, leave)
     add_x(&j, 13, 13, 14, 0)
     cmp(&j, 13, MARK)
-    b_if(&j, LO, leave)
+    b_if(&j, LO, old)
+    here(&j, young)
     stx(&j, 11, HEAP, 13)
     add_i(&j, 14, 14, 1)
     str_(&j, 14, 9, O_EXTRA)
     op3(&j, 0xAA000000, 8, 14, INTS)
     str_(&j, 8, 12, 0)
     put_w(&j, 0xD65F03C0)
+    here(&j, old)                                # an old array: only something new in it has to be noted
+    into_old(&j, 11, 8, young)
     here(&j, leave)
     b_to(&j, exit)
     # Math
@@ -2275,6 +2466,131 @@ fn write_call(j: mut As, exit: int):
     put_w(&j, 0x1E60C000)
     here(&j, whole)
     number_out(&j)
+    str_(&j, 8, 12, 0)
+    put_w(&j, 0xD65F03C0)
+
+# Built-in functions, as write_call() goes to them: their arguments start at x10 + 16, there are x11, the result goes to x12.
+# Whatever isn't plain goes to `exit`, with x15 as it was.
+fn write_most(j: mut As, cond: int, exit: int):  # Math.min, Math.max of two ints
+    cmp_i(&j, 11, 2)
+    b_if(&j, NE, exit)
+    ldp(&j, 8, 13, 10, 2)
+    tag_is(&j, 8, G_INT, exit)
+    tag_is(&j, 13, G_INT, exit)
+    cmp_w(&j, 8, 13)
+    put_w(&j, 0x9A800000 | (13 << 16) | (cond << 12) | (8 << 5) | 8)     # csel
+    str_(&j, 8, 12, 0)
+    put_w(&j, 0xD65F03C0)
+
+# The bytes of the Uint8Array x8, x10 of them from the value x13 on: x9 = where they start, x13 = the first one's number,
+# x14 = the place among all bytes of the first; uses x8.
+fn span_of(j: mut As, exit: int):
+    tag_is(&j, 8, G_OBJ, exit)
+    tag_is(&j, 13, G_INT, exit)
+    add_x(&j, 9, OBJS, 8, 3)
+    ldr(&j, 14, 9, O_META)
+    imm(&j, 8, 0xFF | (15 << E_SHIFT))
+    op3(&j, 0x8A000000, 14, 14, 8)
+    cmp_i(&j, 14, C_BYTES)                       # (E_U8 is 0)
+    b_if(&j, NE, exit)
+    put_w(&j, 0x2A0D03ED)                        # mov w13, w13: one below 0 is far too big now
+    add_x(&j, 14, 13, 10, 0)
+    ldr(&j, 8, 9, O_EXTRA)
+    cmp(&j, 14, 8)
+    b_if(&j, HI, exit)
+    ldr(&j, 14, 9, O_DATA)
+    ldr(&j, 9, 0, C_CHARS)
+    add_x(&j, 9, 9, 14, 0)
+
+fn write_int_at(j: mut As, exit: int):           # $.int_at
+    cmp_i(&j, 11, 3)
+    b_if(&j, NE, exit)
+    ldr(&j, 11, 10, 4)
+    ldp(&j, 8, 13, 10, 2)
+    field(&j, 10, 11, 0, 3)
+    span_of(&j, exit)
+    got = label(&j)
+    for z in [4, 2, 1]:
+        l = label(&j)
+        big = label(&j)
+        cmp_i(&j, 10, z)
+        b_if(&j, NE, l)
+        op3(&j, 0xB8606800 if z == 4 else 0x78606800 if z == 2 else 0x38606800, 8, 9, 13)
+        if z > 1:
+            field(&j, 14, 11, 4, 1)
+            cbnz(&j, 14, big)
+            put_w(&j, 0x5AC00908 if z == 4 else 0x5AC00508)      # rev, rev16 w8
+            here(&j, big)
+        field(&j, 14, 11, 3, 1)
+        cbz(&j, 14, got)
+        put_w(&j, 0x93407D08 if z == 4 else 0x93403D08 if z == 2 else 0x93401D08)    # sxtw, sxth, sxtb x8
+        b_to(&j, got)
+        here(&j, l)
+    b_to(&j, exit)
+    here(&j, got)
+    wide = label(&j)
+    done = label(&j)
+    put_w(&j, 0x93407D09)                        # sxtw x9, w8
+    cmp(&j, 9, 8)
+    b_if(&j, NE, wide)
+    put_w(&j, 0x2A0803E8)                        # mov w8, w8
+    op3(&j, 0xAA000000, 8, 8, INTS)
+    b_to(&j, done)
+    here(&j, wide)
+    put_w(&j, 0x9E620100)                        # scvtf d0, x8
+    fmov_xd(&j, 8, 0)
+    here(&j, done)
+    str_(&j, 8, 12, 0)
+    put_w(&j, 0xD65F03C0)
+
+fn write_int_put(j: mut As, exit: int):          # $.int_put
+    cmp_i(&j, 11, 4)
+    b_if(&j, NE, exit)
+    ldr(&j, 11, 10, 5)
+    ldr(&j, 8, 10, 3)
+    tag_is(&j, 8, G_INT, exit)
+    fits = label(&j)
+    written = label(&j)
+    put_w(&j, 0x93407D08)                        # sxtw x8, w8
+    field(&j, 14, 11, 0, 4)                      # the kind: bytes, + 8 signed
+    for t in [(12, 0x93407D09), (4, 0x2A0803E9), (10, 0x93403D09), (2, 0x53003D09), (9, 0x93401D09), (1, 0x53001D09)]:
+        l = label(&j)
+        cmp_i(&j, 14, t._0)
+        b_if(&j, NE, l)
+        put_w(&j, t._1)                          # x9 = x8 as that kind keeps it
+        cmp(&j, 9, 8)
+        b_if(&j, NE, exit)
+        b_to(&j, fits)
+        here(&j, l)
+    b_to(&j, exit)
+    here(&j, fits)
+    ldr(&j, 8, 10, 2)
+    ldr(&j, 13, 10, 4)
+    mov(&j, 14, 10)
+    field(&j, 10, 11, 0, 3)
+    fmov_dx(&j, 0, 14)
+    span_of(&j, exit)
+    ldr(&j, 8, 0, C_CMARK)                       # (what is older is logged)
+    cmp(&j, 14, 8)
+    b_if(&j, LO, exit)
+    fmov_xd(&j, 14, 0)
+    ldr(&j, 8, 14, 3)
+    for z in [4, 2, 1]:
+        l = label(&j)
+        big = label(&j)
+        cmp_i(&j, 10, z)
+        b_if(&j, NE, l)
+        if z > 1:
+            field(&j, 14, 11, 4, 1)
+            cbnz(&j, 14, big)
+            put_w(&j, 0x5AC00908 if z == 4 else 0x5AC00508)
+            here(&j, big)
+        op3(&j, 0xB8206800 if z == 4 else 0x78206800 if z == 2 else 0x38206800, 8, 9, 13)
+        b_to(&j, written)
+        here(&j, l)
+    here(&j, written)
+    add_x(&j, 8, 13, 10, 0)
+    op3(&j, 0xAA000000, 8, 8, INTS)
     str_(&j, 8, 12, 0)
     put_w(&j, 0xD65F03C0)
 
@@ -2466,13 +2782,21 @@ fn write_letter(j: mut As, exit: int):
 
 fn write_stubs(vm: mut Vm) bool:
     j = no_as(0)
-    j.stubs = [0] * 8
+    j.stubs = [0] * 9
     exit = label(&j)
-    # the way in: x0 what jit.h gives, x1 where to
+    aside = label(&j)
+    load = label(&j)
+    done = label(&j)
+    # the way in: x0 what jit.h gives, x1 where to, x2 to x4 step() and what to call it with
     mov(&j, 9, 1)
     for i in 0..5:                               # stp, the first making room
-        j.m.push((0xA9BA0000 if i == 0 else 0xA9000000 | (i * 2) << 15) | ((20 + i * 2) << 10) | (31 << 5) | (19 + i * 2))
+        j.m.push((0xA9B80000 if i == 0 else 0xA9000000 | (i * 2) << 15) | ((20 + i * 2) << 10) | (31 << 5) | (19 + i * 2))
     str_(&j, 30, 31, 10)
+    str_(&j, 0, 31, 11)
+    str_(&j, 2, 31, 12)
+    str_(&j, 3, 31, 13)
+    str_(&j, 4, 31, 14)
+    here(&j, load)
     ldr(&j, FP, 0, C_FP)
     ldr(&j, HEAP, 0, C_HEAP)
     imm(&j, 10, T_OBJ << 3)
@@ -2484,32 +2808,50 @@ fn write_stubs(vm: mut Vm) bool:
     ldr(&j, MARK, 0, C_MARK)
     ldr(&j, TOP, 0, C_TOP)
     put_w(&j, 0xD61F0120)                        # br x9
+    # one operation, x15, that the engine does
+    j.stubs[S_STEP] = len(j.m)
+    here(&j, aside)
+    str_(&j, FP, 0, C_FP)
+    str_(&j, FRAME, 0, C_SP)
+    str_(&j, TOP, 0, C_TOP)
+    mov(&j, 2, 0)
+    mov(&j, 3, 15)
+    ldr(&j, 9, 31, 12)
+    ldp(&j, 0, 1, 31, 13)
+    put_w(&j, 0xD63F0120)                        # blr x9
+    mov(&j, 9, 0)
+    ldr(&j, 0, 31, 11)
+    cmp_i(&j, 9, 0)
+    b_if(&j, GT, load)
+    op3(&j, 0xAA200000, 15, ZR, 9)               # mvn
+    b_to(&j, done)
     # and out: x15 where the interpreter goes on
     j.stubs[S_EXIT] = len(j.m)
     here(&j, exit)
     str_(&j, FP, 0, C_FP)
     str_(&j, FRAME, 0, C_SP)
     str_(&j, TOP, 0, C_TOP)
+    here(&j, done)
     mov(&j, 0, 15)
     ldr(&j, 30, 31, 10)
     for i in 0..5:
         k = 4 - i
-        j.m.push((0xA8C60000 if k == 0 else 0xA9400000 | (k * 2) << 15) | ((20 + k * 2) << 10) | (31 << 5) | (19 + k * 2))
+        j.m.push((0xA8C80000 if k == 0 else 0xA9400000 | (k * 2) << 15) | ((20 + k * 2) << 10) | (31 << 5) | (19 + k * 2))
     put_w(&j, 0xD65F03C0)
     j.stubs[S_CALL] = len(j.m)
-    write_call(&j, exit)
+    write_call(&j, aside)
     j.stubs[S_NEW] = len(j.m)
-    write_new(&j, exit)
+    write_new(&j, aside)
     j.stubs[S_RET] = len(j.m)
     write_ret(&j, exit)
     j.stubs[S_WIDE] = len(j.m)
-    write_wide(&j, exit)
+    write_wide(&j, aside)
     j.stubs[S_BYTES] = len(j.m)
-    write_bytes(&j, exit)
+    write_bytes(&j, aside)
     j.stubs[S_LETTER] = len(j.m)
-    write_letter(&j, exit)
+    write_letter(&j, aside)
     j.stubs[S_SETBYTES] = len(j.m)
-    write_setbytes(&j, exit)
+    write_setbytes(&j, aside)
     finish(&j)
     if j.bad or not jit_put(vm.jit.mem, 0, j.m, len(j.m)):
         return false
@@ -2525,6 +2867,7 @@ fn compile_hot(vm: mut Vm, id: int) bool:
         if vm.jit.mem == 0:
             vm.jit.on = false
             return false
+        vm.jit.room = jit_room()
     if len(vm.jit.stubs) == 0 and not write_stubs(&vm):
         vm.jit.on = false
         return false

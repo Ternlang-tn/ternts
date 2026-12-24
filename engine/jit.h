@@ -63,42 +63,60 @@ static void js_jit_tell(void) { fprintf(stderr, "machine code: %lld stays\n", (l
 static inline void js_jit_tests(void) { js_jit_tested = 1; char *e = getenv("JS_JIT"); if (e && strchr(e, 'n')) atexit(js_jit_tell); }
 static inline bool js_jit_in_tests(void) { return js_jit_tested; }
 
-// A worker's engine has this in its thread's memory instead: at any time another thread may put 0 where the limit is, and
-// machine code leaves its loop (threads.h).
+// What machine code knows of the engine, in the order of jit.tn's C_ numbers, and whether it is to stop. A worker's engine has
+// it in its thread's memory: at any time another thread may put 0 where the limit is, and machine code leaves its loop
+// (threads.h); so has one whose script has a clock (alarm.h).
 typedef struct js_stoppable { int64_t c[32]; int stop; } js_stoppable;
+static inline int64_t js_jit_room(void) { return (int64_t)(intptr_t)calloc(1, sizeof(js_stoppable)); }
+static inline void js_jit_unroom(int64_t at) { free((void *)(intptr_t)at); }
 
-// Goes to the at-th instruction. All that machine code knows of the engine is in c, in this order (jit.tn: the C_ numbers).
-// Gives the bytecode position where the interpreter goes on.
-static inline int64_t js_jit_run(int64_t mem, int64_t at, const int64_t *stack, int64_t nstack, const int64_t *heap, int64_t nheap, const int64_t *frames, const int64_t *ic,
-                                 const int64_t *finfo, const int64_t *code, const int64_t *consts, const int64_t *wide, const uint8_t *chars, const int64_t *one, const int64_t *bits,
-                                 int64_t mark, bool notes, int64_t limit, int64_t worker, int64_t epoch, int64_t global, const int64_t *shapes, int64_t cmark,
-                                 int64_t *fp, int64_t *sp, int64_t *top, int64_t *deep, int64_t *pc) {
-#ifdef JS_JIT
-    js_jit_stays++;
+// All of it anew: arrays may have moved, there may be more or less room.
+static inline void js_jit_fill(int64_t at, bool shared, int64_t mem, const int64_t *stack, int64_t nstack, const int64_t *heap, int64_t nheap, const int64_t *frames, const int64_t *ic,
+                               const int64_t *finfo, const int64_t *code, const int64_t *consts, const int64_t *wide, const uint8_t *chars, const int64_t *one, const int64_t *bits,
+                               int64_t mark, bool notes, int64_t limit, int64_t epoch, int64_t global, const int64_t *shapes, int64_t cmark,
+                               int64_t fp, int64_t sp, int64_t top, int64_t deep, int64_t pc) {
 #define A(x) ((int64_t)(intptr_t)(x))
-    int64_t c[] = {A(stack), A(heap), A(frames), A(ic), A(finfo), A(code), A(consts), A(wide), A(chars), A(one), A(bits), mem, mark, notes, limit, nheap - 8192, epoch, global,
-                   shapes[0], shapes[1], shapes[2], cmark, A(stack + *fp), A(frames + (*sp - 1) * 6), *top, *deep, *pc, A(stack + nstack - 70000), A(frames + 8999 * 6), (int64_t)0x9E3779B97F4A7C15};
+    js_stoppable *w = (js_stoppable *)(intptr_t)at;
+    int64_t *c = w->c;
+    c[0] = A(stack); c[1] = A(heap); c[2] = A(frames); c[3] = A(ic); c[4] = A(finfo); c[5] = A(code); c[6] = A(consts); c[7] = A(wide); c[8] = A(chars); c[9] = A(one);
+    c[10] = A(bits); c[11] = mem; c[12] = mark; c[13] = notes; c[15] = nheap - 8192; c[16] = epoch; c[17] = global; c[18] = shapes[0]; c[19] = shapes[1]; c[20] = shapes[2];
+    c[21] = cmark; c[22] = A(stack + fp); c[23] = A(frames + (sp - 1) * 6); c[24] = top; c[25] = deep; c[26] = pc; c[27] = A(stack + nstack - 70000); c[28] = A(frames + 8999 * 6);
+    c[29] = (int64_t)0x9E3779B97F4A7C15;
 #undef A
-    if (__builtin_expect(worker != 0, 0)) {
-        js_stoppable *w = (js_stoppable *)(intptr_t)worker;
-        for (int i = 0; i < 30; i++) if (i != 14) w->c[i] = c[i];
-        __atomic_store_n(&w->c[14], limit, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(&w->stop, __ATOMIC_SEQ_CST)) __atomic_store_n(&w->c[14], 0, __ATOMIC_SEQ_CST);
-        int64_t r = ((int64_t (*)(int64_t *, int64_t))(intptr_t)mem)(w->c, mem + at * 4);
-        *fp = (w->c[22] - c[0]) / 8;
-        *sp = (w->c[23] - c[2]) / 48 + 1;
-        *top = w->c[24];
-        *deep = w->c[25];
-        *pc = w->c[26];
-        return r;
-    }
-    int64_t r = ((int64_t (*)(int64_t *, int64_t))(intptr_t)mem)(c, mem + at * 4);
+    if (!shared) { c[14] = limit; return; }              // (nobody else knows of it)
+    __atomic_store_n(&c[14], limit, __ATOMIC_SEQ_CST);
+    if (__builtin_expect(__atomic_load_n(&w->stop, __ATOMIC_SEQ_CST), 0)) __atomic_store_n(&c[14], 0, __ATOMIC_SEQ_CST);
+}
+// Whether what js_jit_fill() put there is still so, but for where things stand: that's js_jit_now()'s, after an operation. (Only for an
+// engine that nobody else stops: `shared` ones are filled anew.)
+static inline bool js_jit_same(int64_t at, const int64_t *stack, const int64_t *heap, const int64_t *frames, const int64_t *ic, const int64_t *finfo, const int64_t *code, const int64_t *consts,
+                               const int64_t *wide, const uint8_t *chars, const int64_t *one, const int64_t *bits, int64_t nstack, int64_t nheap, int64_t mark, bool notes, int64_t cmark, int64_t global, const int64_t *shapes) {
+    const int64_t *c = ((js_stoppable *)(intptr_t)at)->c;
+    return (((intptr_t)stack ^ c[0]) | ((intptr_t)heap ^ c[1]) | ((intptr_t)frames ^ c[2]) | ((intptr_t)ic ^ c[3]) | ((intptr_t)finfo ^ c[4]) | ((intptr_t)code ^ c[5]) | ((intptr_t)consts ^ c[6]) |
+            ((intptr_t)wide ^ c[7]) | ((intptr_t)chars ^ c[8]) | ((intptr_t)one ^ c[9]) | ((intptr_t)bits ^ c[10]) | (mark ^ c[12]) | (notes ^ c[13]) | ((nheap - 8192) ^ c[15]) |
+            (global ^ c[17]) | (shapes[0] ^ c[18]) | (shapes[1] ^ c[19]) | (shapes[2] ^ c[20]) | (cmark ^ c[21]) | ((intptr_t)(stack + nstack - 70000) ^ c[27])) == 0;
+}
+static inline void js_jit_now(int64_t at, int64_t fp, int64_t sp, int64_t top, int64_t deep, int64_t limit, int64_t epoch) {
+    int64_t *c = ((js_stoppable *)(intptr_t)at)->c;
+    c[14] = limit; c[16] = epoch; c[22] = c[0] + fp * 8; c[23] = c[2] + (sp - 1) * 48; c[24] = top; c[25] = deep;
+}
+// And back: where machine code is with it.
+static inline void js_jit_back(int64_t at, int64_t *fp, int64_t *sp, int64_t *top, int64_t *deep, int64_t *pc) {
+    const int64_t *c = ((js_stoppable *)(intptr_t)at)->c;
     *fp = (c[22] - c[0]) / 8;
     *sp = (c[23] - c[2]) / 48 + 1;
     *top = c[24];
     *deep = c[25];
     *pc = c[26];
-    return r;
+}
+static inline int64_t js_jit_fp(int64_t at) { const int64_t *c = ((js_stoppable *)(intptr_t)at)->c; return (c[22] - c[0]) / 8; }
+// Goes to the at-th instruction. `step` is a function of the program's (jit.tn) for what machine code can't do itself.
+// Gives the bytecode position where the interpreter goes on, or -1: something was thrown.
+typedef int64_t (*js_jit_step)(void *ud, void *vm, int64_t at, int64_t place);
+static inline int64_t js_jit_go(void *vm, js_jit_step step, void *ud, int64_t mem, int64_t at, int64_t to) {
+#ifdef JS_JIT
+    js_jit_stays++;
+    return ((int64_t (*)(int64_t, int64_t, js_jit_step, void *, void *))(intptr_t)mem)(at, mem + to * 4, step, ud, vm);
 #else
     return 0;
 #endif
