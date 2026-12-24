@@ -1,0 +1,2 @@
+const t = (x) => Object.prototype.toString.call(x);
+console.log(t(new Date), t(/a/), t([]), t(function(){}), t(new Error), t(1), t('s'), t(true), t(null), t(undefined), t(new Map), t(Promise.resolve()), t(Math), t(JSON), t(new ArrayBuffer(1)), t(Buffer.alloc(1)), t(process), t(globalThis), t(Symbol()), t(1n), t(new WeakRef({})), t(new URL('a://b')), t(new URLSearchParams), t(Intl), t(new TextEncoder), t(new AbortController().signal), t(new Headers))

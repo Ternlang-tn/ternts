@@ -1,0 +1,148 @@
+# js: a program started the way `node` is: node [OPTIONS] [FILE | -e CODE | -] [ARGUMENTS]. What is asked for is taken
+# apart here and carried out in cli.js.
+import fs
+import os
+
+struct Asked:
+    on: bool
+    exe: str                         # what the program is told to start others with
+    given: [str]                     # the options, as they were given: process.execArgv
+    first: [str]                     # before the program: "r" + a module to require, "i" + one to import, "e" + a file of variables
+    kind: str                        # "file", "eval", "print", "stdin", "check", "version"
+    what: str                        # the file, or the code
+    module: bool                     # the code is an ES module
+    args: [str]                      # the program's own
+    err: str
+
+const TAKES = " -r --require --import -e --eval -p --print -pe -C --conditions --env-file --env-file-if-exists --input-type --title --stack-trace-limit "
+const REFUSED = " --test --watch --watch-path --run --loader --experimental-loader --build-sea --interactive -i --prof-process "
+
+fn not_asked() Asked:
+    return Asked(false, "", [], [], "file", "", false, [], "")
+
+fn read_line_of(args: [str], exe: str) Asked:
+    a = not_asked()
+    a.on = true
+    a.exe = exe
+    a.kind = ""
+    more = os.env("NODE_OPTIONS", "").trim()
+    if more != "":                               # (never the program itself)
+        _ = take_options(&a, words(more))
+        a.given = []
+    if a.err != "":
+        a.err = a.err + " in NODE_OPTIONS"
+        return a
+    a.kind = ""
+    i = take_options(&a, args)
+    if a.err != "":
+        return a
+    if a.kind == "eval" or a.kind == "print" or a.kind == "version":
+        a.args = args[i..]
+        return a
+    if i < len(args) and args[i] != "-":
+        a.kind = "check" if a.kind == "check" else "file"
+        a.what = args[i]
+        a.args = args[i + 1..]
+        return a
+    a.args = args[min(i + 1, len(args))..]
+    a.kind = "stdin"
+    return a
+
+# The options at the start of l; how many words they are.
+fn take_options(a: mut Asked, l: [str]) int:
+    i = 0
+    while i < len(l):
+        w = l[i]
+        if w == "--":
+            return i + 1
+        if w == "-" or not w.starts_with("-"):
+            return i
+        name = w
+        v = ""
+        eq = w.find("=")
+        has = w.starts_with("--") and eq > 0
+        if has:
+            name = w[..eq]
+            v = w[eq + 1..]
+        a.given.push(w)
+        i += 1
+        if REFUSED.contains(" " + name + " "):
+            a.err = name + " isn't supported"
+            return i
+        if not has and TAKES.contains(" " + name + " "):
+            if i >= len(l):
+                a.err = w + " requires an argument"
+                return i
+            v = l[i]
+            a.given.push(v)
+            i += 1
+        if name == "-r" or name == "--require":
+            a.first.push("r" + v)
+        elif name == "--import":
+            a.first.push("i" + v)
+        elif name == "--env-file":
+            a.first.push("e" + v)
+        elif name == "--env-file-if-exists":
+            if fs.exists(v):
+                a.first.push("e" + v)
+        elif name == "--input-type":
+            a.module = v == "module"
+        elif name == "-e" or name == "--eval":
+            a.kind = "eval" if a.kind != "print" else a.kind
+            a.what = v
+        elif name == "-p" or name == "-pe" or name == "--print":
+            a.kind = "print"
+            a.what = v
+        elif name == "-c" or name == "--check":
+            a.kind = "check"
+        elif name == "-v" or name == "--version":
+            a.kind = "version"
+    return i
+
+fn words(s: str) [str]:              # at spaces, but not at those in double quotes
+    out: [str] = []
+    w = ""
+    quoted = false
+    any = false
+    i = 0
+    while i < len(s):
+        c = s[i]
+        if c == "\"":
+            quoted = not quoted
+            any = true
+        elif c == "\\" and quoted and i + 1 < len(s):
+            i += 1
+            w += s[i]
+        elif c == " " and not quoted:
+            if any or w != "":
+                out.push(w)
+            w = ""
+            any = false
+        else:
+            w += c
+        i += 1
+    if any or w != "":
+        out.push(w)
+    return out
+
+# Runs what the arguments ask for, and never comes back. `dir` is where prepared code is kept (code.tn), or "".
+fn node_main(args: [str], exe: str, dir: str):
+    a = read_line_of(args, exe)
+    if a.err != "":
+        os.eprint(exe + ": " + a.err)
+        os.exit(9)
+    if a.kind == "stdin" and c_isatty(0) != 0:
+        os.eprint(exe + ": there is no interactive prompt: give a file, -e CODE, or code on standard input")
+        os.exit(9)
+    keeps = dir != "" and a.kind == "file"
+    vm = engine_for(dir, project_root(), a.what) if keeps else base_vm(false)
+    vm.asked = a
+    run_program(&vm, a.what, dir if keeps else "")
+
+fn prepare_main(list: str, to: str) int:         # EXE --prepare LIST FILE: the code a run asked to keep (code.tn)
+    l = fs.read(list)
+    fs.remove(list)
+    if not prepare_code(l, to):
+        return 3
+    sweep_code(folder(to))
+    return 0

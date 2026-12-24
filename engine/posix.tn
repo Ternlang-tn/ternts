@@ -1,0 +1,143 @@
+# Files by descriptor, child processes and datagram sockets: what files.js, spawn.js and udp.js ask of the system
+# (sys.tn's arms). The calls themselves are in posix.h. A JavaScript program only: plugins have no $.sys().
+import net
+import os
+import task
+
+extern "maths.h":
+    fn js_maths(op: int, x: float) float
+
+extern "posix.h":
+    fn js_fs(op: int, a: str, b: str, n: int, x: int, y: int, z: int) int
+    fn js_data() ptr
+    fn js_thread_ends()
+    fn js_env_at(i: int) str
+    fn js_look(p: str, out: mut [float]) bool
+    fn js_copy_in(to: mut [byte], at: int, from_: str, n: int)
+    fn js_read_at(fd: int, to: mut [byte], off: int, n: int, at: int) int
+    fn js_write_at(fd: int, from_: mut [byte], off: int, n: int, at: int) int
+    fn js_data_len() int
+    fn js_done()
+    fn js_errname(e: int) ptr
+    fn js_waiter() int
+    fn js_wake(w: int)
+    fn js_drain(w: int)
+    fn js_waiter_close(w: int)
+    fn js_wait_fd(w: int, fd: int) int
+    fn js_wait_proc(w: int, pid: int) int
+    fn js_wait_path(w: int, path: str) int
+    fn js_end(i: int) int
+    fn js_spawn(file: str, args: str, argc: int, vars: str, envc: int, cwd: str, stdio: str, detached: int) int
+    fn js_reap(pid: int, wait: int) int
+    fn js_run(file: str, args: str, argc: int, vars: str, envc: int, cwd: str, stdio: str, detached: int, input: str, inlen: int, has_input: int, timeout: int, most: int, killsig: int) int
+    fn js_status() int
+    fn js_why() int
+    fn js_output(i: int) ptr
+    fn js_output_len(i: int) int
+    fn js_forget()
+    fn js_from_ptr() ptr
+    fn js_from_len() int
+    fn js_udp(family: int) int
+    fn js_udp_bind(fd: int, at: str, n: int, reuse: int, port_too: int, v6only: int) int
+    fn js_udp_connect(fd: int, at: str, n: int) int
+    fn js_udp_send(fd: int, p: str, n: int, to: str, m: int) int
+    fn js_udp_recv(fd: int) int
+    fn js_udp_opt(fd: int, v6: int, what: int, v: int, group: str, iface: str) int
+
+const F_READ = 2                     # as posix.h numbers them
+
+fn errno_name(e: int) str:
+    s = string_at(js_errname(e), 16)
+    return s[..s.find(chr(0))]
+
+fn taken() str:                                  # what the last call left behind
+    n = js_data_len()
+    s = string_at(js_data(), n) if n > 0 else ""
+    js_done()
+    return s
+
+# A file operation; when it fails the text is the system's name for why.
+fn fs_call(what: int, a: str, b: str, x: int, y: int, z: int) (int, str):
+    r = js_fs(what, a, b, len(b), x, y, z)
+    if r < 0:
+        js_done()
+        return r, errno_name(0 - r)
+    return r, taken()
+
+# readSync and writeSync go straight from and to the Buffer's bytes: the count, or minus why and its name.
+fn by_hand(vm: mut Vm, writing: bool, fd: int, b: int, pos: int) int:
+    o = addr(b)
+    start = vm.heap[o + O_DATA]
+    n = vm.heap[o + O_EXTRA]
+    r = 0
+    if writing:
+        if fd < 3:
+            os.flush()                           # (in order with what print has buffered)
+        r = js_write_at(fd, &vm.chars, start, n, pos)
+    else:
+        if start < vm.cmark:                     # (older than a mark: undo.tn would have to be told; go the long way)
+            r = js_fs(F_READ, "", "", 0, fd, n, pos)
+            if r > 0:
+                s = string_at(js_data(), r)
+                for i in 0..r:
+                    poke(&vm, start + i, s.byte(i))
+            js_done()
+        else:
+            r = js_read_at(fd, &vm.chars, start, n, pos)
+    if r >= 0:
+        return int_v(r)
+    name = str_v(&vm, errno_name(0 - r))
+    return array_v(&vm, [int_v(r), name])
+
+fn await_fd(to: Inbox, id: int, w: int) int:                # until the waiter has something: then E_DONE
+    c = net.Conn(w)
+    while not net.wait_read(c, 3600000):
+        pass
+    tell(to, Event(E_DONE, id, 0, ""))
+    return 0
+
+fn zeroed(l: [str]) str:                         # each ended by a zero
+    return "\0".join(l) + "\0" if len(l) > 0 else ""
+
+fn spawned(vm: mut Vm, file: str, args: [str], vars: [str], cwd: str, stdio: str, detached: bool) int:
+    os.flush()
+    pid = js_spawn(file, zeroed(args), len(args), zeroed(vars), len(vars), cwd, stdio, 1 if detached else 0)
+    out: [int] = [int_v(pid)]
+    if pid >= 0:
+        for i in 0..len(stdio.split(",")):
+            out.push(int_v(js_end(i)))
+    else:
+        out.push(str_v(&vm, errno_name(0 - pid)))
+    return array_v(&vm, out)
+
+# spawnSync: [pid or minus why, status, why it was stopped, output of each pipe...]
+fn ran(vm: mut Vm, file: str, args: [str], vars: [str], cwd: str, stdio: str, detached: bool, input: str, has_input: bool, timeout: int, most: int, killsig: int) int:
+    os.flush()
+    pid = js_run(file, zeroed(args), len(args), zeroed(vars), len(vars), cwd, stdio, 1 if detached else 0, input, len(input), 1 if has_input else 0, timeout, most, killsig)
+    if pid < 0:
+        no = str_v(&vm, errno_name(0 - pid))
+        return array_v(&vm, [int_v(pid), no])
+    why = js_why()
+    w = str_v(&vm, errno_name(why)) if why != 0 else UNDEF
+    out: [int] = [int_v(pid), int_v(js_status()), w]
+    for i, way in stdio.split(","):
+        v = UNDEF
+        if way == "p" and i > 0:
+            n = js_output_len(i)
+            v = buffer_of(&vm, string_at(js_output(i), n) if n > 0 else "")
+        out.push(v)
+    js_forget()
+    return array_v(&vm, out)
+
+fn udp_read(vm: mut Vm, fd: int) int:            # one datagram: [bytes, [host, port, family]]; why not, as text
+    r = js_udp_recv(fd)
+    if r < 0:
+        js_done()
+        return str_v(&vm, errno_name(0 - r))
+    s = taken()
+    n = js_from_len()
+    from_ = string_at(js_from_ptr(), n) if n > 0 else ""
+    a = place_at(from_)
+    b = buffer_of(&vm, s)
+    at = place_v(&vm, a)
+    return array_v(&vm, [b, at])

@@ -242,7 +242,7 @@ fn kept_from(vm: mut Vm, key: str, what: str):      # says so, once
     if key in vm.lock.said:
         return
     vm.lock.said[key] = true
-    t = trace(&vm)
+    t = trace(&vm, -1)
     who = "a plugin"
     for line in t.split("\n"):
         x = line

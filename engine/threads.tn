@@ -1,0 +1,504 @@
+# Worker threads. A worker is another engine on a thread of its own, with its own loop and inbox. Engines share nothing
+# but SharedArrayBuffers (share.tn): what they send each other goes as bytes (pack.tn), through ports.
+#
+# A port has a number and is known here, not in an engine: so it can move, with what waits in it. What is sent goes in
+# the other port's queue, and its owner's loop is told, once until it has looked. A worker's `parentPort` is one of a
+# pair; the other events of its life (E_WORKER) go straight to its parent's inbox.
+import os
+import task
+
+extern "threads.h":
+    fn js_thread_start(id: int, run: fn(int, int, int) int) int
+    fn js_thread_join(t: int)
+    fn js_thread_limit(t: int, limit: mut int)
+    fn js_thread_free_limit(t: int)
+    fn js_thread_stop(t: int)
+    fn js_thread_stopped(t: int) int
+    fn js_thread_why(t: int) str
+    fn js_thread_count() int
+    fn js_thread_nap()
+    fn js_thread_fresh(p: mut [byte], n: int)
+    fn js_thread_fresh_ints(p: mut [int], n: int)
+    fn js_leave_now(code: int)
+
+struct Port:
+    peer: int                        # the other one; 0: it is closed. A broadcast channel's: -1
+    group: str                       # a broadcast channel's name
+    owner: int                       # its engine (vm.engine); -1: it is on its way
+    to: Inbox                        # that engine's
+    open: bool                       # it wants to be told
+    told: bool
+    queue: [Packed]
+    at: int                          # the first in it not taken yet
+
+struct Ports:
+    of: {int: Port}
+    groups: {str: [int]}
+    ids: int
+
+struct Hand:                         # a worker, as its parent and others know it
+    thread: int                      # threads.h's
+    parent: int                      # the engine
+    up: Inbox
+    port: int                        # the worker's end of the pair
+    down: [Inbox]                    # its own, once it has one
+
+struct Hands:
+    of: {int: Hand}
+    ids: int
+    vars: {int: {str: str}}          # environments that threads share (SHARE_ENV)
+
+const PORTS: shared[Ports] = task.shared(Ports({}, {}, 0))
+const HANDS: shared[Hands] = task.shared(Hands({}, 0, {}))
+
+const E_PORT = 20                    # there is something in port id's queue, or it is closed
+const E_WORKER = 21                  # worker id: n says what
+const E_STOP = 22
+const E_WAKE = 23                    # Atomics.waitAsync's id is over
+
+const WK_ONLINE = 0
+const WK_ERROR = 1                   # s: a value, packed
+const WK_EXIT = 2                    # s: the code
+const WK_OUT = 3                     # s was written to stdout
+const WK_ERR = 4
+
+const ON_PORT = 24
+const ON_WORKER = 25
+const ON_WAKE = 26
+const ON_THROWN = 27
+
+# ---------------------------------------------------------------- ports
+
+fn new_port(p: mut Ports, vm_engine: int, to: Inbox, peer: int, group: str) int:
+    p.ids += 1
+    p.of[p.ids] = Port(peer, group, vm_engine, to, false, false, [], 0)
+    return p.ids
+
+fn port_pair(vm: Vm) (int, int):
+    me = vm.engine
+    to = inbox(vm)
+    fn make(p: mut Ports) (int, int):
+        a = new_port(&p, me, to, 0, "")
+        b = new_port(&p, me, to, a, "")
+        p.of[a].peer = b
+        return a, b
+    return PORTS.update(make)
+
+fn group_port(vm: Vm, name: str) int:
+    me = vm.engine
+    to = inbox(vm)
+    fn make(p: mut Ports) int:
+        id = new_port(&p, me, to, -1, name)
+        if name in p.groups:
+            p.groups[name].push(id)
+        else:
+            p.groups[name] = [id]
+        return id
+    return PORTS.update(make)
+
+# Puts it in the port's queue. Who is to be told, if anybody.
+fn put_mail(p: mut Ports, id: int, m: Packed) [Inbox]:
+    p.of[id].queue.push(m)
+    return tell_of(&p, id)
+
+fn tell_of(p: mut Ports, id: int) [Inbox]:
+    if not p.of[id].open or p.of[id].told or p.of[id].owner < 0:
+        return []
+    p.of[id].told = true
+    return [p.of[id].to]
+
+fn send_mail(from_: int, m: Packed) bool:
+    fn go(p: mut Ports) (bool, [(int, Inbox)]):
+        out: [(int, Inbox)] = []
+        if not (from_ in p.of):
+            return false, out
+        if p.of[from_].peer < 0:                 # all the others of its name
+            n = 0
+            all = p.groups[p.of[from_].group]
+            for id in all:
+                if id != from_:
+                    for b in m.blocks:
+                        js_share_hold(b)
+                    n += 1
+                    for x in put_mail(&p, id, m):
+                        out.push((id, x))
+            return false, out
+        to = p.of[from_].peer
+        if to == 0:
+            return false, out
+        for x in put_mail(&p, to, m):
+            out.push((to, x))
+        return true, out
+    r = PORTS.update(go)
+    for x in r.1:
+        tell(x.1, Event(E_PORT, x.0, 0, ""))
+    if not r.0:
+        drop_mail(m)
+    return r.0
+
+fn drop_mail(m: Packed):
+    drop_packed(m)
+    for id in m.ports:
+        close_port(id)
+
+# The next message there. 0: there is none, 1: here it is, 2: none, and none will come.
+fn take_mail(id: int) (int, Packed):
+    fn go(p: mut Ports) (int, Packed):
+        if not (id in p.of):
+            return 0, Packed("", [], [])
+        at = p.of[id].at
+        if at >= len(p.of[id].queue):
+            return 2 if p.of[id].peer == 0 else 0, Packed("", [], [])
+        m = p.of[id].queue[at]
+        p.of[id].queue[at] = Packed("", [], [])
+        p.of[id].at = at + 1
+        if at + 1 == len(p.of[id].queue):
+            p.of[id].queue = []
+            p.of[id].at = 0
+        elif at > 1000 and at * 2 > len(p.of[id].queue):
+            p.of[id].queue = p.of[id].queue[at + 1..]
+            p.of[id].at = 0
+        return 1, m
+    return PORTS.update(go)
+
+fn close_port(id: int):
+    fn go(p: mut Ports) ([Packed], [Inbox], int):
+        if not (id in p.of):
+            return [], [], 0
+        left = p.of[id].queue[p.of[id].at..]
+        peer = p.of[id].peer
+        g = p.of[id].group
+        p.of.remove(id)
+        if peer < 0:
+            l = p.groups[g].filter(fn(x) x != id)
+            if len(l) > 0:
+                p.groups[g] = l
+            else:
+                p.groups.remove(g)
+            return left, [], 0
+        if peer == 0 or not (peer in p.of):
+            return left, [], 0
+        p.of[peer].peer = 0
+        return left, [p.of[peer].to] if p.of[peer].owner >= 0 else [], peer      # (even one that doesn't listen)
+    r = PORTS.update(go)
+    for x in r.1:
+        tell(x, Event(E_PORT, r.2, 0, ""))
+    for m in r.0:
+        drop_mail(m)
+
+fn own_port(id: int, engine: int, to: Inbox):    # it moved here (engine -1: it leaves)
+    fn go(p: mut Ports):
+        if id in p.of:
+            p.of[id].owner = engine
+            p.of[id].to = to
+            p.of[id].open = false
+            p.of[id].told = false
+    PORTS.update(go)
+
+fn listen_port(id: int, on: bool):               # whether the loop is to be told of messages
+    fn go(p: mut Ports) [Inbox]:
+        if not (id in p.of):
+            return []
+        p.of[id].open = on
+        return tell_of(&p, id) if on and (len(p.of[id].queue) > 0 or p.of[id].peer == 0) else []
+    for x in PORTS.update(go):
+        tell(x, Event(E_PORT, id, 0, ""))
+
+fn got_mail(vm: mut Vm, id: int):                # each message is a callback of its own, as in Node
+    fn seen(p: mut Ports):
+        if id in p.of:
+            p.of[id].told = false
+    PORTS.update(seen)
+    n = 0
+    while turn(&vm, ON_PORT, [small(id)]) == TRUE:
+        calm(&vm)
+        n += 1
+        if n == 1000:                            # (others are to get a turn, too)
+            tell(inbox(vm), Event(E_PORT, id, 0, ""))
+            return
+    calm(&vm)
+
+# ---------------------------------------------------------------- workers
+
+# Starts one: its number, or 0. Its first message, which is in its port already, says what it runs.
+fn new_worker(vm: Vm, port: int) int:
+    h = Hand(0, vm.engine, inbox(vm), port, [])
+    own_port(port, -1, h.up)
+    fn add(l: mut Hands) int:
+        l.ids += 1
+        l.of[l.ids] = h
+        id = l.ids
+        l.of[id].thread = js_thread_start(id, work)      # (under the lock: it looks itself up here first)
+        if l.of[id].thread == 0:
+            l.of.remove(id)
+            return 0
+        return id
+    return HANDS.update(add)
+
+fn worker_at(id: int) [Hand]:
+    return HANDS.update(fn(l) [l.of[id]] if id in l.of else [])
+
+fn stop_worker(id: int):
+    for h in worker_at(id):
+        js_thread_stop(h.thread)
+        stop_waiting(h.thread)
+        for x in worker_at(id):                       # (asked again: it may have got one just now)
+            for d in x.down:
+                tell(d, Event(E_STOP, 0, 0, ""))
+
+fn end_worker(id: int):                          # it has said it is over: takes it off the list
+    for h in worker_at(id):
+        HANDS.update(fn(l) l.of.remove(id))
+        js_thread_join(h.thread)
+
+fn workers_of(engine: int) [int]:
+    fn all(l: mut Hands) [int]:
+        out: [int] = []
+        for id, h in l.of:
+            if h.parent == engine:
+                out.push(id)
+        return out
+    return HANDS.update(all)
+
+fn end_workers(engine: int):                     # all that this engine has started, and theirs
+    l = workers_of(engine)
+    for id in l:
+        stop_worker(id)
+    for id in l:
+        end_worker(id)
+
+# The program ends, or a worker does: nothing runs in this engine any more.
+fn exit_engine(vm: mut Vm, code: int):
+    if vm.engine == 0:
+        if js_thread_count() > 0:                # they mustn't run while the process is taken down
+            for id in workers_of(0):
+                stop_worker(id)
+            for i in 0..200:
+                if js_thread_count() == 0:
+                    break
+                js_thread_nap()
+            if js_thread_count() > 0:            # (one is in a long call of the system's)
+                os.flush()
+                js_leave_now(code)
+        os.exit(code)
+    if not vm.dying:
+        vm.dying = true
+        vm.loop.code = code
+    vm.error = UNDEF
+    vm.throwing = true
+    vm.limit = 0
+
+fn stopped(vm: mut Vm):                          # a safe place to look whether the engine is to end
+    if vm.engine != 0 and (vm.dying or js_thread_stopped(vm.engine) != 0):
+        exit_engine(&vm, 1)
+
+fn worker_out(vm: Vm, err: bool, s: str):        # what a worker writes goes through its parent, in order with the rest
+    id = vm.loop.worker
+    for h in worker_at(id):
+        tell(h.up, Event(E_WORKER, id, WK_ERR if err else WK_OUT, s))
+
+fn work(id: int, thread: int, failed: int) int:  # a worker's thread (and again, when the engine itself failed)
+    l = worker_at(id)
+    if len(l) == 0:
+        return 0
+    h = l[0]
+    if failed != 0:
+        tell(h.up, Event(E_WORKER, id, WK_ERR, js_thread_why(thread) + "\n"))
+        end_things(thread)
+        tell(h.up, Event(E_WORKER, id, WK_EXIT, "1"))
+        return 0
+    code = run_worker(id, thread, h)
+    tell(h.up, Event(E_WORKER, id, WK_EXIT, str(code)))
+    return 0
+
+fn run_worker(id: int, thread: int, h: Hand) int:
+    vm = base_vm(false)                          # (not from the app's kept code: a worker runs a few files, and opening
+                                                 #   a large app's costs more memory than having them of its own)
+    vm.engine = thread
+    vm.loop.worker = id
+    js_thread_limit(thread, &vm.limit)
+    vm.poison = os.env("JS_POISON", "") != ""
+    if vm.poison:
+        vm.limit = FIRST
+    vm.loop.on = true
+    vm.loop.bell = new_inbox()
+    down = inbox(vm)
+    own_port(h.port, thread, down)
+    fn mine(l: mut Hands):
+        if id in l.of:
+            l.of[id].down = [down]
+    HANDS.update(mine)
+    stopped(&vm)
+    d = vm.dollar
+    k = atom(&vm, "program")
+    f = get(&vm, d, k)
+    vm.clean = true
+    if not vm.dying:
+        call_fn(&vm, f, d, [])
+    if not vm.dying:
+        d = vm.dollar
+        k = atom(&vm, "work")
+        f = get(&vm, d, k)
+        vm.clean = true
+        esm = call_fn(&vm, f, d, [small(id), int_v(h.port)])
+        if vm.throwing:
+            uncaught(&vm)
+        elif esm == TRUE:
+            run_jobs(&vm)
+        run_loop(&vm)
+    code = vm.loop.code
+    js_thread_free_limit(thread)
+    end_things(thread)
+    for k, s in vm.loop.socks:
+        if s.c.fd > 2 and not s.waiting:
+            net.close(s.c)
+        elif s.c.fd > 2:                         # (a task has it)
+            c_shutdown(s.c.fd, 2)
+    js_thread_ends()
+    let_go(&vm)
+    close_inbox(vm.loop.bell)
+    drop_share(&vm)
+    s = Spare(vm.heap, vm.chars, vm.stack, vm.frames)
+    vm.heap = []
+    vm.chars = []
+    vm.stack = []
+    vm.frames = []
+    js_thread_fresh_ints(&s.heap, len(s.heap))
+    js_thread_fresh(&s.chars, len(s.chars))
+    js_thread_fresh_ints(&s.stack, len(s.stack))
+    js_thread_fresh_ints(&s.frames, len(s.frames))
+    SPARES.update(fn(l) l.push(s))
+    return code
+
+fn end_things(thread: int):                      # what others know of an engine that is over
+    end_workers(thread)
+    fn mine(p: mut Ports) [int]:
+        out: [int] = []
+        for id, x in p.of:
+            if x.owner == thread:
+                out.push(id)
+        return out
+    for id in PORTS.update(mine):
+        close_port(id)
+    forget_waiters(thread)
+
+# What came from a worker.
+fn from_worker(vm: mut Vm, id: int, what: int, s: str):
+    if what == WK_EXIT:                          # what it had sent comes first
+        end_worker(id)
+        p = turn(&vm, ON_WORKER, [small(id), small(-1), UNDEF])
+        if p >> 48 == G_INT:
+            while turn(&vm, ON_PORT, [p]) == TRUE:
+                calm(&vm)
+        turn(&vm, ON_WORKER, [small(id), small(what), small(s.to_int(1))])
+        return
+    v = buffer_of(&vm, s) if s != "" else UNDEF
+    turn(&vm, ON_WORKER, [small(id), small(what), v])
+
+fn port_call(vm: mut Vm, op: int, at: int, n: int) int:
+    a0 = arg(vm, at, n, 0)
+    a1 = arg(vm, at, n, 1)
+    id = as_int(a0) if a0 >> 48 == G_INT else 0
+    match op:
+        S_PORTS:  # ports 0
+            r = port_pair(vm)
+            return array_v(&vm, [int_v(r.0), int_v(r.1)])
+        S_GROUP:  # group 1
+            s = to_text(&vm, a0)
+            return int_v(group_port(vm, s))
+        S_POST:  # post 6
+            # port, value, buffers, ports, their numbers, helper
+            bufs = items_of(vm, arg(vm, at, n, 2))
+            ports = items_of(vm, arg(vm, at, n, 3))
+            nums = items_of(vm, arg(vm, at, n, 4))
+            h = arg(vm, at, n, 5)
+            m = to_packed(&vm, a1, bufs, ports, nums, h)
+            if vm.throwing:
+                return UNDEF
+            to = inbox(vm)
+            for p in m.ports:
+                own_port(p, -1, to)
+            return bool_v(send_mail(id, m))
+        S_TAKE:  # take 2
+            # port, helper: [value], true when it is closed, or undefined
+            k, m = take_mail(id)
+            if k != 1:
+                return TRUE if k == 2 else UNDEF
+            to = inbox(vm)
+            for p in m.ports:
+                own_port(p, vm.engine, to)
+            v = from_packed(&vm, m.s, a1)
+            if vm.throwing:
+                return UNDEF
+            return array_v(&vm, [v])
+        S_ENDED:  # ended 1
+            # nothing is left in it, and nothing will come
+            return bool_v(PORTS.update(fn(p) id in p.of and p.of[id].peer == 0 and len(p.of[id].queue) == 0))
+        S_HEAR:  # hear 2
+            listen_port(id, a1 == TRUE)
+            return UNDEF
+        S_UNPORT:  # unport 1
+            close_port(id)
+            return UNDEF
+        S_WORKER:  # worker 1
+            return small(new_worker(vm, id))
+        S_STOP:  # stop 1
+            stop_worker(id)
+            return UNDEF
+        S_UP:  # up 2
+            # what a worker tells its parent itself
+            s = payload(&vm, arg(vm, at, n, 1), true) if a1 != UNDEF else ""
+            w = vm.loop.worker
+            for h in worker_at(w):
+                tell(h.up, Event(E_WORKER, w, id, s))
+            return UNDEF
+        S_FLAT:  # flat 2
+            # value, helper: its bytes
+            m = to_packed(&vm, a0, [], [], [], a1)
+            if vm.throwing:
+                return UNDEF
+            if len(m.blocks) > 0:
+                drop_mail(m)
+                type_error(&vm, "a SharedArrayBuffer can't be kept as bytes")
+                return UNDEF
+            return buffer_of(&vm, m.s)
+        S_UNFLAT:  # unflat 2
+            s = payload(&vm, a0, true)
+            return from_packed(&vm, s, a1)
+        S_VARS:  # vars 1
+            # an environment several threads have: its number, a list to begin with
+            l = texts(&vm, a0)
+            fn add(h: mut Hands) int:
+                m: {str: str} = {}
+                for i in 0..len(l) / 2:
+                    m[l[i * 2]] = l[i * 2 + 1]
+                h.ids += 1
+                h.vars[h.ids] = m
+                return h.ids
+            return small(HANDS.update(add))
+        S_VAR:  # var 3
+            # its number, name; and a value to set it, or null to remove it
+            k = to_text(&vm, a1)
+            x = arg(vm, at, n, 2)
+            if x == UNDEF:
+                r = HANDS.update(fn(h) [h.vars[id][k]] if k in h.vars[id] else [])
+                return str_v(&vm, r[0]) if len(r) > 0 else UNDEF
+            s = to_text(&vm, x)
+            gone = x == NULL
+            fn set_(h: mut Hands):
+                if gone:
+                    h.vars[id].remove(k)
+                else:
+                    h.vars[id][k] = s
+            HANDS.update(set_)
+            return UNDEF
+        S_VARNAMES:  # varnames 1
+            l = HANDS.update(fn(h) h.vars[id].keys())
+            out: [int] = []
+            for s in l:
+                out.push(str_v(&vm, s))
+            return array_v(&vm, out)
+        S_UNWAITASYNC:  # unwaitasync 1
+            return bool_v(forget_waiter(id))
+        _:
+            return UNDEF

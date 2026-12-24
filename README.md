@@ -51,9 +51,14 @@ project lists it), and monorepo `projects` aren't read yet.
 ```sh
 ternts serve              # React + TypeScript on http://localhost:5173
 ternts install            # node_modules in seconds: a clone of what your package manager made in another checkout
+ternts run dev            # a package.json script, a file or an installed tool on ternts' own engine (experimental)
 ```
 
-One binary, no Node process. It has Fast Refresh, CSS, CSS modules, SCSS, npm packages, workers,
+`ternts run` starts no Node: the program, and every `node` it starts, runs on the JavaScript engine in `engine/`, with
+Node's modules, native add-ons, workers and TypeScript files. Short tools take a third to half of Node's CPU time, and
+servers a quarter of its memory; code that computes for a long time is still slower than in Node. macOS and Linux.
+
+The dev server is one binary, no Node process. It has Fast Refresh, CSS, CSS modules, SCSS, npm packages, workers,
 `import()`, `import.meta.glob`, `.env` files and tsconfig `paths`. What's behind `import()` is read
 after the server is up, first what a page asks for. Importing a few names from a big
 package's index (an icon library, `date-fns`) loads the files that define them, not all of it, when

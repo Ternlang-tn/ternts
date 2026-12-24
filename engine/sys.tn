@@ -1,0 +1,613 @@
+# What loop.js and net.js ask of the system. gen.py numbers the S_ arms below from their comments, as it does for
+# lib.tn; JavaScript has them as the methods of one object, $.sys().
+import compress
+import crypto
+import fs
+import net
+import os
+import task
+import time
+import tls
+
+extern "unix.h":
+    fn c_write(fd: int, s: str, n: int) int = "write"
+    fn c_getppid() int = "getppid"
+    fn c_getuid() int = "getuid"
+    fn c_getgid() int = "getgid"
+    fn c_isatty(fd: int) int = "isatty"
+
+extern "unix.h":
+    fn c_kill(pid: int, sig: int) int = "kill"
+
+extern "unix.h":
+    struct Span = "struct js_span":
+        tv_sec, tv_usec: int
+    struct Usage = "struct rusage":
+        ru_utime, ru_stime: Span
+        ru_maxrss: int
+    fn c_getrusage(who: int, u: mut Usage) int = "getrusage"
+
+fn sys_object(vm: mut Vm, ports: bool) int:       # ports: what threads.js alone uses (threads.tn)
+    o = new_object(&vm)
+    names = SYS.split(",")
+    for i in S_PORTS if ports else 0..len(names) if ports else S_PORTS:
+        w = names[i].split(" ")
+        f = new_native(&vm, N_SYSCALL, w[0], w[1].to_int(0))
+        put_raw(&vm, addr(f) + O_EXTRA, i)
+        define_s(&vm, o, w[0], f)
+    return o
+
+# What is to be sent, as bytes: text is UTF-8 unless `one` says a byte is a character.
+fn payload(vm: mut Vm, v: int, one: bool) str:
+    if is_obj(v) and class_of(vm, v) == C_BYTES:
+        p = vm.heap[addr(v) + O_DATA]
+        return vm.chars[p..p + vm.heap[addr(v) + O_EXTRA] * elem_size(elem_kind(vm, addr(v)))].to_str()
+    if not is_str(v):
+        return to_text(&vm, v)
+    p = flat(&vm, v)
+    if vm.heap[p] == S_ONE:
+        a = vm.heap[p + 2]
+        n = vm.heap[p + 1]
+        plain = 0
+        if not one:
+            for i in a..a + n:
+                plain = plain | int(vm.chars[i])
+        if plain < 128:
+            return vm.chars[a..a + n].to_str()
+    elif one:
+        out = ""
+        for i in 0..vm.heap[p + 1]:
+            out += chr(unit(vm, p, i) & 255)
+        return out
+    return text(&vm, v)
+
+# A job on a pool thread; `id` is told of its end.
+fn job(vm: mut Vm, id: int, bytes: bool, f: fn() (int, str)):
+    to = inbox(vm)
+    task.spawn(fn() do_job(to, id, bytes, f))
+
+fn do_job(to: Inbox, id: int, bytes: bool, f: fn() (int, str)) int:
+    r = task.blocking(f)
+    tell(to, Event(E_BYTES if bytes else E_DONE, id, r.0, r.1))
+    return 0
+
+const F_WRITE = 3                    # (posix.h's numbers)
+const F_WRITEFILE = 31
+const J_READ = 0                     # work on files: see fs in net.js
+const J_WRITE = 1
+const J_APPEND = 2
+const J_STAT = 3
+const J_LIST = 4
+const J_PART = 5
+const J_REAL = 6
+const J_ZIP = 7
+const J_UNZIP = 8
+const J_PBKDF = 9
+
+fn file_job(what: int, a: str, b: str, x: int, y: int) (int, str):
+    match what:
+        J_READ:
+            k = path_kind(a)
+            if k != 1:
+                return 0 - k - 1, ""
+            s = fs.read(a)
+            return len(s), s
+        J_WRITE:
+            return 1 if fs.write(a, b) else 0, ""
+        J_APPEND:
+            return 1 if fs.append(a, b) else 0, ""
+        J_STAT:
+            i = fs.stat(a)
+            return 0 if not i.exists else 2 if i.is_dir else 1, f"{i.size} {i.modified * 1000.0}"
+        J_LIST:
+            return path_kind(a), "\0".join(fs.list(a))
+        J_PART:
+            f = fs.open(a)
+            if not f.ok():
+                return -1, ""
+            s = f.read_at(x, y)
+            f.close()
+            return len(s), s
+        J_REAL:
+            r = fs.realpath(a)
+            return 1 if r != "" else 0, r
+        J_ZIP:
+            return 1, zipped(a, b, x)
+        J_UNZIP:
+            r = unzipped(a, b, x)
+            return r.0, r.1
+        _:
+            if a.starts_with("256:"):
+                return 1, crypto.pbkdf2_sha256(b, a[4..], x, y)
+            return 0, ""
+
+fn zipped(kind: str, s: str, level: int) str:
+    n = 6 if level < 0 else level
+    return compress.gzip(s, n) if kind == "gzip" else compress.zlib(s, n) if kind == "zlib" else compress.zstd(s, 3) if kind == "zstd" else compress.deflate(s, n)
+
+fn unzipped(kind: str, s: str, most: int) (int, str):
+    k = kind
+    if k == "any":
+        k = "gzip" if len(s) > 1 and s.byte(0) == 31 and s.byte(1) == 139 else "zlib"
+    r = compress.gunzip_max(s, most) if k == "gzip" else compress.unzlib_max(s, most) if k == "zlib" else compress.unzstd_max(s, most) if k == "zstd" else compress.inflate_max(s, most)
+    match r:
+        Ok(x):
+            return 1, x
+        Err(why):
+            return 0, why
+
+fn watch_signals(to: Inbox, fd: int) int:
+    c = net.Conn(fd)
+    while true:
+        s = c.read(64)
+        for i in 0..len(s):
+            tell(to, Event(E_SIGNAL, s.byte(i), 0, ""))
+        if s == "":
+            return 0
+    return 0
+
+fn texts(vm: mut Vm, v: int) [str]:
+    out: [str] = []
+    for x in list_like(&vm, v):
+        out.push(to_text(&vm, x))
+    return out
+
+fn place_v(vm: mut Vm, a: Place) int:
+    h = str_v(&vm, a.host)
+    return array_v(&vm, [h, small(a.port), small(a.family)])
+
+fn syscall(vm: mut Vm, op: int, at: int, n: int) int:
+    a0 = arg(vm, at, n, 0)
+    a1 = arg(vm, at, n, 1)
+    a2 = arg(vm, at, n, 2)
+    id = as_int(a0) if a0 >> 48 == G_INT else 0
+    match op:
+        # ------------------------------------------------ the loop
+        S_KEEP:  # keep 3
+            vm.loop.keep = len(vm.keep)
+            for v in [a0, a1, a2]:
+                vm.keep.push(v)
+            return UNDEF
+        S_TICK:  # nextTick 1
+            add_tick(&vm, at, n)
+            return UNDEF
+        S_ID:  # id 0
+            return small(new_id(&vm))
+        S_COLLECT:  # collect 0
+            vm.limit = FIRST                     # (soon: not while this call's caller holds anything)
+            return UNDEF
+        S_WATCH:  # watch 1
+            if vm.engine != 0:                   # (signals are the main thread's)
+                return FALSE
+            fd = js_watch(id)
+            if fd >= 0 and not vm.loop.watching:
+                vm.loop.watching = true
+                to = inbox(vm)
+                task.spawn(fn() watch_signals(to, fd))
+            return bool_v(fd >= 0)
+        S_UNWATCH:  # unwatch 1
+            if vm.engine == 0:
+                js_unwatch(id)
+            return UNDEF
+        S_KILL:  # kill 2
+            return small(c_kill(id, as_int(a1)))
+        S_DIE:  # die 1
+            os.flush()                           # of a signal, as if it had never been caught
+            js_unwatch(id)
+            c_kill(os.getpid(), id)
+            task.sleep(1000)
+            os.exit(128 + id)
+            return UNDEF
+        S_ADOPT:  # adopt 2
+            add_sock(&vm, id, as_int(a1))        # a descriptor that was there already, to read from
+            return UNDEF
+        S_PUT:  # put 2
+            s = payload(&vm, a1, false)          # (in order with what print has buffered)
+            if vm.engine != 0 and id > 0 and id < 3:
+                worker_out(vm, id == 2, s)
+                return TRUE
+            os.flush()
+            i = 0
+            while i < len(s):
+                k = c_write(id, s if i == 0 else s[i..], len(s) - i)
+                if k < 0:                        # (a full pipe that is set not to wait, or one nobody reads)
+                    return bool_v(net.write(net.Conn(id), s[i..]))
+                i += k
+            return TRUE
+        S_QUIT:  # quit 1
+            keep_code(&vm)
+            exit_engine(&vm, as_int(a0) if a0 >> 48 == G_INT else 1)
+            return UNDEF
+        S_SELF:  # self 0
+            return array_v(&vm, [int_v(os.getpid()), int_v(c_getppid()), int_v(c_getuid()), int_v(c_getgid()), bool_v(c_isatty(0) != 0), bool_v(c_isatty(1) != 0), bool_v(c_isatty(2) != 0)])
+        S_USAGE:  # usage 0
+            u = Usage(Span(0, 0), Span(0, 0), 0)
+            c_getrusage(0, &u)
+            return array_v(&vm, [int_v(u.ru_utime.tv_sec * 1000000 + u.ru_utime.tv_usec), int_v(u.ru_stime.tv_sec * 1000000 + u.ru_stime.tv_usec), int_v(u.ru_maxrss if mac() else u.ru_maxrss * 1024)])
+        S_CHDIR:  # chdir 1
+            d = to_text(&vm, a0)
+            return bool_v(os.chdir(d))
+        # ------------------------------------------------ sockets
+        S_LISTEN:  # listen 5
+            a = Place(to_text(&vm, a1), as_int(a2), iarg(&vm, at, n, 3, 4))
+            why = listen_at(&vm, id, a, iarg(&vm, at, n, 4, 511))
+            return str_v(&vm, why)
+        S_UNLISTEN:  # unlisten 1
+            stop_listening(&vm, id)
+            return UNDEF
+        S_CONNECT:  # connect 4
+            h = to_text(&vm, a1)
+            p = to_text(&vm, arg(vm, at, n, 3))
+            port = as_int(a2)
+            to = inbox(vm)
+            task.spawn(fn() connect_to(to, id, h, port, p))
+            return UNDEF
+        S_READ:  # read 1
+            ask_read(&vm, id)
+            return UNDEF
+        S_SEND:  # send 3
+            s = payload(&vm, a1, a2 == TRUE)
+            return int_v(send(&vm, id, s))
+        S_SHUT:  # shut 1
+            if id in vm.loop.socks:
+                vm.loop.socks[id].shut = true
+                end_writing(&vm, id)
+            return UNDEF
+        S_CLOSE:  # close 2
+            close_sock(&vm, id, a1 == TRUE)
+            return UNDEF
+        S_NAMES:  # names 1
+            fd = vm.loop.socks[id].c.fd if id in vm.loop.socks else -1
+            l = place_v(&vm, name_of(fd, false))
+            r = place_v(&vm, name_of(fd, true))
+            return array_v(&vm, [l, r])
+        S_GONE:  # gone 1
+            return bool_v(id in vm.loop.socks and js_gone(vm.loop.socks[id].c.fd) != 0)
+        S_NODELAY:  # nodelay 2
+            return bool_v(id in vm.loop.socks and option(vm.loop.socks[id].c.fd, 6, 1, [1 if a1 == TRUE else 0]))
+        S_KEEPALIVE:  # keepalive 3
+            if not (id in vm.loop.socks):
+                return FALSE
+            fd = vm.loop.socks[id].c.fd
+            if a1 == TRUE and as_int(a2) > 0:    # after how many quiet seconds
+                option(fd, 6, 16 if mac() else 4, [as_int(a2)])
+            return bool_v(option(fd, 0xFFFF if mac() else 1, 8 if mac() else 9, [1 if a1 == TRUE else 0]))
+        S_IP:  # ip 1
+            s = to_text(&vm, a0)
+            b = ip_bytes(s)
+            return small(4 if len(b) == 4 else 6 if len(b) == 16 else 0)
+        S_TLS:  # tls 4
+            h = to_text(&vm, a1)
+            ca = to_text(&vm, arg(vm, at, n, 3))
+            if id in vm.loop.socks:
+                secure(&vm, id, h, a2 == TRUE, ca, 0)
+            return UNDEF
+        S_TLSCTX:  # tlsctx 2
+            c = to_text(&vm, a0)
+            k = to_text(&vm, a1)
+            return int_v(tls_context(c, k))
+        S_TLSACCEPT:  # tlsaccept 2
+            if id in vm.loop.socks:
+                secure(&vm, id, "", false, "", int(num_of(a1)))
+            return UNDEF
+        S_TLSINFO:  # tlsinfo 1
+            if not (id in vm.loop.socks):
+                return UNDEF
+            v = str_v(&vm, tls.version(vm.loop.socks[id].c))
+            p = str_v(&vm, tls.alpn(vm.loop.socks[id].c))
+            return array_v(&vm, [v, p])
+        # ------------------------------------------------ HTTP
+        S_HTTP:  # http 3
+            if id in vm.loop.socks:              # 1: requests come from now on, 2: responses
+                vm.loop.socks[id].p = new_parser(as_int(a1))
+                if a2 >> 48 == G_INT:
+                    vm.loop.socks[id].p.most = as_int(a2)
+                read_more(&vm, id)
+            return UNDEF
+        S_GO:  # go 2
+            if id in vm.loop.socks:              # the message was answered, or its request was sent
+                vm.loop.socks[id].p.bare = as_int(a1) if a1 >> 48 == G_INT else 0
+                if vm.loop.socks[id].p.state == P_HELD:
+                    vm.loop.socks[id].p.state = P_HEAD
+                if len(vm.loop.socks[id].p.buf) > vm.loop.socks[id].p.at:
+                    vm.loop.going.push(id)
+                else:
+                    read_more(&vm, id)
+            return UNDEF
+        S_PAUSE:  # pause 2
+            if id in vm.loop.socks:
+                vm.loop.socks[id].p.paused = a1 == TRUE
+                if a1 != TRUE and len(vm.loop.socks[id].p.buf) > vm.loop.socks[id].p.at:
+                    vm.loop.going.push(id)
+                read_more(&vm, id)
+            return UNDEF
+        S_REST:  # rest 1
+            if not (id in vm.loop.socks):
+                return buffer_of(&vm, "")
+            r = vm.loop.socks[id].p.buf[vm.loop.socks[id].p.at..]
+            asked = vm.loop.socks[id].p.asked
+            vm.loop.socks[id].p = new_parser(0)  # (from now on it's a socket like others)
+            b = buffer_of(&vm, r)
+            return array_v(&vm, [b, bool_v(asked)])
+        S_FIELDPUT:  # putField 3
+            return small(put_header(&vm, a0, a1, a2))
+        S_LIST:  # list 2
+            return list_headers(&vm, a0, a1)
+        S_HEAD:  # head 4
+            first = to_text(&vm, a0)             # the first line, [name, value, ...], with a date?, more lines
+            more = to_text(&vm, arg(vm, at, n, 3))
+            h = head_text(&vm, first, a1, a2 == TRUE, more)
+            return latin(&vm, h) if not vm.throwing else UNDEF
+        S_REPLY:  # reply 4
+            one = not is_str(a2) or arg(vm, at, n, 3) == TRUE
+            h = payload(&vm, a1, one)            # the head and a body (as text: UTF-8) in one piece
+            s = payload(&vm, a2, arg(vm, at, n, 3) == TRUE)
+            return int_v(send(&vm, id, h + s))
+        S_PARTS:  # parts 3
+            out = ""                             # texts (as UTF-8; the first perhaps byte by byte) and Buffers in one piece
+            l = list_like(&vm, a1)
+            for i in 0..len(l):
+                x = payload(&vm, l[i], i == 0 and a2 == TRUE)
+                out += x
+            return int_v(send(&vm, id, out))
+        S_RAW:  # raw 1
+            return raw_lines(&vm, a0)
+        S_FIELD:  # field 2
+            return small(check_field(&vm, a0, a1))
+        S_UNPACKER:  # unpacker 1
+            vm.loop.ids += 1
+            vm.loop.unpackers[vm.loop.ids] = new_unpacker(as_int(a0))
+            return int_v(vm.loop.ids)
+        S_UNPACK:  # unpack 2
+            if a1 != UNDEF:
+                more_input(&vm.loop.unpackers[id], payload(&vm, a1, true))
+            if vm.loop.unpackers[id].state == U_OVER:
+                return TRUE
+            start = unpack_piece(&vm.loop.unpackers[id])
+            why = vm.loop.unpackers[id].error
+            if why != "":
+                return str_v(&vm, why)
+            s = vm.loop.unpackers[id].out[start..vm.loop.unpackers[id].n].to_str()
+            return bytes_of(&vm, s) if s != "" else NULL
+        S_UNPACKED:  # unpacked 1
+            return bool_v(id in vm.loop.unpackers and all_came(vm.loop.unpackers[id]))
+        S_UNPACKEND:  # unpackEnd 1
+            vm.loop.unpackers.remove(id)
+            return UNDEF
+        S_ADDRESS:  # address 1
+            return plain_url(&vm, a0)
+        S_SINCE:  # since 1
+            return int_v(vm.loop.socks[id].p.since if id in vm.loop.socks else 0)
+        S_UTF8LEN:  # size 1
+            return int_v(utf8_size(&vm, a0))
+        # ------------------------------------------------ jobs
+        S_LOOKUP:  # lookup 2
+            h = to_text(&vm, a1)
+            job(&vm, id, false, fn() (0, look_up(h)))
+            return UNDEF
+        S_DNS:  # dns 3
+            h = to_text(&vm, a1)
+            t = as_int(a2)
+            to = inbox(vm)
+            task.spawn(fn() ask_dns(to, id, h, t))
+            return UNDEF
+        S_FILE:  # file 6
+            a = to_text(&vm, a2)
+            b = payload(&vm, arg(vm, at, n, 3), false)
+            x = iarg(&vm, at, n, 4, 0)
+            y = iarg(&vm, at, n, 5, 0)
+            what = as_int(a1)
+            job(&vm, id, what == J_READ or what >= J_PART and what != J_REAL, fn() file_job(what, a, b, x, y))
+            return UNDEF
+        # ------------------------------------------------ files, processes, datagrams (posix.tn)
+        S_UNSETENV:  # unsetenv 1
+            os.setenv(to_text(&vm, a0), "")
+            return UNDEF
+        S_ENV:  # env 0
+            l: [int] = []
+            while js_env_at(len(l)) != "":
+                l.push(str_v(&vm, js_env_at(len(l))))
+            return array_v(&vm, l)
+        S_EXE:  # exe 0
+            return str_v(&vm, os.executable())
+        S_FS:  # fs 7
+            what = iarg(&vm, at, n, 0, 0)
+            a = to_text(&vm, a1)
+            b = payload(&vm, a2, false)
+            x = iarg(&vm, at, n, 3, 0)
+            y = iarg(&vm, at, n, 4, 0)
+            z = iarg(&vm, at, n, 5, 0)
+            if what == F_WRITE and x >= 0 and x < 3 or a.starts_with("/dev/") or what == F_WRITEFILE and x >= 0 and x < 3:
+                os.flush()                       # (in order with what print has buffered)
+            raw = arg(vm, at, n, 6) != TRUE
+            r = fs_call(what, a, b, x, y, z)
+            data = str_v(&vm, r.1) if r.0 < 0 or not raw else buffer_of(&vm, r.1)
+            return array_v(&vm, [int_v(r.0), data])
+        S_READFD:  # readfd 3
+            return by_hand(&vm, false, id, a1, iarg(&vm, at, n, 2, -1))
+        S_WRITEFD:  # writefd 3
+            return by_hand(&vm, true, id, a1, iarg(&vm, at, n, 2, -1))
+        S_FSA:  # fsa 8
+            what = iarg(&vm, at, n, 1, 0)
+            a = to_text(&vm, a2)
+            b = payload(&vm, arg(vm, at, n, 3), false)
+            x = iarg(&vm, at, n, 4, 0)
+            y = iarg(&vm, at, n, 5, 0)
+            z = iarg(&vm, at, n, 6, 0)
+            if what == F_WRITE and x >= 0 and x < 3 or a.starts_with("/dev/") or what == F_WRITEFILE and x >= 0 and x < 3:
+                os.flush()
+            raw = arg(vm, at, n, 7) != TRUE
+            job(&vm, id, raw, fn() fs_call(what, a, b, x, y, z))
+            return UNDEF
+        S_WAITER:  # waiter 0
+            return int_v(js_waiter())
+        S_WAITFD:  # waitfd 2
+            return int_v(js_wait_fd(id, iarg(&vm, at, n, 1, -1)))
+        S_WAITPROC:  # waitproc 2
+            return int_v(js_wait_proc(id, iarg(&vm, at, n, 1, -1)))
+        S_WAITPATH:  # waitpath 2
+            return int_v(js_wait_path(id, to_text(&vm, a1)))
+        S_AWAIT:  # await 2
+            w = iarg(&vm, at, n, 1, -1)
+            to = inbox(vm)
+            task.spawn(fn() await_fd(to, id, w))
+            return UNDEF
+        S_WAKE:  # wake 1
+            js_wake(id)
+            return UNDEF
+        S_DRAIN:  # drain 1
+            js_drain(id)
+            return str_v(&vm, taken())
+        S_UNWAIT:  # unwait 1
+            js_waiter_close(id)
+            net.close(net.Conn(id))              # (the runtime forgets it, too: the number will be used again)
+            return UNDEF
+        S_SPAWN:  # spawn 6
+            file = to_text(&vm, a0)
+            args = texts(&vm, a1)
+            vars = texts(&vm, a2)
+            dir = to_text(&vm, arg(vm, at, n, 3))
+            ways = to_text(&vm, arg(vm, at, n, 4))
+            detached = arg(vm, at, n, 5) == TRUE
+            return spawned(&vm, file, args, vars, dir, ways, detached)
+        S_REAP:  # reap 1
+            return small(js_reap(id, 0))
+        S_RUN:  # run 11
+            file = to_text(&vm, a0)
+            args = texts(&vm, a1)
+            vars = texts(&vm, a2)
+            dir = to_text(&vm, arg(vm, at, n, 3))
+            ways = to_text(&vm, arg(vm, at, n, 4))
+            given = arg(vm, at, n, 6)
+            input = payload(&vm, given, false) if given != UNDEF else ""
+            detached = arg(vm, at, n, 5) == TRUE
+            timeout = iarg(&vm, at, n, 7, 0)
+            most = iarg(&vm, at, n, 8, -1)
+            sig = iarg(&vm, at, n, 9, 15)
+            return ran(&vm, file, args, vars, dir, ways, detached, input, given != UNDEF, timeout, most, sig)
+        S_UDP:  # udp 1
+            r = js_udp(six() if a0 == TRUE else 2)
+            return int_v(r) if r >= 0 else str_v(&vm, errno_name(0 - r))
+        S_UDPBIND:  # udpbind 6
+            p = packed(Place(to_text(&vm, a1), iarg(&vm, at, n, 2, 0), iarg(&vm, at, n, 3, 4)))
+            flags = iarg(&vm, at, n, 4, 0)
+            r = js_udp_bind(id, p, len(p), flags & 1, flags >> 1 & 1, flags >> 2 & 1)
+            return UNDEF if r == 0 else str_v(&vm, errno_name(0 - r))
+        S_UDPCONNECT:  # udpconnect 4
+            p = packed(Place(to_text(&vm, a1), iarg(&vm, at, n, 2, 0), iarg(&vm, at, n, 3, 4))) if a1 != UNDEF else ""
+            r = js_udp_connect(id, p, len(p))
+            return UNDEF if r == 0 else str_v(&vm, errno_name(0 - r))
+        S_UDPSEND:  # udpsend 5
+            data = payload(&vm, a1, false)
+            p = packed(Place(to_text(&vm, a2), iarg(&vm, at, n, 3, 0), iarg(&vm, at, n, 4, 4))) if a2 != UNDEF else ""
+            r = js_udp_send(id, data, len(data), p, len(p))
+            return int_v(r) if r >= 0 else str_v(&vm, errno_name(0 - r))
+        S_UDPRECV:  # udprecv 1
+            return udp_read(&vm, id)
+        S_UDPOPT:  # udpopt 6
+            g = to_text(&vm, arg(vm, at, n, 4))
+            f = to_text(&vm, arg(vm, at, n, 5))
+            r = js_udp_opt(id, 1 if a1 == TRUE else 0, iarg(&vm, at, n, 2, 0), iarg(&vm, at, n, 3, 0), g, f)
+            return int_v(r) if r >= 0 else str_v(&vm, errno_name(0 - r))
+        S_FDNAME:  # fdname 2
+            return place_v(&vm, name_of(id, a1 == TRUE))
+        _:
+            return port_call(&vm, op, at, n)
+    return UNDEF
+
+fn utf8_size(vm: mut Vm, v: int) int:
+    if not is_str(v):
+        return vm.heap[addr(v) + O_EXTRA] if is_obj(v) and class_of(vm, v) == C_BYTES else 0
+    p = flat(&vm, v)
+    n = vm.heap[p + 1]
+    out = 0
+    if vm.heap[p] == S_ONE:
+        a = vm.heap[p + 2]
+        for i in a..a + n:
+            out += 1 + (int(vm.chars[i]) >> 7)
+        return out
+    return len(text(&vm, v))
+
+# A server's certificate and key: a file, or PEM text, which is put into files only its owner can read while they're
+# being loaded.
+fn tls_context(cert: str, key: str) int:
+    if fs.exists(cert) and fs.exists(key):
+        return tls.server(cert, key).ctx
+    d = fs.temp_dir("js-tls")
+    fs.chmod(d, 448)
+    fs.write(d + "/c", cert)
+    fs.write(d + "/k", key)
+    s = tls.server(d + "/c", d + "/k")
+    fs.remove_all(d)
+    return s.ctx
+
+# One question to the name servers: each answer on a line, as text.
+fn ask_dns(to: Inbox, id: int, name: str, kind: int) int:
+    b = net.dns_query(name, kind, 5000)
+    if len(b) < 12:
+        tell(to, Event(E_DONE, id, -1, ""))
+        return 0
+    code = b.byte(3) % 16
+    o = 12
+    for i in 0..b.byte(4) * 256 + b.byte(5):
+        o = dns_name(b, o).1 + 4
+    out = ""
+    for i in 0..b.byte(6) * 256 + b.byte(7):
+        if o < 12 or o >= len(b):
+            break
+        o = dns_name(b, o).1
+        if o < 0 or o + 10 > len(b):
+            break
+        t = b.byte(o) * 256 + b.byte(o + 1)
+        size = b.byte(o + 8) * 256 + b.byte(o + 9)
+        o += 10
+        if o + size > len(b):
+            break
+        if t == kind:
+            out += ("\n" if out != "" else "") + dns_text(b, o, size, t)
+        o += size
+    tell(to, Event(E_DONE, id, code, out))
+    return 0
+
+fn dns_text(b: str, o: int, size: int, t: int) str:
+    match t:
+        1:
+            return f"{b.byte(o)}.{b.byte(o + 1)}.{b.byte(o + 2)}.{b.byte(o + 3)}"
+        28:
+            return ip6_text(b[o..o + 16])
+        15:
+            return str(b.byte(o) * 256 + b.byte(o + 1)) + " " + dns_name(b, o + 2).0
+        33:
+            return f"{b.byte(o) * 256 + b.byte(o + 1)} {b.byte(o + 2) * 256 + b.byte(o + 3)} {b.byte(o + 4) * 256 + b.byte(o + 5)} {dns_name(b, o + 6).0}"
+        16:
+            out = ""
+            i = o
+            while i < o + size:
+                out += b[i + 1..min(i + 1 + b.byte(i), o + size)] + "\t"
+                i += 1 + b.byte(i)
+            return out
+        _:
+            return dns_name(b, o).0
+
+fn dns_name(b: str, o0: int) (str, int):         # and where it ends; it may go on elsewhere
+    out = ""
+    o = o0
+    end = -1
+    for hops in 0..200:
+        if o < 0 or o >= len(b):
+            return "", -1
+        c = b.byte(o)
+        if c == 0:
+            return out, o + 1 if end < 0 else end
+        if c >= 192:
+            if o + 1 >= len(b):
+                return "", -1
+            if end < 0:
+                end = o + 2
+            o = (c - 192) * 256 + b.byte(o + 1)
+            continue
+        if o + 1 + c > len(b):
+            return "", -1
+        out += ("." if out != "" else "") + b[o + 1..o + 1 + c]
+        o += 1 + c
+    return "", -1

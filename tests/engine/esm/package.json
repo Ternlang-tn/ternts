@@ -1,0 +1,1 @@
+{ "name": "esm-test", "type": "module", "imports": { "#util": "./lib/util.js" } }

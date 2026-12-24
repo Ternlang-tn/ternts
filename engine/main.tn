@@ -32,6 +32,7 @@ fn base_vm(raw: bool) Vm:
     vm.a_input = atom(&vm, "input")
     vm.a_groups = atom(&vm, "groups")
     vm.a_tojson = atom(&vm, "toJSON")
+    vm.a_exec = atom(&vm, "exec")
     vm.p_object = proto(&vm, NULL, C_OBJECT)
     o = vm.p_object
     vm.p_function = proto(&vm, o, C_OBJECT)
@@ -55,8 +56,8 @@ fn base_vm(raw: bool) Vm:
     vm.global = proto(&vm, o, C_OBJECT)
     m = new_map(&vm, o, C_MAP)
     vm.empty_table = vm.heap[addr(m) + O_DATA]
-    names = ["Object", "Function", "Array", "String", "Number", "Boolean", "Symbol", "Error", "RegExp", "Map", "Set", "BigInt"]
-    protos = [vm.p_object, vm.p_function, vm.p_array, vm.p_string, vm.p_number, vm.p_boolean, vm.p_symbol, vm.p_error, vm.p_regexp, vm.p_map, vm.p_set, vm.p_bigint]
+    names = ["Object", "Function", "Array", "String", "Number", "Boolean", "Symbol", "Error", "RegExp", "Map", "Set", "BigInt", "Promise"]
+    protos = [vm.p_object, vm.p_function, vm.p_array, vm.p_string, vm.p_number, vm.p_boolean, vm.p_symbol, vm.p_error, vm.p_regexp, vm.p_map, vm.p_set, vm.p_bigint, vm.p_promise]
     dollar = proto(&vm, o, C_OBJECT)
     places: {str: int} = {"$": dollar, "": vm.global}
     for w in ["Math", "JSON", "Reflect"]:
@@ -112,6 +113,10 @@ fn base_vm(raw: bool) Vm:
                 vm.sym_tag = addr(s)
             "asyncIterator":
                 vm.sym_async = addr(s)
+            "species":
+                vm.sym_species = addr(s)
+            "replace":
+                vm.sym_replace = addr(s)
             _:
                 pass
     more = {"p_function": vm.p_function, "p_symbol": vm.p_symbol, "p_regexp": vm.p_regexp, "p_map": vm.p_map, "p_set": vm.p_set, "p_weakmap": vm.p_weakmap, "p_weakset": vm.p_weakset, "p_promise": vm.p_promise, "p_gen": vm.p_gen, "p_iter": vm.p_iter, "p_bytes": vm.p_bytes, "p_bigint": vm.p_bigint, "global": vm.global}
@@ -147,8 +152,7 @@ fn drain(vm: mut Vm) bool:                       # promise callbacks, then timer
             f = vm.jobs[i]
             x = vm.jobs[i + 1]
             i += 2
-            vm.clean = true
-            call_fn(&vm, f, UNDEF, [x])
+            run_job(&vm, f, x)
             d = vm.dollar
             if vm.throwing:
                 return false
@@ -158,6 +162,21 @@ fn drain(vm: mut Vm) bool:                       # promise callbacks, then timer
                 tidy(&vm, 0)
                 d = vm.dollar
         vm.jobs = []
+        if vm.addon.on:                          # what add-ons' threads left; or wait for that, until a timer is due
+            if addon_drain(&vm):
+                if vm.throwing:
+                    return false
+                d = vm.dollar
+                continue
+            if addon_pending(vm):
+                k = atom(&vm, "due")
+                f = get(&vm, d, k)
+                ms = as_int(call_fn(&vm, f, d, []))
+                if ms != 0:
+                    addon_wait(ms)
+                    d = vm.dollar
+                    continue
+            d = vm.dollar
         k = atom(&vm, "tick")
         f = get(&vm, d, k)
         vm.clean = true
@@ -174,7 +193,9 @@ fn each_file():
     a = os.args()
     t0 = time.now()
     vm = base_vm(false)
+    vm.addon.never = true                        # (files are undone, and run on copies)
     vm.poison = os.env("JS_POISON", "") != ""
+    jit_mode(&vm)
     o = vm.p_object
     v = new_of(&vm, o, C_OBJECT)
     d = vm.dollar
@@ -259,6 +280,9 @@ fn main():
     if len(os.args()) < 2:
         print("usage: js FILE.js")
         os.exit(2)
+    if os.args()[1] == "--node":                 # js --node DIR EXE ...: as `EXE ...` where EXE is `node`, with code kept in DIR
+        node_main(os.args()[4..], os.args()[3], os.args()[2])
+        return
     raw = os.args()[1] == "--raw"
     if os.args()[1] == "--each":
         each_file()
@@ -272,56 +296,35 @@ fn main():
             os.eprint("js: not an image")
             os.exit(3)
         run_file(&got[0], os.args()[3])
+        addon_exit(&got[0])
         return
     if os.args()[1] == "--save":                 # js --save IMAGE FILE.js: runs it, and keeps what is there then
         vm = base_vm(false)
+        vm.addon.never = true
         run_file(&vm, os.args()[3])
         collect(&vm)
-        if not save_image(vm, os.args()[2]):
+        if not save_image(&vm, os.args()[2]):
             os.eprint("js: can't write the image")
             os.exit(3)
         return
-    vm = base_vm(raw)
+    if os.args()[1] == "--prepare":              # js --prepare LIST FILE: the code a run asked to keep (code.tn)
+        os.exit(prepare_main(os.args()[2], os.args()[3]))
+    keeps = os.args()[1] == "--code"             # js --code DIR FILE.js: with code kept there between runs
+    file = os.args()[3] if keeps else os.args()[1]
+    vm = engine_for(os.args()[2], project_root(), file) if keeps else base_vm(raw)
+    if not raw:
+        run_program(&vm, file, os.args()[2] if keeps else "")
+        return
     vm.poison = os.env("JS_POISON", "") != ""
+    jit_mode(&vm)
     if vm.poison:
         vm.limit = FIRST
-    if raw:
-        f = load_module(&vm, os.args()[2], fs.read(os.args()[2]))
-        d = vm.dollar
-        if not vm.throwing:
-            call_fn(&vm, f, UNDEF, [d])
-        if len(os.args()) > 3:
-            n = len(vm.code)
-            dump(&vm, 0, n)
-        if vm.throwing:
-            report(&vm)
-        return
+    f = load_module(&vm, os.args()[2], fs.read(os.args()[2]))
+    d = vm.dollar
+    if not vm.throwing:
+        call_fn(&vm, f, UNDEF, [d])
+    if len(os.args()) > 3:
+        n = len(vm.code)
+        dump(&vm, 0, n)
     if vm.throwing:
         report(&vm)
-        os.exit(1)
-    d = vm.dollar
-    k = atom(&vm, "run")
-    f = get(&vm, d, k)
-    p = str_v(&vm, os.args()[1])
-    vm.clean = true                              # (nothing here holds an address meanwhile)
-    call_fn(&vm, f, d, [p])
-    ok = not vm.throwing
-    if ok:
-        ok = drain(&vm)
-    if not ok:
-        report(&vm)
-        os.flush()
-        os.exit(1)
-    d = vm.dollar
-    k = atom(&vm, "waiting")
-    f = get(&vm, d, k)
-    os.flush()
-    late = call_fn(&vm, f, d, [])
-    if vm.throwing:                              # a promise nobody caught
-        report(&vm)
-        os.exit(1)
-    if vm.poison:
-        os.eprint(f"collected {vm.collected} times")
-    if late == TRUE:           # as Node: `await` of something that never comes
-        os.eprint("Warning: the main module's top-level await never finished")
-        os.exit(13)

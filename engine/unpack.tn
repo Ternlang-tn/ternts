@@ -1,0 +1,1154 @@
+# Gzip, zlib, deflate and brotli taken apart as they arrive: each piece of input gives what can be had from it, so an
+# event stream behind a compressing server comes through line by line. (Whole buffers go to std's compress.)
+#
+# A step (a header, a symbol with its extra bits) that finds its input too short puts back what it had read, and is
+# done again from its beginning when there is more.
+import compress
+import crypto
+
+const Z_RAW = 0                      # kinds
+const Z_ZLIB = 1
+const Z_GZIP = 2
+const Z_ANY = 3                      # gzip or zlib, by the first byte
+const Z_BROTLI = 4
+
+const U_HEAD = 0                     # states
+const U_BLOCK = 1
+const U_STORED = 2
+const U_CODES = 3
+const U_COPY = 4
+const U_SUM = 5
+const U_AFTER = 6                    # between gzip's members
+const U_OVER = 7
+const U_META = 8                     # brotli's
+const U_SKIP = 9
+const U_COMMAND = 10
+const U_LITERALS = 11
+const U_DISTANCE = 12
+
+const UNPACK_PIECE = 65536           # gives out about so much at a time
+const LIT_ROOT = 10                  # bits looked up at once
+const BR_ROOT = 8
+
+struct Unpacker:
+    kind: int
+    state: int
+    input: str
+    pos: int
+    bits: int                        # read from input, not yet used, the first lowest
+    held: int                        # how many
+    out: [byte]                      # the window and what was made since
+    n: int
+    summed: int                      # up to where it is in sum
+    sum: int
+    total: int                       # of this member
+    window: int
+    error: str
+    kept: bool                       # the step that ran short has put itself in order
+    last: bool                       # this block is the last
+    left: int                        # of the block: stored bytes; brotli: what its meta-block has yet to make
+    copy, distance: int              # of the copy that is under way
+    tabs: [int]                      # Huffman tables, one after the other
+    dist_at: int
+    b: Brotli
+
+struct Brotli:
+    insert: int
+    near: bool                       # the last distance once more
+    ring: [int]
+    ring_at: int
+    types, cur, prev, count, type_at, count_at: [int]        # of literals, commands and distances: block types, ...
+    postfix, direct: int
+    modes, lmap, dmap: [int]
+    ltrees, ctrees, dtrees: [int]    # places in tabs
+    data: str                        # the standard's (brotli_data.tn)
+    transforms: [int]                # where each one is in it
+
+fn new_unpacker(kind: int) Unpacker:
+    b = Brotli(0, false, [16, 15, 11, 4], 0, [], [], [], [], [], [], 0, 0, [], [], [], [], [], [], "", [])
+    return Unpacker(kind, U_BLOCK if kind == Z_RAW else U_HEAD, "", 0, 0, 0, [byte(0)] * 32768, 0, 0, 1 if kind == Z_ZLIB else 0, 0, 32768, "", false, false, 0, 0, 0, [], 0, b)
+
+# ---------------------------------------------------------------- bits
+
+fn fill(u: mut Unpacker):
+    n = len(u.input)
+    while u.held <= 48 and u.pos < n:
+        u.bits = u.bits | (u.input.byte(u.pos) << u.held)
+        u.pos += 1
+        u.held += 8
+
+# The next n bits (24 at most), or -1: they aren't there.
+fn bits_of(u: mut Unpacker, n: int) int:
+    if u.held < n:
+        fill(&u)
+        if u.held < n:
+            return -1
+    x = u.bits & ((1 << n) - 1)
+    u.bits = u.bits >> n
+    u.held -= n
+    return x
+
+fn to_byte(u: mut Unpacker) int:                 # drops the bits up to the next whole byte
+    x = u.bits & ((1 << (u.held & 7)) - 1)
+    u.bits = u.bits >> (u.held & 7)
+    u.held -= u.held & 7
+    return x
+
+# A Huffman table for the lengths of n symbols, at the end of tabs: 2^root entries, symbol << 8 | length; or, for longer
+# codes, place << 8 | 128 | bits of a second table; -1: no such code. Gives its place, and how much of the codes' space is
+# left over (in 2^-15; less than 0: too many codes).
+fn huffman(tabs: mut [int], lens: [int], from_: int, n: int, root: int) (int, int):
+    at = len(tabs)
+    count = [0] * 16
+    for i in 0..n:
+        count[lens[from_ + i]] += 1
+    count[0] = 0
+    next_ = [0] * 17
+    left = 32768
+    most = 0
+    for l in 1..16:
+        next_[l + 1] = (next_[l] + count[l]) << 1
+        left -= count[l] << (15 - l)
+        if count[l] > 0:
+            most = l
+    for i in 0..1 << root:
+        tabs.push(-1)
+    if left < 0:
+        return at, left
+    for i in 0..n:
+        l = lens[from_ + i]
+        if l == 0:
+            continue
+        code = next_[l]
+        next_[l] = code + 1
+        rev = 0
+        for z in 0..l:
+            rev = (rev << 1) | ((code >> z) & 1)
+        if l <= root:
+            k = rev
+            while k < 1 << root:
+                tabs[at + k] = (i << 8) | l
+                k += 1 << l
+        else:
+            low = rev & ((1 << root) - 1)
+            more = most - root
+            if tabs[at + low] == -1:
+                tabs[at + low] = ((len(tabs) - at) << 8) | 128 | more
+                for z in 0..1 << more:
+                    tabs.push(-1)
+            sub = at + (tabs[at + low] >> 8)
+            k = rev >> root
+            while k < 1 << more:
+                tabs[sub + k] = (i << 8) | l
+                k += 1 << (l - root)
+    return at, left
+
+# The next symbol by a table: -1 the input is too short, -2 no such code.
+fn symbol(u: mut Unpacker, at: int, root: int) int:
+    if u.held < 15:
+        fill(&u)
+    e = u.tabs[at + (u.bits & ((1 << root) - 1))]
+    if e >= 0 and e & 128 != 0:
+        e = u.tabs[at + (e >> 8) + ((u.bits >> root) & ((1 << (e & 127)) - 1))]
+    if e < 0:
+        return -1 if u.held < 15 else -2
+    l = e & 127
+    if l > u.held:
+        return -1
+    u.bits = u.bits >> l
+    u.held -= l
+    return e >> 8
+
+# ---------------------------------------------------------------- running
+
+# As much as can be made of the next piece: it's at out[start..n], start given back.
+fn unpack_piece(u: mut Unpacker) int:
+    if len(u.out) - u.n < UNPACK_PIECE + 512:    # room: what is behind the window goes, or the array grows
+        if u.n > u.window * 2:
+            w = u.window
+            from_ = u.n - w
+            for i in 0..w:
+                u.out[i] = u.out[from_ + i]
+            u.n = w
+        size = len(u.out)
+        while size - u.n < UNPACK_PIECE + 512:
+            size *= 2
+        if size > len(u.out):
+            bigger = [byte(0)] * size
+            for i in 0..u.n:
+                bigger[i] = u.out[i]
+            u.out = bigger
+    start = u.n
+    u.summed = start
+    end = start + UNPACK_PIECE
+    while u.n < end and u.state != U_OVER:
+        p = u.pos
+        b = u.bits
+        h = u.held
+        ok = brotli_step(&u, end) if u.kind == Z_BROTLI else inflate_step(&u, end)
+        if u.error != "":
+            return start
+        if not ok:
+            if not u.kept:
+                u.pos = p
+                u.bits = b
+                u.held = h
+            u.kept = false
+            break
+    if u.kind == Z_GZIP or u.kind == Z_ZLIB:
+        add_up(&u)
+    return start
+
+fn more_input(u: mut Unpacker, s: str):
+    u.input = u.input[u.pos..] + s if u.pos < len(u.input) else s
+    u.pos = 0
+
+fn all_came(u: Unpacker) bool:                   # may the input end here?
+    return u.state == U_OVER or u.state == U_AFTER and u.pos >= len(u.input) and u.held == 0
+
+fn copy_back(u: mut Unpacker, end: int):         # as much of the copy as there's room for
+    k = min(u.copy, end - u.n)
+    n = u.n
+    from_ = n - u.distance
+    for i in 0..k:
+        u.out[n + i] = u.out[from_ + i]
+    u.n = n + k
+    u.copy -= k
+
+fn stored(u: mut Unpacker, end: int) bool:       # bytes that are there as they are
+    k = min(u.left, end - u.n)
+    while k > 0 and u.held > 0:
+        u.out[u.n] = byte(u.bits & 255)
+        u.bits = u.bits >> 8
+        u.held -= 8
+        u.n += 1
+        u.left -= 1
+        k -= 1
+    k = min(k, len(u.input) - u.pos)
+    n = u.n
+    p = u.pos
+    for i in 0..k:
+        u.out[n + i] = byte(u.input.byte(p + i))
+    u.n = n + k
+    u.pos = p + k
+    u.left -= k
+    return u.left == 0 or u.n == end
+
+# ---------------------------------------------------------------- sums
+
+fn crc_table() [int]:
+    t = [0] * 1024
+    for i in 0..256:
+        c = i
+        for k in 0..8:
+            c = 0xEDB88320 ^ (c >> 1) if c & 1 == 1 else c >> 1
+        t[i] = c
+    for i in 0..256:
+        for k in 1..4:
+            c = t[(k - 1) * 256 + i]
+            t[k * 256 + i] = (c >> 8) ^ t[c & 255]
+    return t
+
+const CRC = crc_table()
+
+fn add_up(u: mut Unpacker):
+    i = u.summed
+    n = u.n
+    u.total += n - i
+    if u.kind == Z_GZIP:
+        c = u.sum ^ 0xFFFFFFFF
+        while i + 4 <= n:
+            c = c ^ (int(u.out[i]) | (int(u.out[i + 1]) << 8) | (int(u.out[i + 2]) << 16) | (int(u.out[i + 3]) << 24))
+            c = CRC[768 + (c & 255)] ^ CRC[512 + ((c >> 8) & 255)] ^ CRC[256 + ((c >> 16) & 255)] ^ CRC[c >> 24]
+            i += 4
+        while i < n:
+            c = CRC[(c ^ int(u.out[i])) & 255] ^ (c >> 8)
+            i += 1
+        u.sum = c ^ 0xFFFFFFFF
+    else:
+        a = u.sum & 0xFFFF
+        b = u.sum >> 16
+        while i < n:
+            m = min(n, i + 65536)
+            for k in i..m:
+                a += int(u.out[k])
+                b += a
+            i = m
+            a = a % 65521
+            b = b % 65521
+        u.sum = (b << 16) | a
+    u.summed = n
+
+# ---------------------------------------------------------------- inflate
+
+const LEN_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+const LEN_BITS = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+const DIST_BASE = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+const DIST_BITS = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+const LENS_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+fn wrong(u: mut Unpacker, why: str) bool:
+    u.error = why
+    return true
+
+# One state's work; false: the input is too short for it.
+fn inflate_step(u: mut Unpacker, end: int) bool:
+    state = u.state
+    match state:
+        U_HEAD:
+            return head_step(&u)
+        U_BLOCK:
+            return block_step(&u)
+        U_STORED:
+            ok = stored(&u, end)
+            if u.left == 0:
+                u.state = after_block(u)
+            return ok or keep_going(&u)
+        U_CODES:
+            return codes_step(&u, end)
+        U_COPY:
+            copy_back(&u, end)
+            if u.copy == 0:
+                u.state = U_CODES
+            return true
+        U_SUM:
+            return sum_step(&u)
+        _:                                       # after a gzip member there may be another, or zeros to fill up
+            x = bits_of(&u, 8)
+            if x < 0:
+                return false
+            if x == 0:
+                u.state = U_OVER
+                return true
+            u.bits = (u.bits << 8) | x
+            u.held += 8
+            u.state = U_HEAD
+            u.sum = 0
+            u.total = 0
+            return true
+
+fn after_block(u: Unpacker) int:
+    if not u.last:
+        return U_BLOCK
+    return U_OVER if u.kind == Z_RAW else U_SUM
+
+fn head_step(u: mut Unpacker) bool:
+    a = bits_of(&u, 8)
+    b = bits_of(&u, 8)
+    if a < 0 or b < 0:
+        return false
+    if u.kind == Z_ANY:
+        u.kind = Z_GZIP if a == 31 and b == 139 else Z_ZLIB
+        u.sum = 0 if u.kind == Z_GZIP else 1
+    if u.kind == Z_ZLIB:
+        if (a * 256 + b) % 31 != 0:
+            return wrong(&u, "incorrect header check")
+        if a & 15 != 8:
+            return wrong(&u, "unknown compression method")
+        if a >> 4 > 7:
+            return wrong(&u, "invalid window size")
+        if b & 32 != 0:
+            return wrong(&u, "Missing dictionary")
+        u.state = U_BLOCK
+        return true
+    if a != 31 or b != 139:
+        return wrong(&u, "incorrect header check")
+    how = bits_of(&u, 8)
+    flags = bits_of(&u, 8)
+    if how < 0 or flags < 0:
+        return false
+    if how != 8:
+        return wrong(&u, "unknown compression method")
+    if flags & 0xE0 != 0:
+        return wrong(&u, "unknown header flags set")
+    for i in 0..6:                               # time, level, system
+        if bits_of(&u, 8) < 0:
+            return false
+    if flags & 4 != 0:
+        n = bits_of(&u, 16)
+        if n < 0:
+            return false
+        for i in 0..n:
+            if bits_of(&u, 8) < 0:
+                return false
+    for f in [8, 16]:                            # its name, a comment
+        if flags & f != 0:
+            c = 1
+            while c != 0:
+                c = bits_of(&u, 8)
+                if c < 0:
+                    return false
+    if flags & 2 != 0 and bits_of(&u, 16) < 0:
+        return false
+    u.state = U_BLOCK
+    return true
+
+fn block_step(u: mut Unpacker) bool:
+    x = bits_of(&u, 3)
+    if x < 0:
+        return false
+    lens: [int] = []
+    nl = 288
+    match x >> 1:
+        0:
+            to_byte(&u)
+            a = bits_of(&u, 16)
+            b = bits_of(&u, 16)
+            if a < 0 or b < 0:
+                return false
+            if a != b ^ 0xFFFF:
+                return wrong(&u, "invalid stored block lengths")
+            u.last = x & 1 == 1
+            u.left = a
+            u.state = U_STORED
+            return true
+        1:
+            for i in 0..288:
+                lens.push(8 if i < 144 or i >= 280 else 9 if i < 256 else 7)
+            for i in 0..32:
+                lens.push(5)
+        2:
+            nl = bits_of(&u, 5) + 257
+            nd = bits_of(&u, 5) + 1
+            nc = bits_of(&u, 4) + 4
+            if nl < 257 or nd < 1 or nc < 4:
+                return false
+            if nl > 286 or nd > 30:
+                return wrong(&u, "too many length or distance symbols")
+            small_: [int] = [0] * 19
+            for i in 0..nc:
+                l = bits_of(&u, 3)
+                if l < 0:
+                    return false
+                small_[LENS_ORDER[i]] = l
+            t: [int] = []
+            at, left = huffman(&t, small_, 0, 19, 7)
+            if left != 0:
+                return wrong(&u, "invalid code lengths set")
+            while len(lens) < nl + nd:
+                fill(&u)
+                e = t[u.bits & 127]
+                if e & 127 > u.held:
+                    return false
+                u.bits = u.bits >> (e & 127)
+                u.held -= e & 127
+                s = e >> 8
+                if s < 16:
+                    lens.push(s)
+                    continue
+                r = bits_of(&u, 2 if s == 16 else 3 if s == 17 else 7)
+                if r < 0:
+                    return false
+                if s == 16 and len(lens) == 0 or len(lens) + r + (11 if s == 18 else 3) > nl + nd:
+                    return wrong(&u, "invalid bit length repeat")
+                l = lens[len(lens) - 1] if s == 16 else 0
+                for i in 0..r + (11 if s == 18 else 3):
+                    lens.push(l)
+            if lens[256] == 0:
+                return wrong(&u, "invalid code -- missing end-of-block")
+        _:
+            return wrong(&u, "invalid block type")
+    u.tabs = []
+    a1, l1 = huffman(&u.tabs, lens, 0, nl, LIT_ROOT)
+    if l1 < 0 or l1 > 0 and not lone(lens, 0, nl):
+        return wrong(&u, "invalid literal/lengths set")
+    a2, l2 = huffman(&u.tabs, lens, nl, len(lens) - nl, LIT_ROOT)
+    if l2 < 0 or l2 > 0 and not lone(lens, nl, len(lens) - nl):
+        return wrong(&u, "invalid distances set")
+    u.dist_at = a2
+    u.last = x & 1 == 1
+    u.state = U_CODES
+    return true
+
+fn lone(lens: [int], from_: int, n: int) bool:   # one code at most, of one bit: the only sort that may leave space over
+    k = 0
+    for i in 0..n:
+        l = lens[from_ + i]
+        if l > 1:
+            return false
+        k += l
+    return k <= 1
+
+fn codes_step(u: mut Unpacker, end: int) bool:
+    n = u.n
+    bits = u.bits
+    held = u.held
+    pos = u.pos
+    size = len(u.input)
+    while n < end:
+        while held <= 48 and pos < size:
+            bits = bits | (u.input.byte(pos) << held)
+            pos += 1
+            held += 8
+        u.n = n                                  # (where to go on, if this one isn't all there)
+        u.bits = bits
+        u.held = held
+        u.pos = pos
+        e = u.tabs[bits & ((1 << LIT_ROOT) - 1)]
+        if e >= 0 and e & 128 != 0:
+            e = u.tabs[(e >> 8) + ((bits >> LIT_ROOT) & ((1 << (e & 127)) - 1))]
+        l = e & 127
+        if e < 0 or l > held:
+            return wrong(&u, "invalid literal/length code") if e < 0 and held >= 15 else keep_going(&u)
+        bits = bits >> l
+        held -= l
+        s = e >> 8
+        if s < 256:
+            u.out[n] = byte(s)
+            n += 1
+            continue
+        if s == 256:
+            u.bits = bits
+            u.held = held
+            u.state = after_block(u)
+            return true
+        if s > 285:
+            return wrong(&u, "invalid literal/length code")
+        x = LEN_BITS[s - 257]
+        size_ = LEN_BASE[s - 257] + (bits & ((1 << x) - 1))
+        bits = bits >> x
+        held -= x
+        e = u.tabs[u.dist_at + (bits & ((1 << LIT_ROOT) - 1))]
+        if e >= 0 and e & 128 != 0:
+            e = u.tabs[u.dist_at + (e >> 8) + ((bits >> LIT_ROOT) & ((1 << (e & 127)) - 1))]
+        if e < 0:
+            return wrong(&u, "invalid distance code") if held >= 15 else keep_going(&u)
+        l = e & 127
+        bits = bits >> l
+        held -= l
+        s = e >> 8
+        if s > 29:
+            return wrong(&u, "invalid distance code") if held >= 0 else keep_going(&u)
+        x = DIST_BITS[s]
+        d = DIST_BASE[s] + (bits & ((1 << x) - 1))
+        bits = bits >> x
+        held -= x
+        if held < 0:                             # (20 + 28 bits at most: they were there, or the input is at its end)
+            return keep_going(&u)
+        if d > n or d > 32768:
+            return wrong(&u, "invalid distance too far back")
+        if n + size_ > end:
+            u.n = n
+            u.bits = bits
+            u.held = held
+            u.copy = size_
+            u.distance = d
+            u.state = U_COPY
+            return true
+        f = n - d
+        for i in 0..size_:
+            u.out[n + i] = u.out[f + i]
+        n += size_
+    u.n = n
+    u.bits = bits
+    u.held = held
+    u.pos = pos
+    return true
+
+fn keep_going(u: mut Unpacker) bool:             # too short, but what was done before this symbol stays done
+    u.kept = true
+    return false
+
+fn sum_step(u: mut Unpacker) bool:
+    to_byte(&u)
+    a = bits_of(&u, 16)
+    b = bits_of(&u, 16)
+    if a < 0 or b < 0:
+        return false
+    add_up(&u)
+    if u.kind == Z_ZLIB:
+        x = ((a & 255) << 24) | ((a >> 8) << 16) | ((b & 255) << 8) | (b >> 8)
+        u.state = U_OVER
+        return x == u.sum or wrong(&u, "incorrect data check")
+    if a | (b << 16) != u.sum:
+        return wrong(&u, "incorrect data check")
+    c = bits_of(&u, 16)
+    d = bits_of(&u, 16)
+    if c < 0 or d < 0:
+        return false
+    if c | (d << 16) != u.total & 0xFFFFFFFF:
+        return wrong(&u, "incorrect length check")
+    u.state = U_AFTER
+    return true
+
+# ---------------------------------------------------------------- brotli (RFC 7932)
+
+const BR_LENS_ORDER = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+const BR_LENS_BITS = [2, 2, 2, 3, 2, 2, 2, 4, 2, 2, 2, 3, 2, 2, 2, 4]
+const BR_LENS_VALUE = [0, 4, 3, 2, 0, 4, 3, 1, 0, 4, 3, 2, 0, 4, 3, 5]
+const BR_COUNT_BASE = [1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497, 753, 1265, 2289, 4337, 8433, 16625]
+const BR_COUNT_BITS = [2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24]
+const BR_INSERT_BASE = [0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594]
+const BR_INSERT_BITS = [0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24]
+const BR_COPY_BASE = [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118]
+const BR_COPY_BITS = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24]
+const BR_CELL_INSERT = [0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16]          # by a command's upper bits
+const BR_CELL_COPY = [0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16]
+const BR_WORDS = [0, 0, 0, 0, 10, 10, 11, 11, 10, 10, 10, 10, 10, 9, 9, 8, 7, 7, 8, 7, 7, 6, 6, 5, 5]     # bits of how many there are of each length
+const BR_CONTEXTS = 122784
+const BR_TRANSFORMS = 124832
+const BR_BAD = "Decompression failed"
+
+fn brotli_data() str:
+    match compress.inflate(crypto.base64_decode(BROTLI_DATA)):
+        Ok(s):
+            return s
+        Err(e):
+            return ""
+    return ""
+
+fn brotli_step(u: mut Unpacker, end: int) bool:
+    state = u.state
+    match state:
+        U_HEAD:
+            return window_step(&u)
+        U_META:
+            return meta_step(&u)
+        U_STORED:
+            ok = stored(&u, end)
+            if u.left == 0:
+                u.state = U_META
+            return ok or keep_going(&u)
+        U_SKIP:
+            while u.left > 0:
+                if bits_of(&u, 8) < 0:
+                    return keep_going(&u)
+                u.left -= 1
+            u.state = U_META
+            return true
+        U_COMMAND:
+            return command_step(&u)
+        U_LITERALS:
+            return literals_step(&u, end)
+        U_DISTANCE:
+            return distance_step(&u)
+        _:
+            copy_back(&u, end)
+            if u.copy == 0:
+                u.state = U_COMMAND if u.left > 0 else U_META
+            return true
+
+fn window_step(u: mut Unpacker) bool:
+    w = 16
+    x = bits_of(&u, 1)
+    if x < 0:
+        return false
+    if x == 1:
+        x = bits_of(&u, 3)
+        if x < 0:
+            return false
+        w = 17 + x
+        if x == 0:
+            x = bits_of(&u, 3)
+            if x < 0:
+                return false
+            if x == 1:
+                return wrong(&u, BR_BAD)
+            w = 17 if x == 0 else 8 + x
+    u.window = 1 << w
+    u.state = U_META
+    return true
+
+# A number up to 255, in few bits when small. -1: too short.
+fn small_number(u: mut Unpacker) int:
+    x = bits_of(&u, 1)
+    if x <= 0:
+        return x
+    n = bits_of(&u, 3)
+    if n <= 0:
+        return 1 if n == 0 else -1
+    y = bits_of(&u, n)
+    return -1 if y < 0 else (1 << n) + y
+
+# A code for an alphabet of so many symbols: the place of its table, -1 too short, -2 wrong.
+fn read_code(u: mut Unpacker, size: int) int:
+    skip = bits_of(&u, 2)
+    if skip < 0:
+        return -1
+    lens = [0] * size
+    if skip == 1:                                # one to four symbols, named
+        k = bits_of(&u, 2) + 1
+        if k == 0:
+            return -1
+        wide_ = 0
+        while 1 << wide_ < size:
+            wide_ += 1
+        named: [int] = []
+        for i in 0..k:
+            s = bits_of(&u, wide_)
+            if s < 0:
+                return -1
+            if s >= size or s in named:
+                return -2
+            named.push(s)
+        if k == 1:
+            return one_symbol(&u, named[0])
+        how = [1, 1]
+        if k == 3:
+            how = [1, 2, 2]
+        if k == 4:
+            t = bits_of(&u, 1)
+            if t < 0:
+                return -1
+            how = [1, 2, 3, 3] if t == 1 else [2, 2, 2, 2]
+        for i in 0..k:
+            lens[named[i]] = how[i]
+        at, left = huffman(&u.tabs, lens, 0, size, BR_ROOT)
+        return at
+    small_ = [0] * 18                            # the lengths' own code
+    space = 32
+    codes = 0
+    only = 0
+    i = skip
+    while i < 18 and space > 0:
+        fill(&u)
+        x = u.bits & 15
+        if u.held < BR_LENS_BITS[x]:
+            return -1
+        u.bits = u.bits >> BR_LENS_BITS[x]
+        u.held -= BR_LENS_BITS[x]
+        l = BR_LENS_VALUE[x]
+        small_[BR_LENS_ORDER[i]] = l
+        if l > 0:
+            space -= 32 >> l
+            codes += 1
+            only = BR_LENS_ORDER[i]
+        i += 1
+    if space < 0 or codes != 1 and space != 0:
+        return -2
+    t: [int] = []
+    if codes == 1:
+        for z in 0..32:
+            t.push(only << 8)
+    else:
+        huffman(&t, small_, 0, 18, 5)
+    space = 32768
+    s = 0
+    before = 8
+    again = 0
+    of = 0
+    while s < size and space > 0:
+        fill(&u)
+        e = t[u.bits & 31]
+        l = e & 127
+        if l > u.held:
+            return -1
+        u.bits = u.bits >> l
+        u.held -= l
+        l = e >> 8
+        if l < 16:
+            again = 0
+            lens[s] = l
+            s += 1
+            if l > 0:
+                before = l
+                space -= 32768 >> l
+            continue
+        x = l - 14
+        y = bits_of(&u, x)
+        if y < 0:
+            return -1
+        what = before if l == 16 else 0
+        if of != what:
+            again = 0
+            of = what
+        old = again
+        if again > 0:
+            again = (again - 2) << x
+        again += y + 3
+        if s + again - old > size:
+            return -2
+        for z in old..again:
+            lens[s] = what
+            s += 1
+        if what > 0:
+            space -= (again - old) << (15 - what)
+    if space != 0:
+        return -2
+    at, left = huffman(&u.tabs, lens, 0, size, BR_ROOT)
+    return at
+
+fn one_symbol(u: mut Unpacker, s: int) int:      # takes no bits
+    at = len(u.tabs)
+    for i in 0..1 << BR_ROOT:
+        u.tabs.push(s << 8)
+    return at
+
+fn block_count(u: mut Unpacker, at: int) int:
+    s = symbol(&u, at, BR_ROOT)
+    if s < 0:
+        return s
+    x = bits_of(&u, BR_COUNT_BITS[s])
+    return -1 if x < 0 else BR_COUNT_BASE[s] + x
+
+# Which tree each context uses: the number of trees first, or -1 too short, -2 wrong.
+fn context_map(u: mut Unpacker, size: int) (int, [int]):
+    trees = small_number(&u) + 1
+    if trees == 0:
+        return -1, []
+    map = [0] * size
+    if trees == 1:
+        return 1, map
+    most = bits_of(&u, 1)
+    if most == 1:
+        most = bits_of(&u, 4) + 1
+        if most == 0:
+            return -1, []
+    if most < 0:
+        return -1, []
+    at = read_code(&u, trees + most)
+    if at < 0:
+        return at, []
+    i = 0
+    while i < size:
+        s = symbol(&u, at, BR_ROOT)
+        if s < 0:
+            return s, []
+        if s == 0 or s > most:
+            map[i] = 0 if s == 0 else s - most
+            i += 1
+            continue
+        x = bits_of(&u, s)
+        if x < 0:
+            return -1, []
+        i += (1 << s) + x
+        if i > size:
+            return -2, []
+    x = bits_of(&u, 1)
+    if x < 0:
+        return -1, []
+    if x == 1:                                   # they were places in a list whose last used is moved to the front
+        l = [0] * 256
+        for k in 0..256:
+            l[k] = k
+        for k in 0..size:
+            p = map[k]
+            v = l[p]
+            map[k] = v
+            while p > 0:
+                l[p] = l[p - 1]
+                p -= 1
+            l[0] = v
+    return trees, map
+
+fn short_or_bad(u: mut Unpacker, x: int) bool:
+    return wrong(&u, BR_BAD) if x == -2 else false
+
+fn at_end(u: mut Unpacker) bool:                 # what is left of the last byte must be zeros
+    u.state = U_OVER
+    return to_byte(&u) == 0 or wrong(&u, BR_BAD)
+
+fn meta_step(u: mut Unpacker) bool:
+    if u.last:
+        return at_end(&u)
+    last = bits_of(&u, 1)
+    if last < 0:
+        return false
+    if last == 1:
+        x = bits_of(&u, 1)
+        if x < 0:
+            return false
+        if x == 1:
+            return at_end(&u)
+    k = bits_of(&u, 2)
+    if k < 0:
+        return false
+    if k == 3:                                   # bytes that mean nothing here
+        x = bits_of(&u, 1)
+        n = bits_of(&u, 2)
+        if x < 0 or n < 0:
+            return false
+        size = 0
+        for i in 0..n:
+            y = bits_of(&u, 8)
+            if y < 0:
+                return false
+            size = size | (y << (i * 8))
+            if i > 0 and i == n - 1 and y == 0:
+                return wrong(&u, BR_BAD)
+        if x != 0 or to_byte(&u) != 0:
+            return wrong(&u, BR_BAD)
+        u.left = 0 if n == 0 else size + 1
+        u.last = last == 1
+        u.state = U_SKIP
+        return true
+    size = 0
+    for i in 0..k + 4:
+        y = bits_of(&u, 4)
+        if y < 0:
+            return false
+        size = size | (y << (i * 4))
+        if i > 3 and i == k + 3 and y == 0:
+            return wrong(&u, BR_BAD)
+    if last == 0:
+        x = bits_of(&u, 1)
+        if x < 0:
+            return false
+        if x == 1:
+            if to_byte(&u) != 0:
+                return wrong(&u, BR_BAD)
+            u.left = size + 1
+            u.state = U_STORED
+            return true
+    u.tabs = []
+    types: [int] = []
+    type_at: [int] = []
+    count_at: [int] = []
+    count: [int] = []
+    for i in 0..3:
+        n = small_number(&u) + 1
+        if n == 0:
+            return false
+        types.push(n)
+        if n == 1:
+            type_at.push(0)
+            count_at.push(0)
+            count.push(1 << 40)
+            continue
+        a = read_code(&u, n + 2)
+        if a < 0:
+            return short_or_bad(&u, a)
+        b = read_code(&u, 26)
+        if b < 0:
+            return short_or_bad(&u, b)
+        c = block_count(&u, b)
+        if c < 0:
+            return short_or_bad(&u, c)
+        type_at.push(a)
+        count_at.push(b)
+        count.push(c)
+    postfix = bits_of(&u, 2)
+    direct = bits_of(&u, 4)
+    if postfix < 0 or direct < 0:
+        return false
+    direct = direct << postfix
+    modes: [int] = []
+    for i in 0..types[0]:
+        x = bits_of(&u, 2)
+        if x < 0:
+            return false
+        modes.push(x)
+    nl, lmap = context_map(&u, types[0] * 64)
+    if nl < 0:
+        return short_or_bad(&u, nl)
+    nd, dmap = context_map(&u, types[2] * 4)
+    if nd < 0:
+        return short_or_bad(&u, nd)
+    trees: [[int]] = [[], [], []]
+    for g in 0..3:
+        for i in 0..nl if g == 0 else types[1] if g == 1 else nd:
+            a = read_code(&u, 256 if g == 0 else 704 if g == 1 else 16 + direct + (48 << postfix))
+            if a < 0:
+                return short_or_bad(&u, a)
+            trees[g].push(a)
+    if u.b.data == "":
+        d = brotli_data()
+        u.b.data = d
+        i = BR_TRANSFORMS
+        while i < len(d):
+            u.b.transforms.push(i)
+            i += 2 + d.byte(i + 1)
+            i += 1 + d.byte(i)
+    u.b.types = types
+    u.b.type_at = type_at
+    u.b.count_at = count_at
+    u.b.count = count
+    u.b.cur = [0, 0, 0]
+    u.b.prev = [1, 1, 1]
+    u.b.postfix = postfix
+    u.b.direct = direct
+    u.b.modes = modes
+    u.b.lmap = lmap
+    u.b.dmap = dmap
+    u.b.ltrees = trees[0]
+    u.b.ctrees = trees[1]
+    u.b.dtrees = trees[2]
+    u.left = size + 1
+    u.last = last == 1
+    u.state = U_COMMAND
+    return true
+
+# The next of the blocks of literals (0), commands (1) or distances (2): 0 fine, -1 too short, -2 wrong.
+fn switch_block(u: mut Unpacker, g: int) int:
+    a = u.b.type_at[g]
+    s = symbol(&u, a, BR_ROOT)
+    if s < 0:
+        return s
+    c = u.b.count_at[g]
+    n = block_count(&u, c)
+    if n < 0:
+        return n
+    was = u.b.cur[g]
+    t = u.b.prev[g] if s == 0 else was + 1 if s == 1 else s - 2
+    if t >= u.b.types[g]:
+        t -= u.b.types[g]
+    if t >= u.b.types[g]:
+        return -2
+    u.b.prev[g] = was
+    u.b.cur[g] = t
+    u.b.count[g] = n
+    return 0
+
+fn command_step(u: mut Unpacker) bool:
+    if u.b.count[1] == 0:
+        x = switch_block(&u, 1)
+        return x == 0 or short_or_bad(&u, x)
+    at = u.b.ctrees[u.b.cur[1]]
+    s = symbol(&u, at, BR_ROOT)
+    if s < 0:
+        return short_or_bad(&u, s)
+    cell = s >> 6
+    i = BR_CELL_INSERT[cell] + ((s >> 3) & 7)
+    c = BR_CELL_COPY[cell] + (s & 7)
+    x = bits_of(&u, BR_INSERT_BITS[i])
+    y = bits_of(&u, BR_COPY_BITS[c])
+    if x < 0 or y < 0:
+        return false
+    u.b.count[1] -= 1
+    u.b.insert = BR_INSERT_BASE[i] + x
+    u.copy = BR_COPY_BASE[c] + y
+    u.b.near = s < 128
+    if u.b.insert > u.left:
+        return wrong(&u, BR_BAD)
+    u.left -= u.b.insert
+    u.state = U_LITERALS
+    return true
+
+fn literals_step(u: mut Unpacker, end: int) bool:
+    if u.b.insert == 0:
+        u.state = U_DISTANCE if u.left > 0 else U_META
+        return true
+    if u.b.count[0] == 0:
+        x = switch_block(&u, 0)
+        return x == 0 or short_or_bad(&u, x)
+    k = min(min(u.b.insert, u.b.count[0]), end - u.n)
+    t = u.b.cur[0]
+    mode = BR_CONTEXTS + u.b.modes[t] * 512
+    n = u.n
+    p1 = int(u.out[n - 1]) if n > 0 else 0
+    p2 = int(u.out[n - 2]) if n > 1 else 0
+    done = 0
+    size = len(u.input)
+    bits = u.bits
+    held = u.held
+    pos = u.pos
+    while done < k:
+        if held < 15:
+            while held <= 48 and pos < size:
+                bits = bits | (u.input.byte(pos) << held)
+                pos += 1
+                held += 8
+        at = u.b.ltrees[u.b.lmap[t * 64 + (u.b.data.byte(mode + p1) | u.b.data.byte(mode + 256 + p2))]]
+        e = u.tabs[at + (bits & ((1 << BR_ROOT) - 1))]
+        if e >= 0 and e & 128 != 0:
+            e = u.tabs[at + (e >> 8) + ((bits >> BR_ROOT) & ((1 << (e & 127)) - 1))]
+        if e < 0 or e & 127 > held:
+            break
+        bits = bits >> (e & 127)
+        held -= e & 127
+        p2 = p1
+        p1 = e >> 8
+        u.out[n] = byte(p1)
+        n += 1
+        done += 1
+    u.n = n
+    u.bits = bits
+    u.held = held
+    u.pos = pos
+    u.b.insert -= done
+    u.b.count[0] -= done
+    return done == k or keep_going(&u)
+
+fn distance_step(u: mut Unpacker) bool:
+    code = 0
+    d = 0
+    if not u.b.near:
+        if u.b.count[2] == 0:
+            x = switch_block(&u, 2)
+            return x == 0 or short_or_bad(&u, x)
+        at = u.b.dtrees[u.b.dmap[u.b.cur[2] * 4 + min(u.copy, 5) - 2]]
+        code = symbol(&u, at, BR_ROOT)
+        if code < 0:
+            return short_or_bad(&u, code)
+    if code < 4:
+        d = u.b.ring[(u.b.ring_at + 3 - code) & 3]
+    elif code < 16:
+        by = (code - 4) % 6 / 2 + 1
+        d = u.b.ring[(u.b.ring_at + 3 - (code - 4) / 6) & 3] + (by if code & 1 == 1 else -by)
+    elif code < 16 + u.b.direct:
+        d = code - 15
+    else:
+        c = code - 16 - u.b.direct
+        x = 1 + (c >> (u.b.postfix + 1))
+        y = bits_of(&u, x)
+        if y < 0:
+            return false
+        d = ((((2 + ((c >> u.b.postfix) & 1)) << x) - 4 + y) << u.b.postfix) + (c & ((1 << u.b.postfix) - 1)) + u.b.direct + 1
+    if not u.b.near:
+        u.b.count[2] -= 1
+    if d <= 0 or u.copy > u.left and d <= min(u.n, u.window - 16):
+        return wrong(&u, BR_BAD)
+    far = min(u.n, u.window - 16)
+    if d > far:
+        return word_step(&u, d - far - 1)
+    if code != 0:
+        u.b.ring[u.b.ring_at & 3] = d
+        u.b.ring_at += 1
+    u.distance = d
+    u.left -= u.copy
+    u.state = U_COPY
+    return true
+
+fn word_step(u: mut Unpacker, which: int) bool:  # a word of the dictionary, transformed
+    size = u.copy
+    if size < 4 or size > 24:
+        return wrong(&u, BR_BAD)
+    at = 0
+    for l in 4..size:
+        at += l << BR_WORDS[l]
+    at += (which & ((1 << BR_WORDS[size]) - 1)) * size
+    t = which >> BR_WORDS[size]
+    if t >= len(u.b.transforms):
+        return wrong(&u, BR_BAD)
+    p = u.b.transforms[t]
+    kind = u.b.data.byte(p)
+    start = u.n
+    n = start
+    for i in 0..u.b.data.byte(p + 1):
+        u.out[n] = byte(u.b.data.byte(p + 2 + i))
+        n += 1
+    p += 2 + u.b.data.byte(p + 1)
+    from_ = kind - 11 if kind > 11 else 0
+    to = size - kind if kind < 10 else size
+    word = n
+    for i in from_..max(to, from_):
+        u.out[n] = byte(u.b.data.byte(at + i))
+        n += 1
+    if kind == 10 or kind == 11:                 # capitals: the first letter, or all
+        i = word
+        while i < n:
+            c = int(u.out[i])
+            if c < 192:
+                if c >= 97 and c <= 122:
+                    u.out[i] = byte(c ^ 32)
+                i += 1
+            elif c < 224:
+                if i + 1 < n:
+                    u.out[i + 1] = byte(int(u.out[i + 1]) ^ 32)
+                i += 2
+            else:
+                if i + 2 < n:
+                    u.out[i + 2] = byte(int(u.out[i + 2]) ^ 5)
+                i += 3
+            if kind == 10:
+                break
+    for i in 0..u.b.data.byte(p):
+        u.out[n] = byte(u.b.data.byte(p + 1 + i))
+        n += 1
+    u.left -= n - start
+    if u.left < 0:
+        return wrong(&u, BR_BAD)
+    u.n = n
+    u.copy = 0
+    u.state = U_COMMAND if u.left > 0 else U_META
+    return true

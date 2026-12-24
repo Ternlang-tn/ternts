@@ -369,8 +369,11 @@ fn elem_get(vm: mut Vm, o: int, i: int) int:     # (i is inside)
         return small(int(vm.chars[p + i]))
     n = elem_size(k)
     x = 0
-    for j in 0..n:
-        x |= int(vm.chars[p + i * n + j]) << (j * 8)
+    if p >= TEXT:                                # (perhaps shared: share.tn)
+        x = js_load(vm.chars, p + i * n, n)
+    else:
+        for j in 0..n:
+            x |= int(vm.chars[p + i * n + j]) << (j * 8)
     match k:
         E_I8:
             return small((x << 56) >> 56)
@@ -418,6 +421,9 @@ fn elem_set(vm: mut Vm, o: int, i: int, v: int):
             x = to_i32(&vm, v)
     p = vm.heap[o + O_DATA] + i * n
     if i < 0 or i >= vm.heap[o + O_EXTRA]:
+        return
+    if p >= TEXT:
+        js_store(&vm.chars, p, n, x)
         return
     for j in 0..n:
         poke(&vm, p + j, x >> (j * 8))

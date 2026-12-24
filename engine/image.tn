@@ -6,6 +6,9 @@ import os
 
 extern "image.h":
     fn js_image_mod(xs: [int]) int
+    fn js_image_align()
+    fn js_give(xs: mut [int], from_: int, to: int)
+    fn js_giveb(xs: mut [byte], from_: int, to: int)
     fn js_image_putf(fd: int, xs: [float], n: int, at: int) bool
     fn js_image_getf(fd: int, xs: mut [float], n: int, at: int) bool
     fn js_image_modb(xs: [byte]) int
@@ -24,8 +27,12 @@ const ROOM = 65536                               # places an array has left befo
 fn next_at(at: int, mod: int) int:               # the first place from `at` on that is `mod` past a page's start
     return at + ((mod - at) % PAGE + PAGE) % PAGE
 
-fn save_image(v: Vm, path: str) bool:
+fn save_image(v: mut Vm, path: str) bool:
+    if v.addon.on or v.share.on:                 # (what an add-on has made is not only here)
+        return false
+    cool(&v)
     r = v
+    r.jit = new_jit()
     tmp = path + "." + str(os.getpid())          # (never over one that is in use: others have its pages)
     fd = js_image_open(tmp, true)
     if fd < 0:
@@ -48,6 +55,8 @@ fn save_image(v: Vm, path: str) bool:
     at += n
     r.heap = []
     r.chars = []
+    for i in 0..len(r.scopes):
+        open_scopes(&r, i)
     r.stack = []
     r.frames = []
     put_away(&r)
@@ -58,7 +67,7 @@ fn save_image(v: Vm, path: str) bool:
         for x in [f.code, f.name, f.params, f.body, f.finish, f.kind, f.scope, f.regs, f.nparams, f.length, f.start, f.cls, f.fill, f.argv]:
             fns.push(x)
     scopes: [int] = []
-    for s in v.scopes:
+    for s in r.scopes:
         for x in [s.parent, 1 if s.env else 0, s.cell, s.fn_, s.count, len(s.names), len(s.index)]:
             scopes.push(x)
         append(&scopes, s.names)
@@ -83,6 +92,7 @@ fn save_image(v: Vm, path: str) bool:
             text += s.text
     r.fns = []
     r.scopes = []
+    r.kept.scopes = []
     r.trans = {}
     r.srcs = []
     r.texts = []
@@ -107,12 +117,14 @@ fn save_image(v: Vm, path: str) bool:
     r.finfo = []
     r.consts = []
     r.nums = []
+    r.addon = no_addon()
     r.out = ""
     r.seen = {}
     r.clock = []
     r.slot_bits = []
     r.thing_bits = []
     r.resting = []
+    r.loop = no_loop()                           # (sockets, timers and tasks are this process's: none of them is kept)
     for t in [text, names, json.encode(r)]:
         at = next_at(at, mod)
         head.push(at)
@@ -130,13 +142,31 @@ fn save_image(v: Vm, path: str) bool:
 # An array of n numbers from the file, whose pages it can share: it starts as far into a page as the file's part does.
 fn part(fd: int, head: [int], k: int, room: int, bad: mut bool) [int]:
     n = head[k * 2 + 1]
+    js_image_align()
     xs = [0] * (n + room)
     bad = bad or not js_image_get(fd, &xs, n, head[k * 2])
     for i in 0..room:
         xs.pop()
     return xs
 
+# The names in scope s of an image, and in those around it.
+fn open_scopes(vm: mut Vm, scope: int):
+    s = scope
+    while s >= 0 and vm.scopes[s].packed >= 0:       # (what is around an open one is open)
+        i = vm.scopes[s].packed
+        vm.scopes[s].packed = -1
+        c = vm.kept.scopes[i + 5]
+        a = i + 7
+        vm.scopes[s].names = vm.kept.scopes[a..a + c]
+        vm.scopes[s].regs = vm.kept.scopes[a + c..a + c * 2]
+        vm.scopes[s].kinds = vm.kept.scopes[a + c * 2..a + c * 3]
+        if vm.kept.scopes[i + 6] > 0:
+            for z in 0..c:
+                vm.scopes[s].index[vm.scopes[s].names[z]] = z
+        s = vm.scopes[s].parent
+
 fn text_part(fd: int, head: [int], k: int, bad: mut bool) [byte]:
+    js_image_align()
     xs = [byte(0)] * head[k * 2 + 1]
     bad = bad or not js_image_getb(fd, &xs, len(xs), head[k * 2])
     return xs
@@ -150,19 +180,23 @@ fn load_image(path: str) [Vm]:                   # [] when there is none
     if bad:
         js_image_close(fd)
         return []
-    n = vm_with([], [])
+    js_image_align()
+    n = new_vm()
+    heap = n.heap                                # (kept aside: given back, such arrays would be cleared by hand when
+    n.heap = []                                  #   used again, and all of their pages be there)
+    chars = n.chars
+    n.chars = []
+    stack = n.stack
+    n.stack = []
+    frames = n.frames
+    n.frames = []
     rest = text_part(fd, head, 19, &bad)
     bad = bad or not json.decode(rest.to_str(), &n)
-    big = new_vm()
-    heap = big.heap
-    big.heap = []
-    chars = big.chars
-    big.chars = []
     bad = bad or not js_image_get(fd, &heap, head[3], head[2]) or not js_image_getb(fd, &chars, head[5], head[4])
     n.heap = heap
     n.chars = chars
-    n.stack = big.stack
-    n.frames = big.frames
+    n.stack = stack
+    n.frames = frames
     n.code = part(fd, head, 3, ROOM, &bad)
     n.lines = part(fd, head, 4, ROOM, &bad)
     n.ic = part(fd, head, 5, ROOM, &bad)
@@ -184,16 +218,10 @@ fn load_image(path: str) [Vm]:                   # [] when there is none
         n.fns.push(Fn(f[k], f[k + 1], f[k + 2], f[k + 3], f[k + 4], f[k + 5], f[k + 6], f[k + 7], f[k + 8], f[k + 9], f[k + 10], f[k + 11], f[k + 12], f[k + 13]))
     s = part(fd, head, 13, 0, &bad)
     i = 0
-    while i < len(s):
-        c = s[i + 5]
-        a = i + 7
-        names = s[a..a + c]
-        index: {int: int} = {}
-        if s[i + 6] > 0:
-            for z in 0..c:
-                index[names[z]] = z
-        n.scopes.push(Scope(s[i], s[i + 1] == 1, s[i + 2], s[i + 3], names, s[a + c..a + c * 2], s[a + c * 2..a + c * 3], s[i + 4], index))
-        i = a + c * 3
+    while i < len(s):                                # (most of an app's are never asked for)
+        n.scopes.push(Scope(s[i], s[i + 1] == 1, s[i + 2], s[i + 3], [], [], [], s[i + 4], {}, i))
+        i += 7 + s[i + 5] * 3
+    n.kept.scopes = s
     t = part(fd, head, 14, 0, &bad)
     for z in 0..len(t) / 2:
         n.trans[t[z * 2]] = t[z * 2 + 1]
@@ -213,7 +241,10 @@ fn load_image(path: str) [Vm]:                   # [] when there is none
     js_image_close(fd)
     if bad:
         return []
+    n.jit = new_jit()
+    jit_mode(&n)
     n.rest_n = 0
     grow_old(&n)
     n.major = n.top * 2
+    n.loop.cmajor = n.ctop * 2
     return [n]

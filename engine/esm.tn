@@ -8,6 +8,7 @@ fn blank_tokens(vm: mut Vm, a: int, b: int):     # they become ";"
         set_tok(&vm, i, (vm.toks[i - vm.tok0] & NL) | T_OP | (59 << 8))
 
 fn push_name(vm: mut Vm, s: int, name: int, kind: int, reg: int):
+    open_scopes(&vm, s)
     k = len(vm.scopes[s].names)
     if k == 12:
         for i in 0..12:
@@ -64,7 +65,7 @@ fn load_esm(vm: mut Vm, name: str, src: str) int:
     others: [int] = []
     stars: [int] = []
     asks: [int] = []
-    vm.scopes.push(Scope(-1, false, 0, -1, [], [], [], 0, {}))
+    vm.scopes.push(Scope(-1, false, 0, -1, [], [], [], 0, {}, -1))
     s = len(vm.scopes) - 1
     mine: [int] = []                             # name outside, name here
     i = first

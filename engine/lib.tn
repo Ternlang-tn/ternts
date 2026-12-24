@@ -463,15 +463,45 @@ fn is_frozen(vm: mut Vm, o: int, how: int) bool:
 
 # ---------------------------------------------------------------- JSON
 
-fn json_error(vm: mut Vm, p: int, i: int) int:
-    if not vm.throwing:
-        if i >= vm.heap[p + 1]:
-            throw_error(&vm, "SyntaxError", "Unexpected end of JSON input")
-        else:
-            c = ""
-            utf8(&c, unit(vm, p, i))
-            throw_error(&vm, "SyntaxError", f"Unexpected token '{c}' in JSON at position {i}")
+# What is wrong with the text, in V8's words (servers send them to their clients). Without `why`: the character there.
+fn json_error(vm: mut Vm, p: int, i: int, why: str) int:
+    if vm.throwing:
+        return UNDEF
+    n = vm.heap[p + 1]
+    if why != "":
+        line = 1
+        column = 1
+        for k in 0..min(i, n):
+            column += 1
+            if unit(vm, p, k) == 10:
+                line += 1
+                column = 1
+        throw_error(&vm, "SyntaxError", f"{why}{" JSON" if why.ends_with(" after") else " in JSON"} at position {i} (line {line} column {column})")
+        return UNDEF
+    whole = json_piece(vm, p, 0, n) if n < 21 else ""
+    if whole == "undefined" or whole == "NaN" or whole == "Infinity" or whole == "[object Object]":
+        throw_error(&vm, "SyntaxError", f"\"{whole}\" is not valid JSON")
+    elif i >= n:
+        throw_error(&vm, "SyntaxError", "Unexpected end of JSON input")
+    else:
+        a = max(i - 10, 0) if n >= 21 else 0     # (of a long text only what is around it)
+        b = min(i + 10, n) if n >= 21 else n
+        before = "..." if a > 0 else ""
+        after = "..." if b < n else ""
+        throw_error(&vm, "SyntaxError", f"Unexpected token '{json_piece(vm, p, i, i + 1)}', {before}\"{json_piece(vm, p, a, b)}\"{after} is not valid JSON")
     return UNDEF
+
+fn json_piece(vm: Vm, p: int, a: int, b: int) str:
+    out = ""
+    i = a
+    while i < b:
+        c = unit(vm, p, i)
+        if c >> 10 == 54 and i + 1 < b and unit(vm, p, i + 1) >> 10 == 55:
+            c = 65536 + ((c & 1023) << 10) + (unit(vm, p, i + 1) & 1023)
+            i += 1
+        utf8(&out, c)
+        i += 1
+    return out
 
 fn json_ws(vm: Vm, p: int, i0: int) int:
     i = i0
@@ -486,7 +516,7 @@ fn json_read(vm: mut Vm, s: int, p: int, at: mut int) int:
     at = json_ws(vm, p, at)
     n = vm.heap[p + 1]
     if at >= n:
-        return json_error(&vm, p, at)
+        return json_error(&vm, p, at, "")
     c = unit(vm, p, at)
     match c:
         34:
@@ -497,14 +527,16 @@ fn json_read(vm: mut Vm, s: int, p: int, at: mut int) int:
             if at < n and unit(vm, p, at) == 125:
                 at += 1
                 return o
+            first = true
             while not vm.throwing:
                 at = json_ws(vm, p, at)
                 if at >= n or unit(vm, p, at) != 34:
-                    return json_error(&vm, p, at)
+                    return json_error(&vm, p, at, "Expected property name or '}'" if first else "Expected double-quoted property name")
+                first = false
                 k = json_string(&vm, s, p, &at)
                 at = json_ws(vm, p, at)
                 if at >= n or unit(vm, p, at) != 58:
-                    return json_error(&vm, p, at)
+                    return json_error(&vm, p, at, "Expected ':' after property name")
                 at += 1
                 v = json_read(&vm, s, p, &at)
                 if vm.throwing:
@@ -518,7 +550,7 @@ fn json_read(vm: mut Vm, s: int, p: int, at: mut int) int:
                 if at < n and unit(vm, p, at) == 125:
                     at += 1
                     return o
-                return json_error(&vm, p, at)
+                return json_error(&vm, p, at, "Expected ',' or '}' after property value")
         91:
             a = new_array(&vm, 4)
             at = json_ws(vm, p, at + 1)
@@ -537,28 +569,62 @@ fn json_read(vm: mut Vm, s: int, p: int, at: mut int) int:
                 if at < n and unit(vm, p, at) == 93:
                     at += 1
                     return a
-                return json_error(&vm, p, at)
+                return json_error(&vm, p, at, "Expected ',' or ']' after array element")
+        116:
+            return json_word(&vm, p, &at, "true", TRUE)
+        102:
+            return json_word(&vm, p, &at, "false", FALSE)
+        110:
+            return json_word(&vm, p, &at, "null", NULL)
         _:
-            for w, v in {"true": TRUE, "false": FALSE, "null": NULL}:
-                if at + len(w) <= n:
-                    k = 0
-                    while k < len(w) and unit(vm, p, at + k) == w.byte(k):
-                        k += 1
-                    if k == len(w):
-                        at += k
-                        return v
-            e = at
-            while e < n and (unit(vm, p, e) == 45 or unit(vm, p, e) == 43 or unit(vm, p, e) == 46 or (unit(vm, p, e) >= 48 and unit(vm, p, e) <= 57) or unit(vm, p, e) | 32 == 101):
-                e += 1
-            if e == at:
-                return json_error(&vm, p, at)
-            v = sub_str(&vm, s, at, e)
-            t = text(&vm, v)
-            if number_length(t) != len(t) or t.starts_with("+") or t.starts_with("."):
-                return json_error(&vm, p, at)
-            at = e
-            return num_v(parse_num(t))
+            return json_number(&vm, s, p, &at)
     return UNDEF
+
+fn json_word(vm: mut Vm, p: int, at: mut int, w: str, v: int) int:
+    for k in 0..len(w):
+        if at + k >= vm.heap[p + 1] or unit(vm, p, at + k) != w.byte(k):
+            return json_error(&vm, p, at + k, "")
+    at += len(w)
+    return v
+
+fn json_digits(vm: Vm, p: int, i0: int) int:     # where the digits from i0 on end
+    i = i0
+    while i < vm.heap[p + 1] and unit(vm, p, i) >= 48 and unit(vm, p, i) <= 57:
+        i += 1
+    return i
+
+fn json_number(vm: mut Vm, s: int, p: int, at: mut int) int:
+    n = vm.heap[p + 1]
+    i = at
+    minus = unit(vm, p, i) == 45
+    if minus:
+        i += 1
+    e = json_digits(vm, p, i)
+    if e == i:
+        return json_error(&vm, p, i, "No number after minus sign" if minus else "")
+    if unit(vm, p, i) == 48 and e > i + 1:
+        return json_error(&vm, p, i + 1, "Unexpected number")
+    if e - i <= 9 and (e == n or unit(vm, p, e) != 46 and unit(vm, p, e) | 32 != 101) and not (minus and unit(vm, p, i) == 48):
+        x = 0                                    # (a small whole number, as most are)
+        for k in i..e:
+            x = x * 10 + unit(vm, p, k) - 48
+        at = e
+        return int_v(0 - x if minus else x)
+    if e < n and unit(vm, p, e) == 46:
+        i = e + 1
+        e = json_digits(vm, p, i)
+        if e == i:
+            return json_error(&vm, p, i, "Unterminated fractional number")
+    if e < n and unit(vm, p, e) | 32 == 101:
+        i = e + 1
+        if i < n and (unit(vm, p, i) == 43 or unit(vm, p, i) == 45):
+            i += 1
+        e = json_digits(vm, p, i)
+        if e == i:
+            return json_error(&vm, p, i, "Exponent part is missing a number")
+    v = sub_str(&vm, s, at, e)
+    at = e
+    return num_v(parse_num(text(&vm, v)))
 
 fn json_string(vm: mut Vm, s: int, p: int, at: mut int) int:
     n = vm.heap[p + 1]
@@ -576,7 +642,9 @@ fn json_string(vm: mut Vm, s: int, p: int, at: mut int) int:
         if c < 32:
             break
         i += 1
-        if c == 92 and i < n:
+        if c == 92:
+            if i == n:
+                return json_error(&vm, p, i, "")
             e = unit(vm, p, i)
             i += 1
             match e:
@@ -595,16 +663,16 @@ fn json_string(vm: mut Vm, s: int, p: int, at: mut int) int:
                     for k in 0..4:
                         h = hex_of(unit(vm, p, i + k)) if i + k < n and unit(vm, p, i + k) < 128 else -1
                         if h < 0:
-                            return json_error(&vm, p, i)
+                            return json_error(&vm, p, i + k, "Bad Unicode escape" if i + k < n else "Unterminated string")
                         c = c * 16 + h
                     i += 4
                 34 | 92 | 47:
                     c = e
                 _:
-                    return json_error(&vm, p, i - 1)
+                    return json_error(&vm, p, i - 1, "Bad escaped character")
         out.push(c)
     if i >= n or unit(vm, p, i) != 34:
-        return json_error(&vm, p, i)
+        return json_error(&vm, p, i, "Bad control character in string literal" if i < n else "Unterminated string")
     at = i + 1
     return units_v(&vm, out)
 
@@ -840,27 +908,229 @@ fn radix_text(x: float, base: int) str:
                 break
     return "-" + out if x < 0.0 else out
 
+fn token_end(s: str, at: int) int:               # after the token there: a function may end with a name, a number or a text
+    c = s.byte(at)
+    i = at + 1
+    if c == 34 or c == 39:
+        while i < len(s) and s.byte(i) != c:
+            i += 2 if s.byte(i) == 92 else 1
+        return min(i + 1, len(s))
+    if is_name(c) or c >= 48 and c <= 57:
+        while i < len(s) and (is_name(s.byte(i)) or s.byte(i) >= 48 and s.byte(i) <= 57 or s.byte(i) == 46 and c <= 57):
+            i += 1
+    return i
+
+fn is_name(c: int) bool:
+    return c >= 97 and c <= 122 or c >= 65 and c <= 90 or c == 95 or c == 36 or c == 35 or c >= 128
+
 fn new_bytes(vm: mut Vm, n: int) int:
     p = vm.p_bytes
     o = new_of(&vm, p, C_BYTES)
+    if not vm.addon.on and vm.ctop + n > len(vm.chars) - 1048576:
+        vm.climit = 0                            # (all is collected as soon as that can be done)
+        vm.loop.cmajor = 0
+        throw_error(&vm, "RangeError", "Array buffer allocation failed")
+        put_raw(&vm, addr(o) + O_DATA, 0)
+        put_raw(&vm, addr(o) + O_EXTRA, 0)
+        return o
     start = vm.ctop
+    if vm.addon.on:                              # where C may keep its address
+        start = still(&vm, n) if n > 0 else 0
+    else:
+        vm.ctop += n
     for i in 0..n:                               # (it may have been used before)
         vm.chars[start + i] = 0
     put_raw(&vm, addr(o) + O_DATA, start)
     put_raw(&vm, addr(o) + O_EXTRA, n)
-    vm.ctop += n
     return o
 
 fn bytes_of(vm: mut Vm, s: str) int:
     o = new_bytes(&vm, len(s))
     p = vm.heap[addr(o) + O_DATA]
-    for i in 0..len(s):
-        vm.chars[p + i] = byte(s.byte(i))
+    js_copy_in(&vm.chars, p, s, len(s))
     return o
+
+# Copies n bytes from one Uint8Array to another; they may be of the same buffer and overlap.
+fn blit(vm: mut Vm, to: int, at: int, from_: int, start: int, n: int):
+    d = vm.heap[to + O_DATA] + at
+    s = vm.heap[from_ + O_DATA] + start
+    if n <= 0 or at < 0 or start < 0 or at + n > vm.heap[to + O_EXTRA] or start + n > vm.heap[from_ + O_EXTRA]:
+        return
+    if d < vm.cmark:                             # (older than a mark: what was there is noted, undo.tn)
+        for i in 0..n:
+            k = n - 1 - i if d > s else i
+            x = int(vm.chars[s + k])
+            poke(&vm, d + k, x)
+    elif d > s and d < s + n:
+        for i in 0..n:
+            vm.chars[d + n - 1 - i] = vm.chars[s + n - 1 - i]
+    else:
+        for i in 0..n:
+            vm.chars[d + i] = vm.chars[s + i]
+
+fn compare_bytes(vm: Vm, a: int, b: int) int:
+    p = vm.heap[a + O_DATA]
+    q = vm.heap[b + O_DATA]
+    n = vm.heap[a + O_EXTRA]
+    m = vm.heap[b + O_EXTRA]
+    for i in 0..min(n, m):
+        if vm.chars[p + i] != vm.chars[q + i]:
+            return -1 if vm.chars[p + i] < vm.chars[q + i] else 1
+    return -1 if n < m else 1 if n > m else 0
+
+fn find_bytes(vm: Vm, a: int, b: int, from_: int) int:   # where b begins in a, from there on; or -1
+    p = vm.heap[a + O_DATA]
+    q = vm.heap[b + O_DATA]
+    m = vm.heap[b + O_EXTRA]
+    first = vm.chars[q]
+    for i in from_..vm.heap[a + O_EXTRA] - m + 1:
+        if vm.chars[p + i] == first:
+            k = 1
+            while k < m and vm.chars[p + i + k] == vm.chars[q + k]:
+                k += 1
+            if k == m:
+                return i
+    return -1
+
+fn one_byte_str(vm: mut Vm, p: int, n: int) int:         # a string of the bytes there, each a character
+    if n == 0:
+        return vm.one[256]
+    if n == 1:
+        return vm.one[int(vm.chars[p])]
+    off = vm.ctop
+    for i in 0..n:
+        vm.chars[off + i] = vm.chars[p + i]
+    vm.ctop += n
+    return str_cell(&vm, S_ONE, n, off)
+
+fn low_bytes(vm: mut Vm, v: int) int:                    # a string's characters as bytes, what is above 255 cut off
+    p = flat(&vm, v)
+    n = vm.heap[p + 1]
+    q = vm.heap[p + 2]
+    one = vm.heap[p] == S_ONE
+    o = new_bytes(&vm, n)
+    d = vm.heap[addr(o) + O_DATA]
+    if one:
+        for i in 0..n:
+            vm.chars[d + i] = vm.chars[q + i]
+    else:
+        for i in 0..n:
+            c = unit(vm, p, i)
+            vm.chars[d + i] = byte(c & 255)
+    return o
+
+fn hex_text(vm: mut Vm, o: int) int:
+    n = vm.heap[o + O_EXTRA]
+    p = vm.heap[o + O_DATA]
+    if n == 0:
+        return vm.one[256]
+    off = vm.ctop
+    for i in 0..n:
+        c = int(vm.chars[p + i])
+        h = c >> 4
+        l = c & 15
+        vm.chars[off + i * 2] = byte(h + 48 if h < 10 else h + 87)
+        vm.chars[off + i * 2 + 1] = byte(l + 48 if l < 10 else l + 87)
+    vm.ctop += n * 2
+    return str_cell(&vm, S_ONE, n * 2, off)
+
+const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+fn base64_text(vm: mut Vm, o: int) int:
+    n = vm.heap[o + O_EXTRA]
+    p = vm.heap[o + O_DATA]
+    if n == 0:
+        return vm.one[256]
+    off = vm.ctop
+    w = off
+    i = 0
+    while i < n:
+        a = int(vm.chars[p + i])
+        b = int(vm.chars[p + i + 1]) if i + 1 < n else 0
+        c = int(vm.chars[p + i + 2]) if i + 2 < n else 0
+        vm.chars[w] = byte(B64.byte(a >> 2))
+        vm.chars[w + 1] = byte(B64.byte((a & 3) << 4 | b >> 4))
+        vm.chars[w + 2] = byte(B64.byte((b & 15) << 2 | c >> 6) if i + 1 < n else 61)
+        vm.chars[w + 3] = byte(B64.byte(c & 63) if i + 2 < n else 61)
+        w += 4
+        i += 3
+    vm.ctop = w
+    return str_cell(&vm, S_ONE, w - off, off)
 
 fn bytes_text(vm: Vm, o: int) str:
     p = vm.heap[addr(o) + O_DATA]
     return vm.chars[p..p + vm.heap[addr(o) + O_EXTRA]].to_str()
+
+extern "unistd.h":
+    fn _c_write(fd: int, data: str, n: int) int = "write"
+
+# Writes text as it is to stdout or stderr, after anything print() holds.
+fn write_raw(fd: int, s: str):
+    os.flush()
+    done = 0
+    while done < len(s):
+        n = _c_write(fd, s[done..len(s)], len(s) - done)
+        if n <= 0:
+            return
+        done += n
+
+# What Error.prepareStackTrace makes of the stack, when a script has set one.
+fn prepare_stack(vm: mut Vm, e: int):
+    k = atom(&vm, "Error")
+    g = vm.global
+    error = get(&vm, g, k)
+    if not is_obj(error):
+        return
+    k = atom(&vm, "prepareStackTrace")
+    if not has(&vm, error, k):
+        return
+    f = get(&vm, error, k)
+    k = atom(&vm, "%prepare")
+    helper = get(&vm, error, k)
+    if is_callable(vm, f) and is_callable(vm, helper):
+        text = get(&vm, e, K_STACK)
+        v = call_fn(&vm, helper, UNDEF, [e, text])
+        if not vm.throwing:
+            define(&vm, addr(e), K_STACK, v, A_HIDDEN)
+
+# How many bytes from i are one UTF-8 character; -n: the n bytes there are one broken one.
+fn utf8_step(s: str, i: int) int:
+    c = s.byte(i)
+    if c < 128:
+        return 1
+    if c < 0xc2 or c > 0xf4:
+        return -1
+    n = 2 if c < 0xe0 else 3 if c < 0xf0 else 4
+    lo = 0xa0 if c == 0xe0 else 0x90 if c == 0xf0 else 0x80
+    hi = 0x9f if c == 0xed else 0x8f if c == 0xf4 else 0xbf
+    for k in 1..n:
+        if i + k >= len(s) or s.byte(i + k) < lo or s.byte(i + k) > hi:
+            return -k
+        lo = 0x80
+        hi = 0xbf
+    return n
+
+# Bytes read as UTF-8, broken sequences as U+FFFD (what TextDecoder and Buffer give).
+fn utf8_clean(s: str) str:
+    i = 0
+    while i < len(s):
+        n = utf8_step(s, i)
+        if n < 0:
+            break
+        i += n
+    if i == len(s):
+        return s
+    out = [s[0..i]]
+    start = i
+    while i < len(s):
+        n = utf8_step(s, i)
+        if n < 0:
+            out.push(s[start..i])
+            out.push("\u{FFFD}")
+            start = i - n
+        i += n if n > 0 else -n
+    out.push(s[start..i])
+    return "".join(out)
 
 # A function made from source text; its parameters are the module wrapper's.
 fn load_module(vm: mut Vm, name: str, src: str) int:
@@ -883,6 +1153,8 @@ fn is_ctor(vm: mut Vm, f0: int) bool:            # can it be called with `new`?
     if class_of(vm, f) == C_FUNC:
         k = vm.fns[vm.heap[addr(f) + O_DATA]].kind
         return k & F_CTOR != 0 or k & (F_ARROW | F_METHOD | F_GEN | F_ASYNC) == 0
+    if class_of(vm, f) == C_NATIVE and vm.heap[addr(f) + O_DATA] == N_ADDONFN:
+        return true
     yes, x, a = own(&vm, f, K_PROTOTYPE)
     return yes
 
@@ -1077,9 +1349,15 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             if is_obj(this) and class_of(vm, this) == C_FUNC:
                 g = vm.fns[vm.heap[addr(this) + O_DATA]]
                 look_at(&vm, g.start)
+            # The library's own functions are built-ins: their text isn't shown (libraries test for this).
+            if is_obj(this) and class_of(vm, this) == C_FUNC and not vm.srcs[vm.cur].name.starts_with("<library"):
+                g = vm.fns[vm.heap[addr(this) + O_DATA]]
                 a = vm.tpos[g.start - vm.tok0] & LOW32
-                b = vm.tpos[max(g.finish - 1, g.start) - vm.tok0] & LOW32
-                return str_v(&vm, vm.src[a..b + 1])
+                last = max(g.finish - 1, g.start)
+                if g.kind & F_CTOR != 0:          # a class: all of it, not just its constructor
+                    last = mate(vm, class_open(vm, g.start))
+                b = vm.tpos[last - vm.tok0] & LOW32
+                return str_v(&vm, vm.src[a..token_end(vm.src, b)])
             nm = get(&vm, this, K_NAME)
             s = "function " + to_text(&vm, nm) + "() { [native code] }"
             return str_v(&vm, s)
@@ -1096,7 +1374,10 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
         N_ESM:  # $.esm 2
             name = to_text(&vm, a0)
             src = to_text(&vm, a1)
-            return load_esm(&vm, name, src)
+            m = load_esm(&vm, name, src)
+            if vm.kept.dir != "" and is_kept(name) and not vm.throwing:
+                note_source(&vm, KEPT_ESM | KEPT_ESMISH)
+            return m
         N_PLACE:  # $.place 0
             p = new_place(&vm)
             return small(p)
@@ -1136,7 +1417,21 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
         N_COMPILE:  # $.compile 2
             name = to_text(&vm, a0)
             src = to_text(&vm, a1)
-            return load_module(&vm, name, src)
+            m = load_module(&vm, name, src)
+            if vm.kept.dir != "" and is_kept(name) and not vm.throwing:
+                note_source(&vm, 0)
+            return m
+        N_KEPT:  # $.kept 2
+            if not vm.kept.on:
+                return UNDEF
+            p = to_text(&vm, a0)
+            return kept_module(&vm, p, a1 == TRUE)
+        N_KEPTISH:  # $.kept_esm 1
+            if not vm.kept.on:
+                return UNDEF
+            p = to_text(&vm, a0)
+            k = kept_at(&vm, p)
+            return bool_v(vm.kept.how[k] & KEPT_ESMISH != 0) if k >= 0 else UNDEF
         # ------------------------------------------------ Array
         N_ARRAY:  # Array 1
             a = new_array(&vm, 2)
@@ -1289,6 +1584,10 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
         N_LASTINDEX:  # Array.prototype.lastIndexOf 1
             xs = list_like(&vm, this)
             i = len(xs) - 1
+            if n > 1:                                  # where to start, from the end if negative
+                x = to_num(&vm, a1)
+                start = int(max(min(x, 4.0e15), -4.0e15)) if x == x else 0
+                i = min(i, start if start >= 0 else len(xs) + start)
             while i >= 0:
                 if same(&vm, xs[i], a0):
                     return small(i)
@@ -1332,9 +1631,43 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             vm.jobs.push(a0)
             vm.jobs.push(a1)
             return UNDEF
-        N_PROMISE:  # $.promise 1
-            p = vm.p_promise
-            return new_of(&vm, a0 if is_obj(a0) else p, C_PROMISE)
+        N_NEWPROMISE:  # Promise 1
+            return construct_promise(&vm, a0, target, direct)
+        N_THEN:  # Promise.prototype.then 2
+            return then(&vm, this, a0, a1)
+        N_CATCH:  # Promise.prototype.catch 1
+            t = get(&vm, this, K_THEN)
+            return call_fn(&vm, t, this, [UNDEF, a0]) if not vm.throwing else UNDEF
+        N_RESOLVE:  # Promise.resolve 1
+            return promise_of(&vm, a0) if is_native(vm, this, N_NEWPROMISE) else from_library(&vm, "resolve", [this, a0])
+        N_YES | N_NO:  # $.yes 1, $.no 1
+            settler(&vm, f, a0, id)
+            return UNDEF
+        N_SPECIES:  # $.species 0
+            return this
+        N_PROMISE:  # $.promise 0
+            p = new_promise(&vm)
+            yes, no = settlers(&vm, p)
+            return array_v(&vm, [p, yes, no])
+        N_AFTER:  # $.after 3
+            x = arg(vm, at, n, 2)
+            vm.clean = direct
+            after(&vm, a0, a1, x)
+            return UNDEF
+        N_WHEN:  # $.when 3
+            x = arg(vm, at, n, 2)
+            r = react(&vm, R_CALL, a0, a1, x, UNDEF)
+            when(&vm, a0, r)
+            return UNDEF
+        N_STANDING:  # $.standing 1
+            return small(standing(vm, a0))
+        N_OUTCOME:  # $.outcome 1
+            return vm.heap[addr(a0) + O_DATA]
+        N_ASYNC:  # $.async 1
+            return start_async(&vm, a0, direct)
+        N_CARRIES:  # $.carries 0
+            vm.loop.carries = true
+            return UNDEF
         N_CLASSOF:  # $.class 1
             return small(class_of(vm, a0)) if is_obj(a0) else small(-1)
         # ------------------------------------------------ String
@@ -1618,6 +1951,9 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
         N_ATAN | N_ASIN | N_ACOS:  # Math.atan 1, Math.asin 1, Math.acos 1
             x = to_num(&vm, a0)
             return num_v(atan(x) if id == N_ATAN else asin(x) if id == N_ASIN else acos(x))
+        N_MATHS:  # $.maths 2
+            x = to_num(&vm, a1)
+            return num_v(js_maths(as_int(a0), x))
         N_ATAN2:  # Math.atan2 2
             y = to_num(&vm, a0)
             x = to_num(&vm, a1)
@@ -1678,7 +2014,7 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             if not vm.throwing:
                 i = json_ws(vm, p, i)
                 if i < vm.heap[p + 1]:
-                    return json_error(&vm, p, i)
+                    return json_error(&vm, p, i, "Unexpected non-whitespace character after")
             return v
         N_JSTR:  # JSON.stringify 3
             gap = ""
@@ -1765,9 +2101,15 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
                     x = get(&vm, a1, k)
                     define(&vm, addr(e), k, x, A_HIDDEN)
             set_stack(&vm, e)
+            prepare_stack(&vm, e)
             return e
-        N_CAPTURE:  # Error.captureStackTrace 1
-            set_stack(&vm, a0)
+        N_CAPTURE:  # Error.captureStackTrace 2
+            above = vm.heap[addr(a1) + O_DATA] if is_obj(a1) and class_of(vm, a1) == C_FUNC else -1
+            if is_obj(a0):
+                set_stack_above(&vm, a0, above)
+                prepare_stack(&vm, a0)
+            else:
+                type_error(&vm, "Invalid argument")
             return UNDEF
         N_REGEXP:  # RegExp 2
             s = a0
@@ -1785,12 +2127,38 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             return r
         N_EXEC:  # $.exec 1
             return exec(&vm, this, a0)
+        N_RXTEST:  # $.rx_test 1
+            e = get(&vm, this, vm_exec(vm)) if is_obj(this) else UNDEF
+            if vm.throwing:
+                return UNDEF
+            if is_native(vm, e, N_EXEC) and class_of(vm, this) == C_REGEXP:
+                return bool_v(exec_as(&vm, this, a0, false) != NULL)
+            return from_library(&vm, "test_by", [this, a0])
+        N_RXREPLACE:  # $.rx_replace 2
+            return rx_replace(&vm, this, a0, a1)
+        N_SREPLACE:  # String.prototype.replace 2
+            if is_obj(a0):
+                k = vm.sym_replace
+                g = get(&vm, a0, k)
+                if vm.throwing:
+                    return UNDEF
+                if g != UNDEF and g != NULL:
+                    return rx_replace(&vm, a0, this, a1) if is_native(vm, g, N_RXREPLACE) else call_fn(&vm, g, a0, [this, a1])
+            if is_str(this) and is_str(a0) and is_str(a1):
+                dollar = vm.one[36]
+                if find_str(&vm, a1, dollar, 0) < 0:
+                    i = find_str(&vm, this, a0, 0)
+                    if i < 0:
+                        return this
+                    x = sub_str(&vm, this, 0, i)
+                    y = sub_str(&vm, this, i + str_len(vm, a0), str_len(vm, this))
+                    x = concat(&vm, x, a1)
+                    return concat(&vm, x, y)
+            return from_library(&vm, "replace_text", [this, a0, a1])
         N_RXFLAGS:  # $.regex_flags 0
             return flags_v(&vm, this)
         N_RXSOURCE:  # $.regex_source 0
             return vm.heap[addr(this) + O_EXTRA]
-        N_REPLACE:  # $.replace 2
-            return replace_all(&vm, this, a0, a1)
         # ------------------------------------------------ bytes
         N_BYTES:  # $.bytes 1
             if is_num(a0):
@@ -1828,11 +2196,34 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             for i in 0..len(xs):
                 elem_set(&vm, addr(a0), to + i, xs[i])
             return a0
+        N_BLIT:  # $.blit 5
+            if not (is_obj(arg(vm, at, n, 2)) and class_of(vm, arg(vm, at, n, 2)) == C_BYTES):
+                type_error(&vm, "these aren't bytes")
+                return UNDEF
+            src = addr(arg(vm, at, n, 2))
+            x = iarg(&vm, at, n, 3, 0)
+            y = iarg(&vm, at, n, 4, 0)
+            blit(&vm, addr(a0), as_int(a1), src, x, y)
+            return a0
+        N_COMPAREBYTES:  # $.compare_bytes 2
+            return small(compare_bytes(vm, addr(a0), addr(a1)))
+        N_FINDBYTES:  # $.find_bytes 3
+            return small(find_bytes(vm, addr(a0), addr(a1), as_int(arg(vm, at, n, 2))))
+        N_LATIN:  # $.latin 1
+            p = vm.heap[addr(a0) + O_DATA]
+            k = vm.heap[addr(a0) + O_EXTRA]
+            return one_byte_str(&vm, p, k)
+        N_UNLATIN:  # $.unlatin 1
+            return low_bytes(&vm, a0)
+        N_HEX:  # $.hex 1
+            return hex_text(&vm, addr(a0))
+        N_BASE64:  # $.base64 1
+            return base64_text(&vm, addr(a0))
         N_UTF8:  # $.utf8 1
             s = to_text(&vm, a0)
             return bytes_of(&vm, s)
         N_UNUTF8:  # $.text 1
-            return str_v(&vm, bytes_text(vm, a0))
+            return str_v(&vm, utf8_clean(bytes_text(vm, a0)))
         N_SUBBYTES:  # $.sub_bytes 3
             p = proto_of(vm, addr(a0))
             kind = elem_kind(vm, addr(a0))
@@ -1849,11 +2240,20 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
         # ------------------------------------------------ the system
         N_PRINT:  # $.print 2
             s = to_text(&vm, a0)
-            if a1 == TRUE:
+            if vm.engine != 0:
+                worker_out(vm, a1 == TRUE, s + "\n")
+            elif a1 == TRUE:
                 os.flush()
                 os.eprint(s)
             else:
                 print(s)
+            return UNDEF
+        N_RAW:  # $.raw 2
+            s = to_text(&vm, a0)
+            if vm.engine != 0:
+                worker_out(vm, a1 == TRUE, s)
+            else:
+                write_raw(2 if a1 == TRUE else 1, s)
             return UNDEF
         N_READ:  # $.read 1
             p = to_text(&vm, a0)
@@ -1880,6 +2280,14 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
         N_EXISTS:  # $.exists 1
             p = to_text(&vm, a0)
             k = path_kind(p)
+            if k != 0 and not read_ok(&vm, p):
+                return small(0)
+            saw_kind(&vm, p, k)
+            return small(k)
+        N_LOOK:  # $.look 1
+            p = to_text(&vm, a0)
+            vm.kept.last = look(p)
+            k = vm.kept.last.kind
             if k != 0 and not read_ok(&vm, p):
                 return small(0)
             saw_kind(&vm, p, k)
@@ -1918,6 +2326,8 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
         N_ISESM:  # $.is_esm 1
             s = to_text(&vm, a0)
             return bool_v((starts_line(s, "import") or starts_line(s, "export")) and ts.is_es_module(s))
+        N_PART:  # $.part 1
+            return str_v(&vm, part_source(to_text(&vm, a0)))
         N_BUNDLED:  # $.bundled 0
             return str_v(&vm, VITE)
         N_REAL:  # $.real 1
@@ -1932,7 +2342,9 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             if vm.tracing or vm.lock.on:         # (what plugins look at is written down and checked in full)
                 return FALSE
             p = to_text(&vm, a0)
-            return bool_v(not fs.is_link(p))
+            if vm.kept.last.path != p:
+                vm.kept.last = look(p)
+            return bool_v(not vm.kept.last.link)
         N_LISTDIR:  # $.list_dir 1
             p = to_text(&vm, a0)
             out: [int] = []
@@ -1966,10 +2378,33 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             for x in l:
                 out.push(str_v(&vm, x))
             return array_v(&vm, out)
+        N_ASKED:  # $.asked 0
+            a = vm.asked
+            exe = str_v(&vm, a.exe)
+            lists: [int] = []
+            for l in [a.given, a.first, a.args]:
+                vs: [int] = []
+                for x in l:
+                    vs.push(str_v(&vm, x))
+                lists.push(array_v(&vm, vs))
+            kind = str_v(&vm, a.kind)
+            what = str_v(&vm, a.what)
+            return array_v(&vm, [exe, lists[0], lists[1], kind, what, bool_v(a.module), lists[2]])
+        N_CHECK:  # $.check 3
+            name = to_text(&vm, a0)
+            src = to_text(&vm, a1)
+            k = len(vm.fns)
+            _ = load_esm(&vm, name, src) if arg(vm, at, n, 2) == TRUE else load_module(&vm, name, src)
+            while k < len(vm.fns) and not vm.throwing:       # (functions are otherwise compiled when first called)
+                if vm.finfo[k * 8] < 0:
+                    compile_fn(&vm, k)
+                k += 1
+            return UNDEF
         N_ARGV:  # $.argv 0
             out: [int] = []
-            for x in os.args():
-                out.push(str_v(&vm, x))
+            for i, x in os.args():
+                if i == 0 or i > 2 or os.args()[1] != "--code":     # (js --code DIR FILE.js: FILE.js comes first)
+                    out.push(str_v(&vm, x))
             return array_v(&vm, out)
         N_NOW:  # $.now 0
             t = math.floor(max(time.now() * 1000.0, vm.now_low))
@@ -1978,8 +2413,17 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             return num_v(t)
         N_MONO:  # $.mono 0
             return num_v(mono_now(vm))
+        N_ADDON:  # $.addon 2
+            if vm.engine != 0:                   # (what napi.c knows is one thread's)
+                return UNDEF
+            p = text(&vm, a0)
+            return bool_v(load_addon(&vm, p, a1))
+        N_ADDONFN:  # $.addon_fn 0
+            vm.clean = direct
+            return call_addon(&vm, f, this, at, n, target)
         N_EXIT:  # $.exit 1
-            os.exit(iarg(&vm, at, n, 0, 0))
+            exit_engine(&vm, iarg(&vm, at, n, 0, 0))
+            return UNDEF
             return UNDEF
         N_HIDE:  # $.hide 3
             k = to_key(&vm, a1)
@@ -2000,6 +2444,21 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
         N_SLEEP:  # $.sleep 1
             task.sleep(int(to_num(&vm, a0)) + 1)
             return UNDEF
+        N_DATED:  # $.dated 1
+            # A Date's class, which Object.prototype.toString and libraries asking it go by.
+            o = addr(a0) + O_META
+            vm.heap[o] = (vm.heap[o] & ~0xFF) | C_DATE
+            return UNDEF
+        N_SECURE:  # $.random 1
+            vm.diced = true
+            return bytes_of(&vm, crypto.random_bytes(int(to_num(&vm, a0))))
+        N_PBKDF2:  # $.pbkdf2 4
+            # (password, salt, rounds, length), with SHA-256
+            rounds = vm.stack[at + 2]
+            length = vm.stack[at + 3]
+            count = int(to_num(&vm, rounds))
+            size = int(to_num(&vm, length))
+            return bytes_of(&vm, crypto.pbkdf2_sha256(bytes_text(vm, a0), bytes_text(vm, a1), count, size))
         N_HASH:  # $.hash 2
             s = bytes_text(vm, a1)
             match to_text(&vm, a0):
@@ -2063,10 +2522,25 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
         N_SYSTEM:  # $.system 0
             p = str_v(&vm, "darwin" if os.name() == "macos" else "win32" if os.name() == "windows" else os.name())
             return array_v(&vm, [p, small(os.cpu_count())])
-        N_COMPRESS:  # $.compress 2
+        N_COMPRESS:  # $.compress 3
             k = to_text(&vm, a0)
             x = bytes_text(vm, a1) if is_obj(a1) else to_text(&vm, a1)
-            return bytes_of(&vm, compress.gzip(x, 6) if k == "gzip" else compress.zlib(x, 6) if k == "zlib" else compress.deflate(x, 6))
+            lv = vm.stack[at + 2]
+            level = int(to_num(&vm, lv)) if n > 2 and lv != UNDEF else 6
+            level = 6 if level < 0 else level
+            return bytes_of(&vm, compress.gzip(x, level) if k == "gzip" else compress.zlib(x, level) if k == "zlib" else compress.deflate(x, level))
+        N_EXPAND:  # $.expand 3
+            # The bytes unpacked, or a string saying why they can't be.
+            k = to_text(&vm, a0)
+            x = bytes_text(vm, a1)
+            limit = vm.stack[at + 2]
+            most = int(to_num(&vm, limit))
+            r = compress.gunzip_max(x, most) if k == "gzip" else compress.unzlib_max(x, most) if k == "zlib" else compress.unzstd_max(x, most) if k == "zstd" else compress.inflate_max(x, most)
+            match r:
+                Ok(out):
+                    return bytes_of(&vm, out)
+                Err(why):
+                    return str_v(&vm, why)
         N_COMMAND:  # $.command 4
             rest = [vm.stack[at + 2], vm.stack[at + 3]]
             cmd = to_text(&vm, a0)
@@ -2087,6 +2561,38 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             e = str_v(&vm, r.err)
             w = str_v(&vm, cmd)
             return array_v(&vm, [small(r.status), o, e, w])
+        N_SYS:  # $.sys 1
+            return sys_object(&vm, a0 == TRUE)               # (sys.tn; plugins never ask: $ is not theirs)
+        N_SYSCALL:  # $.syscall 0
+            if vm.lock.on:                       # (plugins are never given these; and couldn't use them)
+                type_error(&vm, "not for plugins")
+                return UNDEF
+            op = vm.heap[addr(f) + O_EXTRA]
+            return syscall(&vm, op, at, n)
+        N_ATOMICS:  # $.atomics 0
+            return atomics_object(&vm)
+        N_ATOMIC:  # $.atomic 0
+            op = vm.heap[addr(f) + O_EXTRA]
+            return atomic(&vm, op, at, n)
+        N_CLONE:  # $.clone 5
+            # a value, the buffers and ports that move, the ports' numbers, clone.js's helper
+            m = [arg(vm, at, n, 1), arg(vm, at, n, 2), arg(vm, at, n, 3)]
+            h = arg(vm, at, n, 4)
+            p = to_packed(&vm, a0, items_of(vm, m[0]), items_of(vm, m[1]), items_of(vm, m[2]), h)
+            return from_packed(&vm, p.s, h) if not vm.throwing else UNDEF
+        N_SHARED:  # $.shared 3
+            # its prototype, how many bytes; where they are, when they're here already
+            x = iarg(&vm, at, n, 2, -1)
+            if x < 0:
+                return new_shared(&vm, a0, as_int(a1))
+            s = share_of(vm, x)
+            if as_int(a1) != 0 and (s < 0 or x != vm.share.at[s] or as_int(a1) > vm.share.sizes[s]):
+                type_error(&vm, "not shared memory")      # (never a view of anything else)
+                return UNDEF
+            return shared_at(&vm, a0, x, as_int(a1))
+        N_EMPTY:  # $.empty 1
+            empty_bytes(&vm, addr(a0))
+            return UNDEF
         N_MEM:  # $.memory 0
             return array_v(&vm, [int_v(vm.top - FIRST), int_v(vm.ctop), int_v(len(vm.code)), int_v(len(vm.fns))])
         _:
@@ -2137,7 +2643,13 @@ fn last_index(vm: mut Vm, r: int) int:
     v = get(&vm, r, k)
     return int(to_num(&vm, v))
 
+fn vm_exec(vm: Vm) int:
+    return vm.a_exec
+
 fn exec(vm: mut Vm, r: int, s0: int) int:        # RegExp.prototype.exec
+    return exec_as(&vm, r, s0, true)
+
+fn exec_as(vm: mut Vm, r: int, s0: int, all: bool) int:     # null, or what it found; just true if that is enough
     if not is_obj(r) or class_of(vm, r) != C_REGEXP:
         type_error(&vm, "Receiver is not a RegExp")
         return UNDEF
@@ -2156,7 +2668,17 @@ fn exec(vm: mut Vm, r: int, s0: int) int:        # RegExp.prototype.exec
         return NULL
     if moves:
         set(&vm, r, k, small(caps[1]))
-    return match_result(&vm, id, s, caps)
+    return match_result(&vm, id, s, caps) if all else TRUE
+
+fn rx_replace(vm: mut Vm, r: int, s0: int, w0: int) int:
+    if not is_obj(r) or class_of(vm, r) != C_REGEXP:
+        type_error(&vm, "Receiver is not a RegExp")
+        return UNDEF
+    s = to_str(&vm, s0)
+    w = w0
+    if not vm.throwing and not is_callable(vm, w):
+        w = to_str(&vm, w)
+    return replace_all(&vm, r, s, w) if not vm.throwing else UNDEF
 
 fn match_result(vm: mut Vm, id: int, s: int, caps: [int]) int:
     a = new_array(&vm, len(caps) / 2)

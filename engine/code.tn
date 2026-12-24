@@ -1,0 +1,267 @@
+# js: code kept between runs. A file with the library and an app's files prepared (texts, functions, what was compiled),
+# but none of it run: nothing an app read or made is in it, so it holds no secrets, and every process may start from the
+# same one, which it maps (image.tn). A file counts only while it is what it was: the same size and time, or,
+# in another checkout, the same text.
+import crypto
+import fs
+import json
+import os
+
+struct Kept:
+    dir: str                         # where such files are; "": none are used
+    root: str                        # the project
+    main: str                        # the program, by its place in the project
+    on: bool                         # this engine started from one
+    at: {str: int}                   # a file's path -> its source
+    what: [int]                      # by source: its function, or its place in vm.keep (an ES module), or -1
+    how: [int]                       # by source: KEPT_ESM, KEPT_ESMISH
+    size: [int]
+    time: [float]
+    fresh: int                       # how many files had to be read after all
+    was: [float]                     # by source: this checkout's file's time, once its text was found the same
+    learned: bool
+    scopes: [int]                    # the names of the scopes of the image it started from (image.tn)
+    last: Look                       # the path the loader asked about last: what follows needn't ask the system again
+
+struct Look:
+    path: str
+    kind: int                        # path_kind's
+    link: bool
+    size: int
+    time: float
+
+fn look(p: str) Look:
+    out = [0.0, 0.0, 0.0]
+    if js_look(p, &out):
+        return Look(p, int(out[0]) & 3, int(out[0]) & 4 != 0, int(out[1]), out[2])
+    i = fs.stat(p)
+    return Look(p, 0 if not i.exists else 2 if i.is_dir else 1, fs.is_link(p), i.size, i.modified)
+
+const KEPT_ESM = 1                   # read as an ES module
+const KEPT_ESMISH = 2                # looks like one, by its text
+
+fn nothing_kept() Kept:
+    return Kept("", "", "", false, {}, [], [], [], [], 0, [], false, [], Look("", 0, false, 0, 0.0))
+
+fn is_kept(p: str) bool:             # a program's file (one that is edited is read again, and the rest still kept)
+    return p.starts_with("/") and (p.ends_with(".js") or p.ends_with(".cjs") or p.ends_with(".mjs"))
+
+# The source kept for path p, if it is still what is there; else -1.
+fn kept_at(vm: mut Vm, p: str) int:
+    if not vm.kept.on or not (p in vm.kept.at):
+        return -1
+    k = vm.kept.at[p]
+    if vm.kept.time[k] == -1.0:      # looked at before
+        return k
+    if vm.kept.last.path != p:
+        vm.kept.last = look(p)
+    time_ = vm.kept.last.time
+    same = vm.kept.last.kind == 1 and vm.kept.last.size == vm.kept.size[k]
+    if same and time_ != vm.kept.time[k] and time_ != vm.kept.was[k]:
+        s = vm.srcs[k]
+        same = fs.read(p) + "\n" == (vm.texts[s.place..s.place + s.size].to_str() if s.size > 0 else s.text)
+        if same:
+            vm.kept.was[k] = time_
+            vm.kept.learned = true
+    if not same:
+        vm.kept.at.remove(p)
+        return -1
+    vm.kept.time[k] = -1.0
+    return k
+
+# It as `load_module` or `load_esm` would give it, or undefined.
+fn kept_module(vm: mut Vm, p: str, esm: bool) int:
+    k = kept_at(&vm, p)
+    if k < 0 or vm.kept.what[k] < 0 or (vm.kept.how[k] & KEPT_ESM != 0) != esm:
+        return UNDEF
+    w = vm.kept.what[k]
+    vm.kept.what[k] = -1             # (once: each run of a file has its own)
+    if esm:
+        return vm.keep[w]
+    return new_closure(&vm, w, 0)
+
+# Checkouts of one project share a file: it goes by where in the project this is, what package.json asks for, and the
+# engine that made it (another engine's code is not ours).
+fn code_file(dir: str, root: str, main: str) str:
+    i = fs.stat(os.executable())
+    cwd = os.cwd()
+    s = [main, cwd[min(len(root), len(cwd))..], fs.read(cwd + "/package.json"), str(i.size), str(i.modified)]
+    return dir + "/" + crypto.hex(crypto.sha256(pack(s))[..12])
+
+fn project_root() str:                           # the checkout this directory is in
+    d = fs.realpath(os.cwd())
+    top = d
+    while d != "" and d != "/":
+        if fs.exists(d + "/.git"):
+            return d
+        if fs.exists(d + "/package.json"):
+            top = d
+        d = folder(d)
+    return top
+
+fn times_file(vm: Vm) str:                       # what this checkout's files were found to be: only for the file it was
+    f = code_file(vm.kept.dir, vm.kept.root, vm.kept.main)
+    return f + "-" + crypto.hex(crypto.sha256(vm.kept.root + "\0" + str(fs.stat(f).modified))[..8])
+
+# What no program has started from for two weeks goes, and the oldest when there is more than KEEP_BYTES.
+const KEEP_BYTES = 3000000000
+
+fn note_used(f: str):                            # (not by the file's own time: that says which one it is)
+    if fs.stat(f + ".used").modified < time.now() - 43200.0:
+        fs.write(f + ".used", "")
+
+fn sweep_code(dir: str):
+    all: [(float, str, int)] = []
+    total = 0
+    for x in fs.list(dir):
+        if len(x) == 24:                         # (the others have its name and something after it)
+            i = fs.stat(dir + "/" + x)
+            all.push((max(i.modified, fs.stat(dir + "/" + x + ".used").modified), x, i.size))
+            total += i.size
+    all = all.sort_by(fn(a) a.0)
+    gone: {str: bool} = {}
+    for a in all:
+        if a.0 < time.now() - 1209600.0 or total > KEEP_BYTES:
+            gone[a.1] = true
+            total -= a.2
+    if len(gone) == 0:
+        return
+    for x in fs.list(dir):
+        if len(x) >= 24 and x[..24] in gone:
+            _ = fs.remove(dir + "/" + x)
+
+fn keep_times(vm: Vm):
+    if vm.kept.learned:
+        put_file(times_file(vm), json.encode(vm.kept.was))
+
+const WORTH_KEEPING = 200000                 # with less to read than this, there is nothing to gain
+
+struct Listed:                       # what to prepare next time
+    root: str
+    names: [str]
+    how: [int]
+    fns: [int]                       # source, first token in it
+
+# What this run used, for the next ones. "" when nothing is new.
+fn list_code(vm: Vm) str:
+    l = Listed(vm.kept.root, [], [], [])
+    if vm.kept.fresh * 20 <= len(vm.kept.at) or vm.kept.dir == "":
+        return ""
+    num: {int: int} = {}
+    text_ = 0
+    for k in 0..len(vm.srcs):
+        n = vm.srcs[k].name
+        how = vm.kept.how[k] if k < len(vm.kept.how) else -1
+        if how >= 0 or n == "<library>":
+            num[k] = len(l.names)
+            l.names.push(n)
+            l.how.push(max(how, 0))
+            if n != "<library>":
+                text_ += max(vm.srcs[k].size, len(vm.srcs[k].text))
+    for f in vm.fns:
+        if f.code >= 0:
+            k = source_at(vm, f.start)
+            if k in num:
+                l.fns.push(num[k])
+                l.fns.push(f.start - vm.srcs[k].tok0)
+    return json.encode(l) if text_ >= WORTH_KEEPING else ""
+
+fn note_source(vm: mut Vm, how: int):            # the source read last
+    while len(vm.kept.how) < len(vm.srcs):
+        vm.kept.how.push(-1)
+        vm.kept.what.push(-1)
+        vm.kept.size.push(0)
+        vm.kept.time.push(0.0)
+    vm.kept.how[len(vm.srcs) - 1] = how
+    vm.kept.fresh += 1
+
+fn prepare_code(list: str, to: str) bool:
+    l = Listed("", [], [], [])
+    if not json.decode(list, &l):
+        return false
+    vm = base_vm(true)
+    src_of: [int] = []
+    for i in 0..len(l.names):
+        n = l.names[i]
+        src_of.push(-1)
+        st = fs.stat(n)
+        text_ = PRELUDE if n == "<library>" else fs.read(n)
+        if text_ == "":
+            continue
+        k = len(vm.srcs)
+        w = -1
+        if l.how[i] & KEPT_ESM != 0:
+            v = load_esm(&vm, n, text_)
+            w = len(vm.keep)
+            vm.keep.push(v)
+        else:
+            _ = load_module(&vm, n, text_)
+            w = len(vm.fns) - 1
+        if vm.throwing or len(vm.srcs) != k + 1:
+            vm.throwing = false
+            w = -1
+        note_source(&vm, l.how[i])
+        vm.kept.what[len(vm.srcs) - 1] = w
+        vm.kept.size[len(vm.srcs) - 1] = st.size
+        vm.kept.time[len(vm.srcs) - 1] = st.modified
+        if w >= 0 and l.how[i] & KEPT_ESM == 0:  # (what an ES module imports is known only once it is joined to others:
+            src_of[i] = k                        # its functions are compiled then)
+    fn_at: {int: int} = {}
+    known = 0
+    for i in 0..len(l.fns) / 2:
+        k = src_of[l.fns[i * 2]]
+        if k < 0:
+            continue
+        while known < len(vm.fns):               # (compiling one makes those inside it known)
+            fn_at[vm.fns[known].start] = known
+            known += 1
+        tok = vm.srcs[k].tok0 + l.fns[i * 2 + 1]
+        if tok in fn_at and vm.finfo[fn_at[tok] * 8] < 0:
+            compile_fn(&vm, fn_at[tok])
+            vm.throwing = false                  # (it says so again if it is ever called)
+    vm.compiled = []
+    vm.kept.root = l.root
+    vm.kept.fresh = 0
+    collect(&vm)
+    return save_image(&vm, to)
+
+# An engine for a project: from its kept code if there is some, else a new one that notes what would be worth keeping.
+fn engine_for(dir: str, root: str, file: str) Vm:
+    main = fs.realpath(file)
+    if main.starts_with(root + "/"):
+        main = main[len(root)..]
+    got = load_image(code_file(dir, root, main))
+    if len(got) == 0:
+        vm = base_vm(false)
+        vm.kept.dir = dir
+        vm.kept.root = root
+        vm.kept.main = main
+        return vm
+    note_used(code_file(dir, root, main))
+    vm = got[0]
+    got = []
+    vm.kept.on = true
+    vm.kept.dir = dir
+    vm.kept.main = main
+    old = vm.kept.root
+    vm.kept.root = root
+    if old != root:                              # another checkout's: its files are here under this one's name
+        for k in 0..len(vm.srcs):
+            if vm.srcs[k].name.starts_with(old + "/"):
+                vm.srcs[k].name = root + vm.srcs[k].name[len(old)..]
+    was: [float] = []
+    if not json.decode(fs.read(times_file(vm)), &was) or len(was) != len(vm.kept.time):
+        was = [-2.0] * len(vm.kept.time)
+    vm.kept.was = was
+    lib_ = -1
+    for k in 0..len(vm.kept.how):
+        if vm.kept.how[k] >= 0:
+            if vm.srcs[k].name == "<library>":
+                lib_ = vm.kept.what[k]
+            else:
+                vm.kept.at[vm.srcs[k].name] = k
+    vm.cwd = os.cwd()
+    f = new_closure(&vm, lib_, 0)
+    d = vm.dollar
+    call_fn(&vm, f, UNDEF, [d])
+    return vm

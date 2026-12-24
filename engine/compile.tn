@@ -2,7 +2,8 @@
 # partner of every bracket is known, so what a tree would be needed for (is this an arrow function?
 # a pattern being assigned to? which variables do inner functions use?) is a look ahead.
 #
-# An instruction is a word: op | a << 8 | b << 24 | c << 40 (c signed). a and b are mostly registers.
+# An instruction is a word: op | a << 8 | b << 24 | c << 40 (c signed). a and b are mostly registers. The op is 7
+# bits; the 8th says that it met numbers that aren't kept as ints (run.tn, for jit.tn).
 
 # Fn.kind
 const F_ARROW = 1
@@ -21,11 +22,11 @@ const F_EVAL = 4096                  # eval's code: gives the last statement's v
 
 const NOREG = 0xFFFF
 
-const OP_MOV = 0
+const OP_MOV = 0                     # a = b (NOREG: this)
 const OP_LOADK = 1                   # a = consts[c]
 const OP_LOADI = 2                   # a = c
 const OP_LOADV = 3                   # a = undefined, null, false, true, hole: c
-const OP_THIS = 4
+const OP_ENTER = 4                   # goes on in machine code (jit.tn)
 const OP_SETTHIS = 5
 const OP_CALLEE = 6
 const OP_NEWT = 7
@@ -506,7 +507,7 @@ fn makes(op: int) bool:                          # does the instruction only wri
     if op >= OP_ADD and op < OP_ANEXT or (op >= OP_ADDK and op < OP_SWITCH):
         return op != OP_YSTAR and op != OP_SETA
     match op:
-        OP_MOV | OP_LOADK | OP_LOADI | OP_LOADV | OP_THIS | OP_CALLEE | OP_GETE | OP_GETU | OP_GETG | OP_GET | OP_GETX | OP_ARR | OP_OBJ | OP_CLOSURE | OP_CALL | OP_NEW | OP_CALLF | OP_ISNULL | OP_SEQC | OP_SNEC | OP_CALLV | OP_NEWV | OP_CAT | OP_NOT | OP_NEG | OP_TONUM | OP_BNOT | OP_TYPEOF | OP_INC | OP_DEC | OP_NEWT:
+        OP_MOV | OP_LOADK | OP_LOADI | OP_LOADV | OP_CALLEE | OP_GETE | OP_GETU | OP_GETG | OP_GET | OP_GETX | OP_ARR | OP_OBJ | OP_CLOSURE | OP_CALL | OP_NEW | OP_CALLF | OP_ISNULL | OP_SEQC | OP_SNEC | OP_CALLV | OP_NEWV | OP_CAT | OP_NOT | OP_NEG | OP_TONUM | OP_BNOT | OP_TYPEOF | OP_INC | OP_DEC | OP_NEWT:
             return true
         _:
             return false
@@ -564,7 +565,7 @@ fn need(vm: mut Vm, c: mut Cc, op: int):
 # ---------------------------------------------------------------- scopes
 
 fn new_scope(vm: mut Vm, c: Cc, parent: int) int:
-    vm.scopes.push(Scope(parent, false, 0, c.fn_, [], [], [], 0, {}))
+    vm.scopes.push(Scope(parent, false, 0, c.fn_, [], [], [], 0, {}, -1))
     return len(vm.scopes) - 1
 
 fn find_in(s: Scope, name: int) int:
@@ -837,6 +838,7 @@ fn is_arrow(vm: Vm, i: int) bool:
 fn compile_fn(vm: mut Vm, id: int):
     f = vm.fns[id]
     look_at(&vm, f.body)
+    open_scopes(&vm, f.scope)
     c = Cc(f.params, id, f.kind, -1, 0, 0, [], [], -1, 0, [], -1, {}, 0, 0, 0, [], false, [], -1)
     from_ = f.params if f.params > 0 else f.body
     if f.kind & F_FIELDS != 0:
@@ -939,7 +941,7 @@ fn compile_fn(vm: mut Vm, id: int):
         emit(vm, &c, OP_SLOPPY, 0, 0, 0)
     if (inner(c, K_THIS) or inner(c, K_SUPER)) and f.kind & F_ARROW == 0 and f.kind & F_DERIVED == 0:
         r = temp(&c)
-        emit(vm, &c, OP_THIS, r, 0, 0)
+        emit(vm, &c, OP_MOV, r, NOREG, 0)
         store_name(&vm, &c, K_THIS, r)
         c.nreg -= 1
     if has_name:
@@ -1814,7 +1816,7 @@ fn case_const(vm: mut Vm, i: int) int:           # the constant a case tests, wh
         k = const_atom(&vm, val_at(vm, i))
     else:
         x = vm.nums[val_at(vm, i)]
-        if x != float(int(x)) or x > 1000000000.0:
+        if not (x >= 0.0 and x <= 1000000000.0) or x != float(int(x)):
             return -1
         k = const_value(&vm, small(int(x)))
     return k if k < 65536 else -1
@@ -1916,7 +1918,11 @@ fn try_statement(vm: mut Vm, c: mut Cc):
 
 # Gives register r's value to the name, member or pattern at c.i.
 fn bind(vm: mut Vm, c: mut Cc, r: int):
-    if op_is(vm, c.i, 91):
+    member = false                               # [a, b][0] or {a: 1}.b: what is assigned to is in it
+    if op_is(vm, c.i, 91) or op_is(vm, c.i, 123):
+        k = mate(vm, c.i) + 1
+        member = op_is(vm, k, 46) or op_is(vm, k, 91) or op_is(vm, k, 40)
+    if op_is(vm, c.i, 91) and not member:
         end = mate(vm, c.i)
         c.i += 1
         it = temp(&c)
@@ -1943,7 +1949,7 @@ fn bind(vm: mut Vm, c: mut Cc, r: int):
         emit(vm, &c, OP_CLOSE, it, 0, 0)
         c.i = end + 1
         return
-    if op_is(vm, c.i, 123):
+    if op_is(vm, c.i, 123) and not member:
         end = mate(vm, c.i)
         c.i += 1
         keep = c.nreg
@@ -2622,12 +2628,16 @@ fn postfix(vm: mut Vm, c: mut Cc, dst: int, ref: bool) int:
         v = t >> 8
         k = t & 15
         if k == T_OP and (v == 46 or v == O_QDOT or v == 91 or v == 40):
+            if v == O_QDOT and op_is(vm, c.i + 1, 40):     # a.b?.(): `this` stays a
+                c.i += 1
+                r = call_at(&vm, &c, r, regs, dst, &nulls, true)
+                continue
             if v == O_QDOT:
                 r = flush(&vm, &c, r, regs, dst)
                 nulls.push(jump(vm, &c, OP_JNULL, r))
                 c.i += 1
                 n = vm.toks[c.i - vm.tok0]
-                if n & 15 == T_OP and (n >> 8 == 91 or n >> 8 == 40):
+                if n & 15 == T_OP and n >> 8 == 91:
                     v = n >> 8
                 else:
                     v = 46
@@ -2660,7 +2670,7 @@ fn postfix(vm: mut Vm, c: mut Cc, dst: int, ref: bool) int:
                     c.r_key = x
                 need(&vm, &c, 93)
             else:
-                r = call_at(&vm, &c, r, regs, dst)
+                r = call_at(&vm, &c, r, regs, dst, &nulls, false)
             continue
         if k == T_TPL and vm.src.byte(vm.tpos[c.i - vm.tok0] & LOW32) == 96 or k == T_HEAD and v == 0:
             r = tagged(&vm, &c, r, regs, dst)
@@ -2756,10 +2766,13 @@ fn callee(vm: mut Vm, c: mut Cc, r: int, regs: int) int:
     emit(vm, &c, OP_MOV, b + 1, obj, 0)
     return b
 
-fn call_at(vm: mut Vm, c: mut Cc, r: int, regs: int, dst: int) int:      # at "("
+# At "("; `optional`: ?.(, which jumps over the call when there is no function.
+fn call_at(vm: mut Vm, c: mut Cc, r: int, regs: int, dst: int, nulls: mut [int], optional: bool) int:
     plain = c.r_kind == R_NONE
     evals = plain and kw_is(vm, c.i - 1, K_EVAL) and not after_dot(vm, c.i - 1) and not op_is(vm, c.i + 1, 41)
     b = callee(&vm, &c, r, regs)
+    if optional:
+        nulls.push(jump(vm, &c, OP_JNULL, b))
     if plain and spreads(vm, c.i):
         emit(vm, &c, OP_LOADV, b + 1, 0, 0)
     n = arguments(&vm, &c)
@@ -2904,7 +2917,7 @@ fn super_at(vm: mut Vm, c: mut Cc, dst: int) int:
 
 fn this_at(vm: mut Vm, c: mut Cc, r: int):
     if vm.fns[c.fn_].kind & F_ARROW == 0:
-        emit(vm, &c, OP_THIS, r, 0, 0)
+        emit(vm, &c, OP_MOV, r, NOREG, 0)
     else:
         k, a, b = lookup(vm, c, K_THIS)
         if k == 3:
@@ -3382,7 +3395,7 @@ fn fields(vm: mut Vm, c: mut Cc, stat_: bool):   # a class's fields, set on `thi
     end = mate(vm, c.i)
     i = c.i + 1
     o = temp(&c)
-    emit(vm, &c, OP_THIS, o, 0, 0)
+    emit(vm, &c, OP_MOV, o, NOREG, 0)
     regs = c.nreg
     while i < end and not c.failed:
         if op_is(vm, i, 59):

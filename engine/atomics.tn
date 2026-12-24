@@ -1,0 +1,239 @@
+# Atomics. The operations are the machine's own, done in C on the bytes where they are. Who waits is in one list for
+# all threads: by the shared block and the place in it, as each engine has the block somewhere else.
+import math
+import os
+import task
+import time
+
+const ATOMICS = "load 2,store 3,add 3,sub 3,and 3,or 3,xor 3,exchange 3,compareExchange 4,isLockFree 1,wait 4,waitAsync 4,notify 3,pause 0"
+const AT_STORE = 1                   # numbered as there; up to compareExchange as in share.c
+const AT_CAS = 8
+const AT_FREE = 9
+const AT_WAIT = 10
+const AT_WAIT_ASYNC = 11
+const AT_NOTIFY = 12
+
+const W_OK = 1                       # why a wait is over
+const W_STOP = 2                     # its engine is to end
+
+struct Waiter:
+    n: int                           # its number
+    block: int
+    at: int                          # the byte in it
+    engine: int
+    wake: chan[int]                  # a thread that waits is told here
+    to: Inbox                        # or, for waitAsync, its engine's loop: E_WAKE with n
+    async_: bool
+
+const WAITERS: shared[[Waiter]] = task.shared(no_waiters())
+const WAITER_IDS: task.Atomic = task.atomic(0)
+
+fn no_waiters() [Waiter]:
+    l: [Waiter] = []
+    return l
+
+fn atomics_object(vm: mut Vm) int:
+    o = new_object(&vm)
+    names = ATOMICS.split(",")
+    for i in 0..len(names):
+        w = names[i].split(" ")
+        f = new_native(&vm, N_ATOMIC, w[0], w[1].to_int(0))
+        put_raw(&vm, addr(f) + O_EXTRA, i)
+        define_s(&vm, o, w[0], f)
+    return o
+
+fn kind_name(vm: mut Vm, v: int) str:            # "[object Array]", for the errors
+    o = vm.p_object
+    a = atom(&vm, "toString")
+    f = get(&vm, o, a)
+    r = call_fn(&vm, f, v, [])
+    vm.throwing = false
+    return to_text(&vm, r)
+
+fn trunc(x: float) float:
+    return math.floor(x) if x > 0.0 else math.ceil(x)
+
+fn whole_number(vm: mut Vm, v: int) float:       # ToIntegerOrInfinity
+    if v >> 48 == G_BIG:
+        type_error(&vm, "Cannot convert a BigInt value to a number")
+        return 0.0
+    x = to_num(&vm, v)
+    return 0.0 if x != x else trunc(x) + 0.0
+
+fn atomic(vm: mut Vm, op: int, at: int, n: int) int:
+    if op == AT_FREE:
+        x = to_num(&vm, arg(vm, at, n, 0))
+        return bool_v(x == 1.0 or x == 2.0 or x == 4.0 or x == 8.0)
+    if op > AT_NOTIFY:
+        v = arg(vm, at, n, 0)
+        if v != UNDEF and not (is_num(v) and num_of(v) == trunc(num_of(v))):
+            type_error(&vm, "Atomics.pause argument must be undefined or an integer")
+        return UNDEF
+    v = arg(vm, at, n, 0)
+    k = elem_kind(vm, addr(v)) if is_obj(v) and class_of(vm, v) == C_BYTES else E_BUFFER
+    waits = op >= AT_WAIT
+    if waits and k != E_I32 and k != E_I64:
+        s = kind_name(&vm, v)
+        type_error(&vm, s + " is not an int32 or BigInt64 typed array.")
+        return UNDEF
+    if k == E_CLAMPED or k == E_F32 or k == E_F64 or k == E_BUFFER:
+        s = kind_name(&vm, v)
+        type_error(&vm, s + " is not an integer typed array.")
+        return UNDEF
+    if waits and op != AT_NOTIFY and share_of(vm, vm.heap[addr(v) + O_DATA]) < 0:
+        s = kind_name(&vm, v)
+        type_error(&vm, s + " is not a shared typed array.")
+        return UNDEF
+    x = whole_number(&vm, arg(vm, at, n, 1))
+    if not vm.throwing and not (x >= 0.0 and x < float(vm.heap[addr(vm.stack[at]) + O_EXTRA])):
+        throw_error(&vm, "RangeError", "Invalid atomic access index")
+    if vm.throwing:
+        return UNDEF
+    i = int(x) * elem_size(k)
+    if waits:
+        return wait_or_wake(&vm, op, k, i, at, n)
+    a = 0
+    b = 0
+    back = UNDEF                                 # what store returns: the number it was given, whole
+    if op != 0:
+        a, back = atomic_arg(&vm, k, arg(vm, at, n, 2))
+        if op == AT_CAS and not vm.throwing:
+            b, back = atomic_arg(&vm, k, arg(vm, at, n, 3))
+        if vm.throwing:
+            return UNDEF
+    d = vm.heap[addr(vm.stack[at]) + O_DATA] + i # (asked now: the arguments may have run scripts)
+    if d < vm.cmark:                             # (what is there may have to be put back: undo.tn)
+        for j in 0..elem_size(k):
+            was = int(vm.chars[d + j])
+            poke(&vm, d + j, was)
+    r = js_atomic(op, k, &vm.chars, d, a, b)
+    if op == AT_STORE:
+        return back
+    match k:
+        E_I64:
+            return big_v(&vm, big_int(r))
+        E_U64:
+            return big_v(&vm, big_add(big_int(r), Big(false, [0, 0, 16])) if r < 0 else big_int(r))
+        _:
+            return int_v(r)
+
+fn atomic_arg(vm: mut Vm, k: int, v: int) (int, int):    # its bits, and itself as a number
+    if k == E_I64 or k == E_U64:
+        x = to_big(&vm, v)
+        if vm.throwing:
+            return 0, UNDEF
+        d = big_twos(big_of(vm, x), 3)
+        return d[0] | (d[1] << 30) | (d[2] << 60), x
+    x = whole_number(&vm, v)
+    return wrap32(x), num_v(x)
+
+fn to_big(vm: mut Vm, v: int) int:
+    p = to_prim(&vm, v, 2) if is_obj(v) else v
+    if vm.throwing or p >> 48 == G_BIG:
+        return p
+    if p == TRUE or p == FALSE:
+        return big_v(&vm, big_int(1 if p == TRUE else 0))
+    if is_str(p):
+        match big_parse(to_text(&vm, p)):
+            Some(x):
+                return big_v(&vm, x)
+            None:
+                pass
+    s = to_text(&vm, p)
+    type_error(&vm, "Cannot convert " + s + " to a BigInt")
+    return UNDEF
+
+fn wait_or_wake(vm: mut Vm, op: int, k: int, i: int, at: int, n: int) int:
+    if op == AT_NOTIFY:
+        c = arg(vm, at, n, 2)
+        most = 1.0e18 if c == UNDEF else whole_number(&vm, c)
+        d = vm.heap[addr(vm.stack[at]) + O_DATA] + i
+        s = share_of(vm, d)
+        if vm.throwing or s < 0:
+            return small(0)
+        return int_v(notify(vm.share.ids[s], d - vm.share.at[s], int(max(min(most, 1.0e18), 0.0))))
+    want, back = atomic_arg(&vm, k, arg(vm, at, n, 2))
+    ms = to_num(&vm, arg(vm, at, n, 3)) if not vm.throwing else 0.0
+    if vm.throwing:
+        return UNDEF
+    if ms != ms:
+        ms = 1.0e18
+    d = vm.heap[addr(vm.stack[at]) + O_DATA] + i
+    s = share_of(vm, d)
+    w = Waiter(WAITER_IDS.add(1), vm.share.ids[s], d - vm.share.at[s], vm.engine, task.channel(1), inbox(vm), op == AT_WAIT_ASYNC)
+    place = js_address(&vm.chars, d)
+    if not (ms > 0.0):
+        same_ = js_atomic_at(k, place) == want
+        return str_v(&vm, "timed-out" if same_ else "not-equal")
+    me = w.n
+    engine = vm.engine
+    fn join_in(l: mut [Waiter]) int:             # (under the list's lock, which notify takes too)
+        if js_atomic_at(k, place) != want:
+            return 0
+        if engine != 0 and js_thread_stopped(engine) != 0:
+            return W_STOP
+        l.push(w)
+        return W_OK
+    in_ = WAITERS.update(join_in)
+    if in_ == 0:
+        return str_v(&vm, "not-equal")
+    if in_ == W_STOP:
+        stopped(&vm)
+        return UNDEF
+    if w.async_:
+        return int_v(me)
+    os.flush()
+    r = 0
+    end = float(time.mono_ns()) / 1.0e6 + ms
+    while r == 0:                                # (main is a task: other tasks go on meanwhile)
+        left = end - float(time.mono_ns()) / 1.0e6
+        if left <= 0.0:
+            break
+        if not w.wake.recv_timeout(&r, int(min(math.ceil(left), 3600000.0))):
+            r = 0
+    if r == 0 and not forget_waiter(me):         # (it was told at the last moment)
+        r = W_OK
+    if r == W_STOP:
+        stopped(&vm)
+        return UNDEF
+    return str_v(&vm, "ok" if r == W_OK else "timed-out")
+
+fn notify(block: int, at: int, most: int) int:
+    fn take_(l: mut [Waiter]) [Waiter]:
+        out: [Waiter] = []
+        rest: [Waiter] = []
+        for w in l:
+            if w.block == block and w.at == at and len(out) < most:
+                out.push(w)
+            else:
+                rest.push(w)
+        if len(out) > 0:
+            l = rest
+        return out
+    told = WAITERS.update(take_)
+    for w in told:
+        if w.async_:
+            tell(w.to, Event(E_WAKE, w.n, 0, ""))
+        else:
+            w.wake.send(W_OK)
+    return len(told)
+
+fn forget_waiter(n: int) bool:                   # whether it still waited
+    fn go(l: mut [Waiter]) bool:
+        rest = l.filter(fn(x) x.n != n)
+        was = len(rest) < len(l)
+        l = rest
+        return was
+    return WAITERS.update(go)
+
+fn forget_waiters(engine: int) [Waiter]:         # all of an engine's
+    fn go(l: mut [Waiter]) [Waiter]:
+        mine = l.filter(fn(x) x.engine == engine)
+        if len(mine) > 0:
+            l = l.filter(fn(x) x.engine != engine)
+        return mine
+    return WAITERS.update(go)
+
+fn stop_waiting(engine: int):
+    for w in forget_waiters(engine):
+        w.wake.send(W_STOP)

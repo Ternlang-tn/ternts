@@ -1,0 +1,572 @@
+# Sockets for the event loop (loop.tn). One poller (poller.h) says which of them have something new, and the engine takes
+# it itself, encrypted connections' too, all into one place it uses again: an idle connection is an entry here and in
+# the system, no more. Nothing is read that JavaScript hasn't asked for: that is the back-pressure. The engine writes by
+# itself what the system takes at once; a task writes the rest, and tasks do what has to wait: connecting, handshakes.
+# Where there is no such poller (Windows), a task waits for each socket.
+import binary
+import net
+import os
+import task
+import tls
+
+extern "unix.h":
+    fn c_send(fd: int, s: str, n: int, flags: int) int = "send"
+    fn c_shutdown(fd: int, how: int) int = "shutdown"
+    fn c_setsockopt(fd: int, level: int, what: int, v: ptr, n: int) int = "setsockopt"
+    fn c_getsockname(fd: int, at: ptr, n: ptr) int = "getsockname"
+    fn c_getpeername(fd: int, at: ptr, n: ptr) int = "getpeername"
+
+extern "sock.h":
+    fn js_recv(fd: int, p: ptr, n: int) int
+    fn js_ended(fd: int) int
+    fn js_gone(fd: int) int
+    fn js_bind(fd: int, at: ptr, n: int) int
+    fn js_listen(fd: int, n: int) int
+    fn js_connect(fd: int, at: ptr, n: int) int
+    fn js_socket(family: int) int
+    fn js_error_name(e: int) ptr
+    fn js_watch(sig: int) int
+    fn js_unwatch(sig: int)
+
+extern "poller.h":
+    fn js_poll_new() int
+    fn js_poll_open(p: int) int
+    fn js_poll_fd(p: int) int
+    fn js_poll_add(p: int, fd: int, id: int) int
+    fn js_poll_look(p: int) int
+    fn js_poll_id(p: int, i: int) int
+    fn js_poll_sleep(p: int, yes: int)
+    fn js_poll_ring(p: int)
+    fn js_poll_close(p: int)
+    fn js_poll_room(p: int) ptr
+    fn js_accept(fd: int) int
+
+extern "sock_tls.h":
+    fn js_tls_recv(fd: int, p: ptr, n: int) int
+    fn js_tls_send(fd: int, s: str, n: int) int
+    fn js_tls_more(fd: int) int
+    fn js_tls(fd: int, host: str, ca: str, n: int) int
+
+extern "unix.h":
+    struct Info = "struct addrinfo":
+        ai_flags, ai_family, ai_socktype, ai_addrlen: int
+        ai_addr, ai_next: ptr
+    fn c_getaddrinfo(host: str, service: ptr, hints: mut Info, out: mut ptr) int = "getaddrinfo"
+    fn c_freeaddrinfo(l: ptr) = "freeaddrinfo"
+
+extern "string.h":
+    fn c_put(to: ptr, s: str, n: int) ptr = "memcpy"
+    fn c_info(to: mut Info, from_: ptr, n: int) ptr = "memcpy"
+
+extern "stdlib.h":
+    fn c_calloc(n: int, size: int) ptr = "calloc"
+    fn c_malloc(n: int) ptr = "malloc"
+    fn c_free(p: ptr) = "free"
+
+extern "unix.h":
+    fn c_fcntl(fd: int, what: int, v: int) int = "fcntl"
+
+extern "unix.h":
+    fn c_close(fd: int) int = "close"
+    fn c_dup(fd: int) int = "dup"
+    fn c_unlink(path: str) int = "unlink"
+
+const SOCK_ROOM = 65536                   # poller.h's: so much is read at once
+
+struct Sock:
+    c: net.Conn
+    polled: bool                     # the poller tells of it; if not, a task waits when needed
+    waiting: bool                    # one does
+    armed: bool                      # JavaScript wants to read
+    ready: bool                      # reading has an answer, as far as is known
+    over: bool                       # the other side is done: after what is still to be read comes the end
+    busy: bool                       # in the middle of a TLS handshake
+    writing: bool                    # one is writing
+    pending: [str]                   # what is to be written after that
+    queued: int                      # bytes of all that
+    shut: bool                       # nothing more will be written: the other side is to know, once all is
+    tls: bool
+    p: Parser
+
+fn mac() bool:
+    return os.name() == "macos" or os.name() == "ios"
+
+fn add_sock(vm: mut Vm, id: int, fd: int):
+    p = vm.loop.bell
+    polled = fd > 2 and js_poll_open(p) != 0 and js_poll_add(p, fd, id) != 0
+    vm.loop.socks[id] = Sock(net.Conn(fd), polled, false, false, false, false, false, false, [], 0, false, false, new_parser(0))
+
+fn ask_read(vm: mut Vm, id: int):
+    if not (id in vm.loop.socks) or vm.loop.socks[id].armed:
+        return
+    vm.loop.socks[id].armed = true
+    if vm.loop.socks[id].ready:
+        vm.loop.again.push(id)
+    else:
+        await_sock(&vm, id)
+
+fn await_sock(vm: mut Vm, id: int):              # where the poller doesn't: a task
+    if vm.loop.socks[id].polled or vm.loop.socks[id].waiting or vm.loop.socks[id].busy:
+        return
+    c = vm.loop.socks[id].c
+    to = inbox(vm)
+    if c.fd == 0:
+        task.spawn(fn() read_std(to, id, c))
+        return
+    vm.loop.socks[id].waiting = true
+    task.spawn(fn() wait_ready(to, id, c))
+
+fn wait_ready(to: Inbox, id: int, c: net.Conn) int:
+    while not net.wait_read(c, 3600000):
+        pass
+    tell(to, Event(E_READY, id, 0, ""))
+    return 0
+
+# What the poller has: whether it had anything.
+fn ask_poller(vm: mut Vm) bool:
+    p = vm.loop.bell
+    if js_poll_fd(p) < 0:
+        return false
+    n = js_poll_look(p)
+    if n > 0:
+        vm.loop.idle = false
+    for i in 0..n:
+        x = js_poll_id(p, i)
+        id = x >> 1
+        if id in vm.loop.socks:
+            if x & 1 == 1:
+                vm.loop.socks[id].over = true
+            vm.loop.socks[id].ready = true
+            read_now(&vm, id)
+            calm(&vm)
+    return n > 0
+
+fn look_back(vm: mut Vm):                        # sockets that had more than was taken, or that may go on
+    if len(vm.loop.again) + len(vm.loop.going) == 0:
+        return
+    vm.loop.idle = false
+    l = vm.loop.going
+    vm.loop.going = []
+    for id in l:
+        pump(&vm, id)
+        read_more(&vm, id)
+        calm(&vm)
+    l = vm.loop.again
+    vm.loop.again = []
+    for id in l:
+        read_now(&vm, id)
+        calm(&vm)
+
+fn got_ready(vm: mut Vm, id: int):               # the task that waited is done
+    if id in vm.loop.leaving:
+        net.close(net.Conn(vm.loop.leaving[id]))
+        vm.loop.leaving.remove(id)
+    elif id in vm.loop.socks:
+        vm.loop.socks[id].waiting = false
+        vm.loop.socks[id].ready = true
+        read_now(&vm, id)
+
+fn read_now(vm: mut Vm, id: int):
+    if id in vm.loop.stops:
+        take_conns(&vm, id)
+        return
+    if not (id in vm.loop.socks) or not vm.loop.socks[id].armed or not vm.loop.socks[id].ready or vm.loop.socks[id].busy:
+        return
+    fd = vm.loop.socks[id].c.fd
+    p = js_poll_room(vm.loop.bell)
+    n = js_tls_recv(fd, p, SOCK_ROOM) if vm.loop.socks[id].tls else js_recv(fd, p, SOCK_ROOM)
+    why = error_name(0 - n) if n < 0 else ""
+    if why == "EAGAIN":
+        vm.loop.socks[id].ready = false
+        await_sock(&vm, id)
+        return
+    vm.loop.socks[id].armed = false
+    if n > 0:
+        vm.loop.socks[id].ready = n == SOCK_ROOM or vm.loop.socks[id].over or vm.loop.socks[id].tls and js_tls_more(fd) != 0
+        s = string_at(p, n)
+        got_data(&vm, id, s)
+    elif n == 0 or vm.loop.socks[id].tls and js_ended(fd) != 0:
+        got_end(&vm, id)
+        turn(&vm, ON_END, [small(id)])
+    else:
+        w = str_v(&vm, why)
+        turn(&vm, ON_FAIL, [small(id), w])
+
+fn take_conns(vm: mut Vm, id: int):              # of a listener; not so many at once that others have to wait
+    for i in 0..64:
+        if not (id in vm.loop.stops):            # (each may close it)
+            return
+        fd = js_accept(vm.loop.socks[id].c.fd)
+        if fd < 0:
+            if error_name(0 - fd) == "EAGAIN":
+                await_sock(&vm, id)
+            else:                                # (no descriptors left, say: later perhaps)
+                to = inbox(vm)
+                task.spawn(fn() accept_later(to, id))
+            return
+        new = new_id(&vm)
+        add_sock(&vm, new, fd)
+        turn(&vm, ON_CONN, [small(id), small(new)])
+        calm(&vm)
+    vm.loop.again.push(id)
+
+fn accept_later(to: Inbox, id: int) int:
+    task.sleep(100)
+    tell(to, Event(E_READY, id, 0, ""))
+    return 0
+
+fn error_name(e: int) str:                       # Node's name for a failure of the system
+    s = string_at(js_error_name(e), 16)
+    return s[..s.find(chr(0))]
+
+fn read_std(to: Inbox, id: int, c: net.Conn) int:
+    while not net.wait_read(c, 3600000):         # (reading would hold the thread: others have it open too, so it
+        pass                                     #   can't be set not to wait)
+    s = c.read(65536)
+    tell(to, Event(E_DATA if s != "" else E_END, id, 0, s))
+    return 0
+
+fn write_all(to: Inbox, id: int, c: net.Conn, l: [str]) int:
+    for s in l:
+        ok = c.write(s)
+        tell(to, Event(E_WROTE, id, len(s), "" if ok else code_of(net.error())))
+        if not ok:
+            return 0
+    tell(to, Event(E_WROTE, id, -1, ""))
+    return 0
+
+# How many bytes still wait to be written; -1: the socket is closed.
+fn send(vm: mut Vm, id: int, s: str) int:
+    if not (id in vm.loop.socks) or vm.loop.socks[id].shut:
+        return -1
+    at = 0
+    if vm.loop.socks[id].queued == 0:
+        fd = vm.loop.socks[id].c.fd
+        n = js_tls_send(fd, s, len(s)) if vm.loop.socks[id].tls else c_send(fd, s, len(s), 0)
+        if n == len(s):
+            return 0
+        at = max(n, 0)                           # (an error comes up again in the task, which can tell what it is)
+    vm.loop.socks[id].pending.push(s if at == 0 else s[at..])
+    vm.loop.socks[id].queued += len(s) - at
+    write_more(&vm, id)
+    return vm.loop.socks[id].queued
+
+fn write_more(vm: mut Vm, id: int):
+    if vm.loop.socks[id].writing or len(vm.loop.socks[id].pending) == 0:
+        return
+    vm.loop.socks[id].writing = true
+    l = vm.loop.socks[id].pending
+    vm.loop.socks[id].pending = []
+    c = vm.loop.socks[id].c
+    to = inbox(vm)
+    task.spawn(fn() write_all(to, id, c, l))
+
+fn wrote(vm: mut Vm, id: int, n: int, why: str):
+    if n < 0:
+        vm.loop.socks[id].writing = false
+        write_more(&vm, id)
+        end_writing(&vm, id)
+        return
+    vm.loop.socks[id].queued -= n
+    s = str_v(&vm, why)
+    turn(&vm, ON_WROTE, [small(id), int_v(vm.loop.socks[id].queued), s])
+
+fn end_writing(vm: mut Vm, id: int):             # the other side reads the end, after what is still to be written
+    if vm.loop.socks[id].shut and not vm.loop.socks[id].writing:
+        c_shutdown(vm.loop.socks[id].c.fd, 1)
+
+# While a task waits on a descriptor its number must not be free for another socket: the connection is shut down, which
+# ends that wait, and closed after it (got_ready).
+fn close_sock(vm: mut Vm, id: int, reset: bool):
+    if not (id in vm.loop.socks):
+        return
+    fd = vm.loop.socks[id].c.fd
+    waiting = vm.loop.socks[id].waiting
+    vm.loop.socks.remove(id)
+    if fd <= 2:
+        return
+    if reset:                                    # (linger for 0 seconds: the other side hears of it at once)
+        option(fd, 0xFFFF if mac() else 1, 0x80 if mac() else 13, [1, 0])
+    if waiting:
+        c_shutdown(fd, 2)
+        vm.loop.leaving[id] = fd
+        return
+    net.close(net.Conn(fd))
+
+fn option(fd: int, level: int, what: int, vals: [int]) bool:
+    w = binary.writer()
+    for v in vals:
+        w.put_u32le(v)
+    s = w.bytes()
+    p = c_calloc(1, 64)
+    c_put(p, s, len(s))
+    r = c_setsockopt(fd, level, what, p, len(s))
+    c_free(p)
+    return r == 0
+
+fn code_of(why: str) str:                        # Node's name for what the system says
+    for x in [("refused", "ECONNREFUSED"), ("reset", "ECONNRESET"), ("roken pipe", "EPIPE"), ("imed out", "ETIMEDOUT"), ("can't resolve", "ENOTFOUND"), ("No route", "EHOSTUNREACH"), ("etwork is unreachable", "ENETUNREACH"), ("etwork is down", "ENETDOWN"), ("in use", "EADDRINUSE"), ("ermission denied", "EACCES"), ("t assign requested", "EADDRNOTAVAIL"), ("ad file descriptor", "EBADF"), ("oo many open", "EMFILE"), ("not connected", "ENOTCONN"), ("peration not permitted", "EPERM")]:
+        if why.contains(x.0):
+            return x.1
+    return why
+
+# ---------------------------------------------------------------- addresses
+
+struct Place:
+    host: str                        # an address, not a name; or a path
+    port: int
+    family: int                      # 4, 6; 1: a socket in the file system
+
+fn six() int:
+    return 30 if mac() else 10
+
+# As the system wants it; "" when the text is no address.
+fn packed(a: Place) str:
+    w = binary.writer()
+    if a.family == 1:
+        s = chr(len(a.host) + 2) + chr(1) if mac() else chr(1) + chr(0)
+        return s + a.host + chr(0)
+    ip = ip_bytes(a.host)
+    if ip == "":
+        return ""
+    fam = 2 if len(ip) == 4 else six()
+    size = 16 if len(ip) == 4 else 28
+    if mac():
+        w.put_u8(size)
+        w.put_u8(fam)
+    else:
+        w.put_u16le(fam)
+    w.put_u16be(a.port)
+    if len(ip) == 16:
+        w.put_u32be(0)
+    w.put_bytes(ip)
+    if len(ip) == 4:
+        w.put_u64be(0)
+    else:
+        w.put_u32be(0)
+    return w.bytes()
+
+fn place_at(s: str) Place:                       # the reverse
+    if len(s) < 8:
+        return Place("", 0, 0)
+    fam = s.byte(1) if mac() else s.byte(0)
+    if fam == 2:
+        return Place(f"{s.byte(4)}.{s.byte(5)}.{s.byte(6)}.{s.byte(7)}", binary.u16be(s, 2), 4)
+    if fam == six() and len(s) >= 24:
+        return Place(ip6_text(s[8..24]), binary.u16be(s, 2), 6)
+    if fam == 1:
+        p = s[2..]
+        return Place(p[..max(p.find(chr(0)), 0)], 0, 1)
+    return Place("", 0, 0)
+
+fn ip6_text(b: str) str:
+    if b.starts_with(chr(0).repeat(10) + chr(255) + chr(255)):
+        return f"::ffff:{b.byte(12)}.{b.byte(13)}.{b.byte(14)}.{b.byte(15)}"
+    best = -1                                    # the longest run of zeros is written ::
+    most = 1
+    i = 0
+    while i < 8:
+        n = 0
+        while i + n < 8 and binary.u16be(b, (i + n) * 2) == 0:
+            n += 1
+        if n > most:
+            best = i
+            most = n
+        i += n + 1
+    out = ""
+    i = 0
+    while i < 8:
+        if i == best:
+            out += "::"
+            i += most
+            continue
+        if out != "" and not out.ends_with(":"):
+            out += ":"
+        x = binary.u16be(b, i * 2)
+        s = ""
+        while x > 0 or s == "":
+            s = "0123456789abcdef"[x & 15] + s
+            x = x >> 4
+        out += s
+        i += 1
+    return out
+
+fn ip_bytes(s: str) str:                         # 4 or 16 bytes, or "" when it isn't an address
+    if s.contains(":"):
+        return ip6_bytes(s)
+    parts = s.split(".")
+    if len(parts) != 4:
+        return ""
+    out = ""
+    for p in parts:
+        n = p.to_int(-1)
+        if n < 0 or n > 255 or len(p) > 3 or len(p) > 1 and p.byte(0) == 48 or p.byte(0) == 43:
+            return ""
+        out += chr(n)
+    return out
+
+fn ip6_bytes(s0: str) str:
+    s = s0
+    if s.contains("%"):                          # (a zone)
+        s = s[..s.find("%")]
+    halves = s.split("::")
+    if len(halves) > 2:
+        return ""
+    sides = ["", ""]
+    for h in 0..len(halves):
+        if halves[h] == "":
+            continue
+        gs = halves[h].split(":")
+        for i in 0..len(gs):
+            if gs[i].contains("."):
+                v4 = ip_bytes(gs[i])
+                if v4 == "" or i < len(gs) - 1 or h < len(halves) - 1:
+                    return ""
+                sides[h] += v4
+                continue
+            if gs[i] == "" or len(gs[i]) > 4:
+                return ""
+            x = 0
+            for k in 0..len(gs[i]):
+                d = hex_digit(gs[i].byte(k))
+                if d < 0:
+                    return ""
+                x = x * 16 + d
+            sides[h] += chr(x >> 8) + chr(x & 255)
+    n = len(sides[0]) + len(sides[1])
+    if len(halves) == 1:
+        return sides[0] if n == 16 else ""
+    return sides[0] + chr(0).repeat(16 - n) + sides[1] if n <= 14 else ""
+
+fn hex_digit(c: int) int:
+    return c - 48 if c >= 48 and c <= 57 else c - 87 if c >= 97 and c <= 102 else c - 55 if c >= 65 and c <= 70 else -1
+
+fn name_of(fd: int, peer: bool) Place:
+    p = c_calloc(1, 160)
+    n = c_calloc(1, 8)
+    c_put(n, chr(128) + chr(0) + chr(0) + chr(0), 4)
+    r = c_getpeername(fd, p, n) if peer else c_getsockname(fd, p, n)
+    s = string_at(p, 128) if r == 0 else ""
+    c_free(p)
+    c_free(n)
+    return place_at(s)
+
+# getaddrinfo, on a pool thread: "4 1.2.3.4\n6 ::1", in the system's order.
+fn look_up(host: str) str:
+    hints = Info(0, 0, 1, 0, null, null)
+    l = null
+    if c_getaddrinfo(host, null, &hints, &l) != 0:
+        return ""
+    out = ""
+    at = l
+    i = Info(0, 0, 0, 0, null, null)
+    while not at.is_null():
+        c_info(&i, at, 48)
+        a = place_at(string_at(i.ai_addr, i.ai_addrlen))
+        if a.family == 4 or a.family == 6:
+            out += ("\n" if out != "" else "") + str(a.family) + " " + a.host
+        at = i.ai_next
+    c_freeaddrinfo(l)
+    return out
+
+# ---------------------------------------------------------------- opening
+
+fn ready_fd(fd: int):                            # doesn't wait, and isn't passed on to child processes
+    c_fcntl(fd, 4, c_fcntl(fd, 3, 0) | (4 if mac() else 2048))
+    c_fcntl(fd, 2, 1)
+
+fn listen_at(vm: mut Vm, id: int, a: Place, backlog: int) str:   # "" or why it can't
+    at = packed(a)
+    if at == "" or a.family == 1 and len(a.host) > 100:
+        return "EINVAL"
+    fd = js_socket(1 if a.family == 1 else 2 if a.family == 4 else six())
+    if fd < 0:
+        return error_name(0 - fd)
+    if a.family != 1:
+        option(fd, 0xFFFF if mac() else 1, 4 if mac() else 2, [1])
+    p = c_calloc(1, 160)
+    c_put(p, at, len(at))
+    r = js_bind(fd, p, len(at))
+    c_free(p)
+    if r == 0:
+        r = js_listen(fd, backlog)
+    if r < 0:
+        c_close(fd)
+        return error_name(0 - r)
+    ready_fd(fd)
+    add_sock(&vm, id, fd)
+    vm.loop.stops[id] = 1
+    await_sock(&vm, id)
+    return ""
+
+fn stop_listening(vm: mut Vm, id: int):
+    if id in vm.loop.stops:
+        vm.loop.stops.remove(id)
+    if id in vm.loop.socks:
+        a = name_of(vm.loop.socks[id].c.fd, false)
+        if a.family == 1:
+            c_unlink(a.host)
+        close_sock(&vm, id, false)
+
+fn connect_to(to: Inbox, id: int, host: str, port: int, path: str) int:
+    if path != "":
+        fd = js_socket(1)
+        at = packed(Place(path, 0, 1))
+        p = c_calloc(1, 160)
+        r = -1 if len(at) > 106 else 0
+        if r == 0:
+            c_put(p, at, len(at))
+            r = js_connect(fd, p, len(at))
+        c_free(p)
+        if r < 0:
+            c_close(fd)
+            tell(to, Event(E_REFUSED, id, 0, "EINVAL" if len(at) > 106 else error_name(0 - r)))
+            return 0
+        ready_fd(fd)
+        tell(to, Event(E_OPEN, id, fd, ""))
+        return 0
+    c = net.connect(host, port)
+    if c.ok():
+        option(c.fd, 6, 1, [0])                  # (net sets it; in Node it is off until asked for)
+        tell(to, Event(E_OPEN, id, c.fd, ""))
+    else:
+        tell(to, Event(E_REFUSED, id, 0, code_of(net.error())))
+    return 0
+
+# TLS over an open socket: a task does the handshake; then the socket is the loop's again.
+fn secure(vm: mut Vm, id: int, host: str, verify: bool, ca: str, ctx: int):
+    vm.loop.socks[id].tls = true
+    vm.loop.socks[id].busy = true
+    c = vm.loop.socks[id].c
+    to = inbox(vm)
+    task.spawn(fn() shake_hands(to, id, c, host, verify, ca, ctx))
+
+fn shake_hands(to: Inbox, id: int, c: net.Conn, host: str, verify: bool, ca: str, ctx: int) int:
+    ok = tls.accept(c, tls.Server(ctx)) if ctx != 0 else js_tls(c.fd, host, ca, len(ca)) == 1 if verify and ca != "" else net.starttls(c, host, verify)
+    tell(to, Event(E_SECURE if ok else E_REFUSED, id, 0, "" if ok else net.error()))
+    return 0
+
+# ---------------------------------------------------------------- what came
+
+fn got_data(vm: mut Vm, id: int, s: str):
+    if vm.loop.socks[id].p.kind == 0:
+        b = buffer_of(&vm, s)
+        turn(&vm, ON_DATA, [small(id), b])
+        return
+    if vm.loop.socks[id].p.state != P_BAD:       # (then only the end is of interest)
+        vm.loop.socks[id].p.buf += s
+    vm.loop.socks[id].p.asked = false
+    pump(&vm, id)
+    read_more(&vm, id)
+
+# HTTP sockets are read ahead, also while a request is being answered: that is how the end is noticed.
+fn read_more(vm: mut Vm, id: int):
+    if id in vm.loop.socks and vm.loop.socks[id].p.kind != 0 and not vm.loop.socks[id].p.paused and not vm.loop.socks[id].p.asked and len(vm.loop.socks[id].p.buf) - vm.loop.socks[id].p.at < 65536:
+        vm.loop.socks[id].p.asked = true
+        ask_read(&vm, id)
+
+fn got_end(vm: mut Vm, id: int):                 # a response may last until the connection ends
+    if vm.loop.socks[id].p.kind != 0 and vm.loop.socks[id].p.state == P_REST:
+        vm.loop.socks[id].p.state = P_HELD
+        turn(&vm, ON_OVER, [small(id), UNDEF])
+

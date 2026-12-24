@@ -1,0 +1,3 @@
+const xs = [1e-10, 1e-5, .001, .1, .5, .9, 1, 1.5, 2, 3.7, 10, 22, 100, 700, 1e5, -1e-10, -.3, -2, 0, -0, Infinity, -Infinity, NaN]; let bad = 0;
+for (const f of ['tan', 'sinh', 'cosh', 'tanh', 'asinh', 'acosh', 'atanh', 'expm1', 'log1p', 'cbrt', 'log2', 'log10', 'atan', 'asin', 'acos', 'exp', 'log', 'sin', 'cos']) console.log(f, xs.map((x) => { const v = Math[f](x); return Object.is(v, -0) ? '-0' : typeof v === 'number' && isFinite(v) ? v.toPrecision(14) : v; }).join(' '));
+console.log(Math.tan.name, Math.tan.length, Math.hypot.length, Math.hypot(3, 4), Math.hypot(), Math.hypot(1e200, 1e200), Math.hypot(1, 2, 3), Math.hypot(NaN, Infinity), Math.log2(8), Math.log10(1000), Math.log2(3), Math.log10(2e-5));

@@ -1,0 +1,162 @@
+# SharedArrayBuffers. Their bytes belong to no engine (share.c): each engine that has one maps its pages over a piece
+# of `chars`, past the text, where nothing moves. So a SharedArrayBuffer is an ArrayBuffer to everything here, and what
+# one thread writes another reads. An engine lets go of one when a collection finds no buffer with bytes in it.
+#
+#   chars:   text and buffers | a page nobody may touch | shared memory | with add-ons: their part (addon.tn)
+
+extern "share.h" source "share.c":
+    fn js_share_first(chars: mut [byte], text: int) int
+    fn js_share_new(size: int) int
+    fn js_share_hold(id: int)
+    fn js_share_drop(id: int)
+    fn js_share_size(id: int) int
+    fn js_share_map(id: int, chars: mut [byte], at: int) bool
+    fn js_share_unmap(chars: mut [byte], at: int, n: int)
+    fn js_share_count() int
+    fn js_atomic(op: int, kind: int, chars: mut [byte], at: int, a: int, b: int) int
+    fn js_address(chars: mut [byte], at: int) int
+    fn js_atomic_at(kind: int, address: int) int
+    fn js_store(chars: mut [byte], at: int, n: int, v: int)
+    fn js_copy_from(chars: mut [byte], at: int, s: str, from_: int, n: int)
+    fn js_load(chars: [byte], at: int, n: int) int
+
+const TEXT = 1073741824              # what there is for text and, without add-ons, for buffers
+const SHARE = 268304384              # room for shared memory, in each engine
+const SHARE_PAGE = 16384
+
+struct Share:
+    on: bool                         # there has been some here
+    start: int                       # its first page
+    at: [int]                        # the blocks here, by where they are
+    ids: [int]
+    sizes: [int]
+    fresh: int                       # bytes that came since the last look at everything
+
+fn no_share() Share:
+    return Share(false, 0, [], [], [], 0)
+
+fn start_share(vm: mut Vm) bool:                 # false: the text has grown into it
+    if not vm.share.on:
+        if vm.ctop > TEXT:
+            return false
+        vm.share.start = js_share_first(&vm.chars, TEXT)
+        vm.share.on = true
+    return true
+
+fn pages_of(n: int) int:                         # bytes in the pages n bytes take
+    return (n + SHARE_PAGE - 1) & ~(SHARE_PAGE - 1)
+
+# Where block `id`, which is held for this engine, is here; -1: there is no room. It is held once however often it comes.
+fn map_share(vm: mut Vm, id: int) int:
+    for i in 0..len(vm.share.ids):
+        if vm.share.ids[i] == id:
+            js_share_drop(id)
+            return vm.share.at[i]
+    n = js_share_size(id)
+    if n <= 0 or not start_share(&vm):
+        return -1
+    at = vm.share.start
+    i = 0
+    while i < len(vm.share.at) and vm.share.at[i] - at < pages_of(n):
+        at = vm.share.at[i] + pages_of(vm.share.sizes[i])
+        i += 1
+    if at + pages_of(n) > TEXT + SHARE or not js_share_map(id, &vm.chars, at):
+        vm.major = 0                             # (what nobody has any more goes as soon as can be)
+        vm.limit = 0
+        return -1
+    put_in(&vm.share.at, i, at)
+    put_in(&vm.share.ids, i, id)
+    put_in(&vm.share.sizes, i, n)
+    vm.share.fresh += pages_of(n)
+    if vm.share.fresh > SHARE / 8:
+        vm.major = 0
+        vm.limit = 0
+    return at
+
+fn put_in(xs: mut [int], i: int, v: int):
+    xs.push(v)
+    k = len(xs) - 1
+    while k > i:
+        xs[k] = xs[k - 1]
+        k -= 1
+    xs[i] = v
+
+# A new SharedArrayBuffer's object, as $.typed makes it. Where there is only ever one engine its bytes are like others.
+fn new_shared(vm: mut Vm, proto: int, n: int) int:
+    d = 0
+    if n > 0:
+        if vm.loop.on:
+            id = js_share_new(n)
+            d = map_share(&vm, id) if id != 0 else -1
+            if d < 0:
+                js_share_drop(id)
+                throw_error(&vm, "RangeError", "Array buffer allocation failed")
+                return UNDEF
+        else:
+            x = new_bytes(&vm, n)
+            d = vm.heap[addr(x) + O_DATA]
+    return shared_at(&vm, proto, d, n)
+
+fn shared_at(vm: mut Vm, proto: int, d: int, n: int) int:
+    o = new_of(&vm, proto, C_BYTES)
+    m = vm.heap[addr(o) + O_META] | (E_BUFFER << E_SHIFT)
+    put_raw(&vm, addr(o) + O_META, m)
+    put_raw(&vm, addr(o) + O_DATA, d)
+    put_raw(&vm, addr(o) + O_EXTRA, n)
+    return o
+
+fn share_of(vm: Vm, d: int) int:                 # the number, here, of the block byte d is in; -1: it isn't shared
+    if not vm.share.on or d < vm.share.start or d >= TEXT + SHARE:
+        return -1
+    lo = 0
+    hi = len(vm.share.at)
+    while hi - lo > 1:
+        mid = (lo + hi) / 2
+        if vm.share.at[mid] <= d:
+            lo = mid
+        else:
+            hi = mid
+    return lo if hi > 0 and d >= vm.share.at[lo] and d < vm.share.at[lo] + vm.share.sizes[lo] else -1
+
+# The collector has seen everything that lives (g.still: where buffers have bytes that never move).
+fn sweep_share(vm: mut Vm, g: Live):
+    vm.share.fresh = 0
+    used = [false] * len(vm.share.at)
+    for d in g.still:
+        k = share_of(vm, d)
+        if k >= 0:
+            used[k] = true
+    ats: [int] = []
+    ids: [int] = []
+    sizes: [int] = []
+    for i in 0..len(used):
+        if used[i]:
+            ats.push(vm.share.at[i])
+            ids.push(vm.share.ids[i])
+            sizes.push(vm.share.sizes[i])
+        else:
+            js_share_unmap(&vm.chars, vm.share.at[i], vm.share.sizes[i])
+            js_share_drop(vm.share.ids[i])
+    vm.share.at = ats
+    vm.share.ids = ids
+    vm.share.sizes = sizes
+
+# The bytes move to another array (addon.tn): how far what is shared is from where it was.
+fn carry_share(vm: mut Vm, to: mut [byte]) int:
+    first = js_share_first(&to, TEXT)
+    if not vm.share.on:
+        return 0
+    far = first - vm.share.start
+    for i in 0..len(vm.share.at):
+        js_share_map(vm.share.ids[i], &to, vm.share.at[i] + far)
+        vm.share.at[i] += far
+    js_share_unmap(&vm.chars, vm.share.start - SHARE_PAGE, SHARE - SHARE_PAGE * 2)   # (that array is given back)
+    vm.share.start = first
+    return far
+
+fn drop_share(vm: mut Vm):                       # the engine ends
+    for i in 0..len(vm.share.ids):
+        js_share_drop(vm.share.ids[i])
+    if vm.share.on:
+        js_share_unmap(&vm.chars, vm.share.start - SHARE_PAGE, SHARE - SHARE_PAGE * 2)
+    vm.share = no_share()

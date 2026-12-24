@@ -26,6 +26,9 @@ fn mark(vm: mut Vm):
     vm.regs_new = []
     vm.lits_new = []
     vm.tab_grown = false
+    vm.jit.m_fns = len(vm.jit.fns)
+    vm.jit.m_enters = len(vm.jit.enters)
+    vm.jit.m_top = vm.jit.top
     vm.at = Mark(vm.top, vm.ctop, len(vm.code), len(vm.cases), len(vm.ic), len(vm.atom_val), len(vm.fns), len(vm.scopes), len(vm.nums), len(vm.consts), len(vm.srcs), len(vm.regs), vm.epoch, vm.places)
 
 const SHAPES = 50000                 # as many are kept: a plugin may use objects as tables of anything
@@ -37,6 +40,7 @@ fn end_file(vm: mut Vm) int:
     if not vm.warm and vm.top - vm.mark < WARM:
         vm.warm = true
         n = len(vm.fns_new)
+        vm.log = []                              # (nothing is undone, and collecting has another use for it)
         collect(&vm)
         mark(&vm)
         return n
@@ -54,7 +58,7 @@ fn end_file(vm: mut Vm) int:
             shapes.push(t)
             shapes.push(vm.heap[t])
             shapes.push(vm.heap[t + H_KEY])
-            shapes.push(vm.heap[t + H_ATTRS])
+            shapes.push(attrs_of(vm, t))
             shapes.push(vm.heap[t + H_PROTO])
     # caches that lead past the mark: place, shape, holder or next shape
     caches: [int] = []
@@ -67,11 +71,17 @@ fn end_file(vm: mut Vm) int:
                 caches.push(vm.ic[k + 1])
             k += 4
     atoms = vm.at.atoms
+    hot: [int] = []
+    for i in vm.jit.m_fns..len(vm.jit.fns):
+        if vm.jit.fns[i] < vm.at.fns:
+            hot.push(vm.jit.fns[i])
     undo(&vm)
-    if len(again) == 0 and len(shapes) == 0:
+    if len(again) == 0 and len(shapes) == 0 and len(hot) == 0:
         return 0
     for id in again:
         compile_fn(&vm, id)
+    for id in hot:
+        heat(&vm, id)
     moved: {int: int} = {}
     for i in 0..len(shapes) / 5:
         parent = shapes[i * 5 + 1]
@@ -141,6 +151,11 @@ fn undo(vm: mut Vm):
         if vm.int_atoms[k] >= m.atoms:
             vm.int_atoms[k] = -1
     # functions
+    fns = vm.jit.m_fns
+    enters = vm.jit.m_enters
+    top = vm.jit.m_top
+    forget(&vm, fns, enters, top)
+    vm.jit.stale = true
     i = len(vm.names_new)
     while i > 0:
         i -= 2
@@ -221,4 +236,6 @@ fn twin(vm: Vm) Vm:
         v.chars[i] = vm.chars[i]
     v.stack = [0] * len(vm.stack)
     v.frames = [0] * len(vm.frames)
+    forget_all(&v)                               # (that machine code is the other's)
+    v.jit.mem = 0
     return v

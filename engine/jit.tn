@@ -1,0 +1,2621 @@
+# js: machine code for hot functions, on arm64. What it is and how it fits in: jit.md.
+#
+# compile_hot() goes over a function's bytecode and writes a fixed piece of code for each operation. Registers:
+#   x0 what jit.h gives (the C_ numbers), x1 the frame's registers, x2 the heap, x3 the heap for a T_OBJ value as it
+#   is, x4 the frame, x5 T_INT, x6 the caches, x7 FALSE, x16 vm.mark, x17 vm.top; x19-x28 and d16-d31 hold copies
+#   of the frame's registers, x8-x15 and d0-d7 what an operation needs meanwhile.
+import math
+import os
+
+extern "jit.h":
+    fn jit_map(size: int) int = "js_jit_map"
+    fn jit_unmap(mem: int, size: int) = "js_jit_unmap"
+    fn jit_put(mem: int, at: int, words: [int], n: int) bool = "js_jit_put"
+    fn jit_run(mem: int, at: int, stack: [int], nstack: int, heap: [int], nheap: int, frames: [int], ic: [int], finfo: [int], code: [int], consts: [int], wide: [int], chars: [byte], one: [int], bits: [int], mark: int, notes: bool, limit: int, worker: int, epoch: int, global: int, shapes: [int], cmark: int, fp: mut int, sp: mut int, top: mut int, deep: mut int, pc: mut int) int = "js_jit_run"
+
+const CALLS = 200                    # a function is compiled when it is called so often,
+const LOOPS = 512                    #   a loop when it is met twice at every so many-th backward jump
+const CODE_MOST = 4194304            # instructions there is room for: 16 MB, used as needed
+const LONGEST = 6000                 # operations in a function
+
+const C_STACK = 0
+const C_HEAP = 1
+const C_FRAMES = 2
+const C_IC = 3
+const C_FINFO = 4
+const C_CODE = 5
+const C_CONSTS = 6
+const C_WIDE = 7
+const C_CHARS = 8
+const C_ONE = 9
+const C_BITS = 10
+const C_MEM = 11
+const C_MARK = 12
+const C_NOTES = 13                   # old things may be written to: nothing is logged for undoing
+const C_LIMIT = 14                   # past it (vm.top) it's time to collect
+const C_END = 15                     # past it there may be no memory left
+const C_EPOCH = 16
+const C_GLOBAL = 17
+const C_SHAPES = 18                  # of new objects, arrays, functions
+const C_CMARK = 21
+const C_FP = 22
+const C_SP = 23
+const C_TOP = 24
+const C_DEEP = 25
+const C_PC = 26
+const C_STACKEND = 27
+const C_FRAMEEND = 28
+const C_HASH = 29
+
+# registers
+const FP = 1
+const HEAP = 2
+const OBJS = 3
+const FRAME = 4
+const INTS = 5
+const ICS = 6
+const FALS = 7
+const MARK = 16
+const TOP = 17
+const ZR = 31
+
+# conditions; one with its last bit changed is the opposite
+const EQ = 0
+const NE = 1
+const HS = 2
+const LO = 3
+const MI = 4
+const VS = 6
+const HI = 8
+const LS = 9
+const GE = 10
+const LT = 11
+const GT = 12
+const LE = 13
+
+struct Jit:
+    on: bool
+    calls, loops: int                # CALLS and LOOPS, or 0 in tests
+    ticks: int                       # backward jumps since the last look
+    met: {int: int}                  # loops seen at those looks
+    near: int                        # the function that had the last one, or -1
+    at: {int: int}                   # where loops start -> their ENTER
+    fns: [int]                       # the functions that have machine code
+    enters: [int]                    # the places of all ENTERs
+    mem, top: int                    # its address; instructions written
+    stubs: [int]                     # places of the shared pieces (S_)
+    shapes: [int]                    # those new objects, arrays and functions start with
+    stale: bool                      # they may have moved
+    fulls: int                       # how often the memory was full
+    m_fns, m_enters, m_top: int      # the lengths of all this at the mark
+
+fn new_jit() Jit:
+    return Jit(true, CALLS, LOOPS, 0, {}, -1, {}, [], [], 0, 0, [], [0, 0, 0], true, 0, 0, 0, 0)
+
+# What the assembler has at hand while it writes a function.
+struct As:
+    m: [int]                         # instructions
+    base: int                        # where they will be
+    lab: [int]                       # places of labels: one per operation, one per operation as entered from outside, others
+    fix: [int]                       # branches to finish: place, label
+    cold: [Cold]                     # unlikely pieces, written after the rest
+    stubs: [int]
+    x_of, d_of: [int]                # by the frame's register + 2: the machine register with a copy, or -1
+    own_x, own_d: [int]              # two of the frame's registers per machine register, or NONE
+    xn, dn: int                      # the last one given out
+    pins, dpins: int                 # those the operation being written uses, a bit each
+    kn: [int]                        # what is known of each
+    alone: bool                      # each operation may be entered: nothing is known
+    k, n: int                        # the operation being written, how many there are
+    lead: [bool]                     # something jumps to it, or machine code goes on there after a call
+    want: [bool]                     # needed as entered from outside
+    slow: int                        # the label that leaves this operation to the interpreter, or -1
+    skip: bool                       # the next one was written together with this one
+    # the bytecode behind it
+    ops: [int]                       # places of the operations
+    ent: [int]                       # by operation: the place of its ENTER for jumps, or 0
+    copies: [int]                    # and of its copy
+    to: int                          # where the copies start
+    words, lines: [int]
+    ways: [int]                      # ENTERs to finish: index in words, label, operation
+    bad: bool
+
+struct Cold:
+    kind, lab, back, k: int          # back: a label, or -1 for the next operation from outside
+    a, b, c, d, slow: int
+
+const NONE = -9
+
+const KN_INT = 1
+const KN_DBL = 2                     # a number not kept as an int
+const KN_OBJ = 3
+const KN_BOOL = 4
+
+const S_EXIT = 0
+const S_CALL = 1
+const S_NEW = 2
+const S_RET = 3
+const S_WIDE = 4
+const S_BYTES = 5
+const S_LETTER = 6
+const S_SETBYTES = 7
+
+# ---------------------------------------------------------------- when
+
+fn jit_mode(vm: mut Vm):                         # tests: JS_JIT=0 never, 1 from the first call on
+    match os.env("JS_JIT", ""):
+        "0":
+            vm.jit.on = false
+        "1":
+            vm.jit.calls = 0
+            vm.jit.loops = 0
+        _:
+            pass
+
+# Called when a function has been called often: compiles it, or sees to it that nobody asks again.
+fn heat(vm: mut Vm, f: int):
+    if not vm.jit.on or not compile_hot(&vm, f):
+        vm.finfo[f * 8 + 7] = -1
+
+# A loop's start was jumped to at the moment of a look; where to go on.
+fn hot_loop(vm: mut Vm, pc: int) int:
+    vm.jit.ticks = 0
+    f = vm.frames[(vm.sp - 1) * FR + 3]
+    vm.jit.near = f
+    if not vm.jit.on or vm.code[pc] & 127 == OP_ENTER:
+        return pc
+    p = vm.jit.at.get(pc, -1)
+    if p >= 0:
+        return p
+    n = vm.jit.met.get(pc, 0) + 1
+    if n == 1 and vm.jit.loops > 0:
+        if len(vm.jit.met) > 1000:
+            vm.jit.met = {}
+        vm.jit.met[pc] = n
+        return pc
+    if vm.finfo[f * 8 + 7] >= 0:
+        heat(&vm, f)
+    return vm.jit.at.get(pc, pc)
+
+# An operation met something that isn't an int: noted in its word, once its function is about to be compiled (others'
+# bytecode may be shared with other processes until it is written to).
+fn saw_double(vm: mut Vm, pc: int):
+    f = vm.frames[(vm.sp - 1) * FR + 3]
+    calls = vm.finfo[f * 8 + 7]
+    if calls < 0 or calls >= vm.jit.calls / 2 or f == vm.jit.near:
+        vm.code[pc - 1] |= 128
+
+# Runs machine code from an ENTER on. Gives the place in the bytecode where the interpreter goes on.
+fn enter(vm: mut Vm, w: int, fp: mut int) int:
+    if vm.jit.stale:
+        p = vm.p_object
+        vm.jit.shapes[0] = root_shape(&vm, p)
+        p = vm.p_array
+        vm.jit.shapes[1] = root_shape(&vm, p)
+        p = vm.p_function
+        vm.jit.shapes[2] = root_shape(&vm, p)
+        vm.jit.stale = false
+    limit = 1 << 60
+    if vm.busy == 0 and (vm.gen or vm.mark == 0):
+        limit = vm.limit if vm.ctop <= vm.climit else -1
+    return jit_run(vm.jit.mem, (w >> 8) & LOW32, vm.stack, len(vm.stack), vm.heap, len(vm.heap), vm.frames, vm.ic, vm.finfo, vm.code, vm.consts, vm.wide_ic, vm.chars, vm.one, vm.slot_bits, vm.mark, vm.gen or vm.mark == 0, limit, vm.engine, vm.epoch, vm.global & LOW48, vm.jit.shapes, vm.cmark, &fp, &vm.sp, &vm.top, &vm.deep, &vm.pc)
+
+# Back to the bytecode alone, for everything compiled after the given lengths.
+fn forget(vm: mut Vm, fns: int, enters: int, top: int):
+    first = vm.jit.enters[enters] if enters < len(vm.jit.enters) else 1 << 60
+    while len(vm.jit.enters) > enters:
+        p = vm.jit.enters.pop()
+        if p < len(vm.code):
+            vm.code[p] = OP_JMP | (vm.code[p] >> 40) << 40
+    while len(vm.jit.fns) > fns:
+        f = vm.jit.fns.pop()
+        if f * 8 < len(vm.finfo):
+            vm.finfo[f * 8] = vm.fns[f].code
+            vm.finfo[f * 8 + 7] = 0
+    left: {int: int} = {}
+    for k, p in vm.jit.at:
+        if p < first:
+            left[k] = p
+    vm.jit.at = left
+    vm.jit.met = {}
+    vm.jit.top = top
+    if top == 0:
+        vm.jit.stubs = []
+
+fn forget_all(vm: mut Vm):
+    forget(&vm, 0, 0, 0)
+
+fn cool(vm: mut Vm):                             # before an engine is kept: with bytecode alone, and all counting from 0
+    forget_all(&vm)
+    for f in 0..len(vm.finfo) / 8:
+        if vm.finfo[f * 8 + 7] != 0:
+            vm.finfo[f * 8 + 7] = 0
+
+fn let_go(vm: mut Vm):                           # before an engine is dropped
+    forget_all(&vm)
+    if vm.jit.mem != 0:
+        jit_unmap(vm.jit.mem, CODE_MOST * 4)
+        vm.jit.mem = 0
+
+# ---------------------------------------------------------------- the assembler
+
+fn op3(j: mut As, w: int, d: int, n: int, m: int):       # most instructions: a word, and three registers
+    j.m.push(w | (m << 16) | (n << 5) | d)
+
+fn put_w(j: mut As, w: int):
+    j.m.push(w)
+
+fn label(j: mut As) int:
+    j.lab.push(-1)
+    return len(j.lab) - 1
+
+fn here(j: mut As, l: int):
+    j.lab[l] = len(j.m)
+
+fn br(j: mut As, w: int, l: int):                # a branch to a label
+    j.fix.push(len(j.m))
+    j.fix.push(l)
+    j.m.push(w)
+
+fn b_to(j: mut As, l: int):
+    br(&j, 0x14000000, l)
+
+fn b_if(j: mut As, cond: int, l: int):
+    br(&j, 0x54000000 | cond, l)
+
+fn go(j: mut As, w: int, stub: int):             # a b or bl to a shared piece
+    at = j.base + len(j.m)
+    j.m.push(w | ((j.stubs[stub] - at) & 0x3FFFFFF))
+
+fn mov(j: mut As, d: int, n: int):
+    if d != n:
+        op3(&j, 0xAA000000, d, ZR, n)
+
+fn ldr(j: mut As, t: int, n: int, at: int):      # at: in words
+    if at >= 0 and at < 4096:
+        j.m.push(0xF9400000 | (at << 10) | (n << 5) | t)
+    elif at < 0 and at >= -32:
+        j.m.push(0xF8400000 | (((at * 8) & 511) << 12) | (n << 5) | t)
+    else:
+        j.bad = true
+
+fn str_(j: mut As, t: int, n: int, at: int):
+    if at >= 0 and at < 4096:
+        j.m.push(0xF9000000 | (at << 10) | (n << 5) | t)
+    elif at < 0 and at >= -32:
+        j.m.push(0xF8000000 | (((at * 8) & 511) << 12) | (n << 5) | t)
+    else:
+        j.bad = true
+
+fn ldp(j: mut As, t: int, t2: int, n: int, at: int):     # (at < 64)
+    j.m.push(0xA9400000 | ((at & 127) << 15) | (t2 << 10) | (n << 5) | t)
+
+fn stp(j: mut As, t: int, t2: int, n: int, at: int):
+    j.m.push(0xA9000000 | ((at & 127) << 15) | (t2 << 10) | (n << 5) | t)
+
+fn ldx(j: mut As, t: int, n: int, m: int):       # the m-th word from n on
+    op3(&j, 0xF8607800, t, n, m)
+
+fn stx(j: mut As, t: int, n: int, m: int):
+    op3(&j, 0xF8207800, t, n, m)
+
+fn ldr_d(j: mut As, t: int, n: int, at: int):
+    j.m.push(0xFD400000 | (at << 10) | (n << 5) | t)
+    j.bad = j.bad or at < 0 or at >= 4096
+
+fn str_d(j: mut As, t: int, n: int, at: int):
+    j.m.push(0xFD000000 | (at << 10) | (n << 5) | t)
+    j.bad = j.bad or at < 0 or at >= 4096
+
+fn add_x(j: mut As, d: int, n: int, m: int, shift: int):
+    op3(&j, 0x8B000000 | (shift << 10), d, n, m)
+
+fn add_i(j: mut As, d: int, n: int, x: int):     # d = n + x
+    if x >= 0 and x < 4096:
+        j.m.push(0x91000000 | (x << 10) | (n << 5) | d)
+    elif x < 0 and x > -4096:
+        j.m.push(0xD1000000 | (-x << 10) | (n << 5) | d)
+    elif x > 0 and x < 1 << 24:
+        j.m.push(0x91400000 | (x >> 12 << 10) | (n << 5) | d)
+        if x & 4095 != 0:
+            j.m.push(0x91000000 | ((x & 4095) << 10) | (d << 5) | d)
+    else:
+        j.bad = true
+
+fn cmp(j: mut As, n: int, m: int):
+    op3(&j, 0xEB000000, ZR, n, m)
+
+fn cmp_w(j: mut As, n: int, m: int):
+    op3(&j, 0x6B000000, ZR, n, m)
+
+fn cmp_i(j: mut As, n: int, x: int):             # with a small number, |x| < 4096
+    if x >= 0:
+        j.m.push(0xF1000000 | (x << 10) | (n << 5) | ZR)
+    else:
+        j.m.push(0xB1000000 | (-x << 10) | (n << 5) | ZR)
+
+fn cmp_wi(j: mut As, n: int, x: int):            # (0 to 4095)
+    j.m.push(0x71000000 | (x << 10) | (n << 5) | ZR)
+
+fn asr(j: mut As, d: int, n: int, s: int):
+    j.m.push(0x9340FC00 | (s << 16) | (n << 5) | d)
+
+fn lsr(j: mut As, d: int, n: int, s: int):
+    j.m.push(0xD340FC00 | (s << 16) | (n << 5) | d)
+
+fn field(j: mut As, d: int, n: int, low: int, width: int):       # bits of n
+    j.m.push(0xD3400000 | (low << 16) | ((low + width - 1) << 10) | (n << 5) | d)
+
+fn cbz(j: mut As, n: int, l: int):
+    br(&j, 0xB4000000 | n, l)
+
+fn cbnz(j: mut As, n: int, l: int):
+    br(&j, 0xB5000000 | n, l)
+
+fn cbz_w(j: mut As, n: int, l: int):
+    br(&j, 0x34000000 | n, l)
+
+fn cbnz_w(j: mut As, n: int, l: int):
+    br(&j, 0x35000000 | n, l)
+
+fn imm(j: mut As, d: int, v: int):               # any constant
+    ones = 0
+    zeros = 0
+    for i in 0..4:
+        h = (v >> (i * 16)) & 0xFFFF
+        if h == 0xFFFF:
+            ones += 1
+        if h == 0:
+            zeros += 1
+    skip = 0xFFFF if ones > zeros else 0
+    first = true
+    for i in 0..4:
+        h = (v >> (i * 16)) & 0xFFFF
+        if h == skip:
+            continue
+        if first:
+            w = 0x92800000 if skip != 0 else 0xD2800000
+            j.m.push(w | (i << 21) | ((h ^ skip) << 5) | d)
+        else:
+            j.m.push(0xF2800000 | (i << 21) | (h << 5) | d)
+        first = false
+    if first:
+        j.m.push((0x92800000 if skip != 0 else 0xD2800000) | d)
+
+fn fmov_dx(j: mut As, d: int, x: int):
+    j.m.push(0x9E670000 | (x << 5) | d)
+
+fn fmov_xd(j: mut As, x: int, d: int):
+    j.m.push(0x9E660000 | (d << 5) | x)
+
+fn scvtf(j: mut As, d: int, w: int):
+    j.m.push(0x1E620000 | (w << 5) | d)
+
+fn fcvtzs(j: mut As, w: int, d: int):
+    j.m.push(0x1E780000 | (d << 5) | w)
+
+fn fcmp(j: mut As, n: int, m: int):
+    j.m.push(0x1E602000 | (m << 16) | (n << 5))
+
+fn undef(j: mut As, d: int):
+    add_i(&j, d, FALS, -2)
+
+fn finish(j: mut As):                            # the branches, now that all places are known
+    for i in 0..len(j.fix) / 2:
+        p = j.fix[i * 2]
+        t = j.lab[j.fix[i * 2 + 1]]
+        w = j.m[p]
+        d = t - p
+        if t < 0:
+            j.bad = true
+        elif (w >> 26) & 31 == 5:
+            w |= d & 0x3FFFFFF
+        elif (w >> 25) & 63 == 27:               # tbz, tbnz: only used nearby
+            w |= (d & 0x3FFF) << 5
+        else:
+            j.bad = j.bad or d >= 262144 or d < -262144
+            w |= (d & 0x7FFFF) << 5
+        j.m[p] = w
+
+# ---------------------------------------------------------------- the frame's registers
+
+fn new_x(j: mut As) int:                         # a machine register for a copy; what it had is only in the frame now
+    j.xn = (j.xn + 1) % 10
+    while (j.pins >> j.xn) & 1 == 1:
+        j.xn = (j.xn + 1) % 10
+    j.pins |= 1 << j.xn
+    for i in 0..2:
+        v = j.own_x[j.xn * 2 + i]
+        if v != NONE:
+            j.x_of[v + 2] = -1
+            j.own_x[j.xn * 2 + i] = NONE
+    return 19 + j.xn
+
+fn new_d(j: mut As) int:
+    j.dn = (j.dn + 1) % 16
+    while (j.dpins >> j.dn) & 1 == 1:
+        j.dn = (j.dn + 1) % 16
+    j.dpins |= 1 << j.dn
+    for i in 0..2:
+        v = j.own_d[j.dn * 2 + i]
+        if v != NONE:
+            j.d_of[v + 2] = -1
+            j.own_d[j.dn * 2 + i] = NONE
+    return 16 + j.dn
+
+fn lose(j: mut As, v: int):                      # v changes
+    j.kn[v + 2] = 0
+    r = j.x_of[v + 2]
+    if r >= 0:
+        for i in 0..2:
+            if j.own_x[(r - 19) * 2 + i] == v:
+                j.own_x[(r - 19) * 2 + i] = NONE
+        j.x_of[v + 2] = -1
+    r = j.d_of[v + 2]
+    if r >= 0:
+        for i in 0..2:
+            if j.own_d[(r - 16) * 2 + i] == v:
+                j.own_d[(r - 16) * 2 + i] = NONE
+        j.d_of[v + 2] = -1
+
+fn keep_x(j: mut As, r: int, v: int):            # r holds v
+    i = (r - 19) * 2
+    if j.own_x[i] != NONE:
+        i += 1
+        if j.own_x[i] != NONE:
+            j.x_of[j.own_x[i] + 2] = -1
+    j.own_x[i] = v
+    j.x_of[v + 2] = r
+
+fn keep_d(j: mut As, r: int, v: int):            # r holds the number v is
+    i = (r - 16) * 2
+    if j.own_d[i] != NONE:
+        i += 1
+        if j.own_d[i] != NONE:
+            j.d_of[j.own_d[i] + 2] = -1
+    j.own_d[i] = v
+    j.d_of[v + 2] = r
+
+fn lose_all(j: mut As):
+    for i in 0..20:
+        if j.own_x[i] != NONE:
+            j.x_of[j.own_x[i] + 2] = -1
+            j.own_x[i] = NONE
+    for i in 0..32:
+        if j.own_d[i] != NONE:
+            j.d_of[j.own_d[i] + 2] = -1
+            j.own_d[i] = NONE
+    for i in 0..len(j.kn):
+        j.kn[i] = 0
+
+fn known(j: As, v: int) int:
+    return j.kn[v + 2]
+
+fn xr(j: mut As, v: int) int:                    # the machine register with the value of v
+    r = j.x_of[v + 2]
+    if r >= 0:
+        j.pins |= 1 << (r - 19)
+        return r
+    r = new_x(&j)
+    d = j.d_of[v + 2]
+    if d >= 0 and j.kn[v + 2] == KN_DBL:
+        fmov_xd(&j, r, d)
+    else:
+        ldr(&j, r, FP, v)
+    keep_x(&j, r, v)
+    return r
+
+fn set_x(j: mut As, v: int, r: int, what: int):  # v = r, one of new_x's or xr's
+    str_(&j, r, FP, v)
+    lose(&j, v)
+    keep_x(&j, r, v)
+    j.kn[v + 2] = what
+
+fn tag_is(j: mut As, r: int, tag: int, l: int):  # goes to l when it isn't; x9 = the tag
+    asr(&j, 9, r, 48)
+    cmp_i(&j, 9, tag)
+    b_if(&j, NE, l)
+
+fn int_or(j: mut As, v: int, l: int) int:        # v as an int; to l if it isn't one, which mustn't come back here
+    r = xr(&j, v)
+    if j.kn[v + 2] != KN_INT:
+        tag_is(&j, r, G_INT, l)
+        j.kn[v + 2] = KN_INT
+    return r
+
+fn obj_or(j: mut As, v: int, l: int) int:
+    r = xr(&j, v)
+    if j.kn[v + 2] != KN_OBJ:
+        tag_is(&j, r, G_OBJ, l)
+        j.kn[v + 2] = KN_OBJ
+    return r
+
+fn num_or(j: mut As, v: int, slow: int) int:     # the number v is, in a d register
+    d = j.d_of[v + 2]
+    if d >= 0:
+        j.dpins |= 1 << (d - 16)
+        return d
+    if j.kn[v + 2] == KN_INT:
+        x = xr(&j, v)
+        d = new_d(&j)
+        scvtf(&j, d, x)
+    elif j.kn[v + 2] == KN_DBL:
+        d = new_d(&j)
+        x = j.x_of[v + 2]
+        if x >= 0:
+            fmov_dx(&j, d, x)
+        elif v >= 0:
+            ldr_d(&j, d, FP, v)
+        else:
+            j.bad = true
+    else:
+        x = xr(&j, v)
+        d = new_d(&j)
+        asr(&j, 9, x, 48)
+        put_w(&j, 0xB1001D2A)                    # adds x10, x9, #7: an int gives 0, others that aren't numbers up to 6
+        l = label(&j)
+        back = label(&j)
+        b_if(&j, EQ, l)
+        cmp_i(&j, 10, 7)
+        b_if(&j, LO, slow)
+        fmov_dx(&j, d, x)
+        here(&j, back)
+        j.cold.push(Cold(COLD_INT_D, l, back, j.k, d, x, 0, 0, 0))
+    keep_d(&j, d, v)
+    return d
+
+fn slow(j: mut As, vm: mut Vm) int:              # the label that leaves this operation to the interpreter
+    if j.slow < 0:
+        j.slow = label(&j)
+        k = j.k
+        at = copy_of(&vm, &j, k)
+        j.cold.push(Cold(COLD_EXIT, j.slow, 0, j.k, at, 0, 0, 0, 0))
+    return j.slow
+
+fn next_(j: mut As) int:                         # the next operation, as entered from outside
+    j.want[j.k + 1] = true
+    return j.n + 1 + j.k + 1
+
+# ---------------------------------------------------------------- numbers
+
+fn set_int(j: mut As, v: int, w: int):           # v = the int in w
+    r = new_x(&j)
+    op3(&j, 0xAA000000, r, w, INTS)
+    set_x(&j, v, r, KN_INT)
+
+fn set_num(j: mut As, v: int, d: int):           # v = the number in d, as an int when it is one (num_v)
+    fcvtzs(&j, 9, d)
+    scvtf(&j, 7, 9)
+    fcmp(&j, d, 7)
+    l = label(&j)
+    b_if(&j, EQ, l)
+    to = next_(&j)
+    j.cold.push(Cold(COLD_WHOLE, l, to, j.k, d, v, 0, 0, 0))
+    str_d(&j, d, FP, v)
+    lose(&j, v)
+    keep_d(&j, d, v)
+    j.kn[v + 2] = KN_DBL
+
+fn store_whole(j: mut As, d: int, v: int, to: int):      # the same number, whole and in x9: -0 stays a double
+    l = label(&j)
+    done = label(&j)
+    cbnz_w(&j, 9, l)
+    fmov_xd(&j, 10, d)
+    cbz(&j, 10, l)
+    str_d(&j, d, FP, v)
+    b_to(&j, to)
+    here(&j, l)
+    op3(&j, 0xAA000000, 10, 9, INTS)
+    str_(&j, 10, FP, v)
+    b_to(&j, to)
+    here(&j, done)
+
+fn any_num(j: mut As, d: int, x: int, slow: int):        # d = the number in x (unlikely pieces: nothing is kept)
+    asr(&j, 9, x, 48)
+    put_w(&j, 0xB1001D2A)                        # adds x10, x9, #7
+    l = label(&j)
+    done = label(&j)
+    b_if(&j, NE, l)
+    scvtf(&j, d, x)
+    b_to(&j, done)
+    here(&j, l)
+    cmp_i(&j, 10, 7)
+    b_if(&j, LO, slow)
+    fmov_dx(&j, d, x)
+    here(&j, done)
+
+fn float_op(j: mut As, op: int, d: int, n: int, m: int):
+    match op:
+        OP_ADD:
+            op3(&j, 0x1E602800, d, n, m)
+        OP_SUB:
+            op3(&j, 0x1E603800, d, n, m)
+        OP_MUL:
+            op3(&j, 0x1E600800, d, n, m)
+        OP_DIV:
+            op3(&j, 0x1E601800, d, n, m)
+        _:
+            put_w(&j, 0x1E7E1007)                # * -1: fneg would change NaN
+            op3(&j, 0x1E600800, d, n, 7)
+
+fn const_d(j: mut As, d: int, c: int):
+    imm(&j, 9, c)
+    scvtf(&j, d, 9)
+
+# a = b op y, or a small number c
+fn arith_op(j: mut As, vm: mut Vm, op: int, a: int, b: int, y: int, small_: bool, c: int, floats: bool):
+    bad = slow(&j, &vm)
+    ints = known(j, b) == KN_INT and (small_ or known(j, y) == KN_INT)
+    if op == OP_DIV or not ints and (floats or known(j, b) == KN_DBL or not small_ and known(j, y) == KN_DBL):
+        n = num_or(&j, b, bad)
+        m = 6
+        if small_:
+            const_d(&j, 6, c)
+        elif op != OP_NEG:
+            m = num_or(&j, y, bad)
+        d = new_d(&j)
+        float_op(&j, op, d, n, m)
+        set_num(&j, a, d)
+        return
+    l = label(&j)
+    n = xr(&j, b)
+    m = 11
+    if not small_ and op != OP_NEG:
+        m = xr(&j, y)
+    to = next_(&j)
+    j.cold.push(Cold(COLD_FLOAT, l, to, j.k, op, n, -1 if small_ or op == OP_NEG else m, a if not small_ else a | (c << 16), bad))
+    int_or(&j, b, l)
+    if small_:
+        if c >= 0 and c < 4096 and op != OP_MUL:
+            j.m.push((0x31000000 if op == OP_ADD else 0x71000000) | (c << 10) | (n << 5) | 10)
+            b_if(&j, VS, l)
+            set_int(&j, a, 10)
+            return
+        imm(&j, 11, c)
+    elif op != OP_NEG:
+        int_or(&j, y, l)
+    match op:
+        OP_ADD:
+            op3(&j, 0x2B000000, 10, n, m)
+            b_if(&j, VS, l)
+        OP_SUB:
+            op3(&j, 0x6B000000, 10, n, m)
+            b_if(&j, VS, l)
+        OP_NEG:
+            cbz_w(&j, n, l)
+            op3(&j, 0x6B000000, 10, ZR, n)
+            b_if(&j, VS, l)
+        _:
+            op3(&j, 0x9B207C00, 10, n, m)        # smull x10
+            op3(&j, 0xEB20C000, ZR, 10, 10)      # cmp x10, w10, sxtw
+            b_if(&j, NE, l)
+            fine = label(&j)
+            cbnz_w(&j, 10, fine)
+            op3(&j, 0x2A000000, 11, n, m)        # 0: -0 if one is negative
+            cmp_wi(&j, 11, 0)
+            b_if(&j, MI, l)
+            here(&j, fine)
+            put_w(&j, 0x2A0A03EA)                # mov w10, w10
+    set_int(&j, a, 10)
+
+fn mod_op(j: mut As, vm: mut Vm, a: int, b: int, y: int, small_: bool, c: int):
+    bad = slow(&j, &vm)
+    n = int_or(&j, b, bad)
+    m = 11
+    if small_:
+        if c == 0:
+            b_to(&j, bad)
+            return
+        imm(&j, 11, c)
+    else:
+        m = int_or(&j, y, bad)
+        cbz_w(&j, m, bad)
+    op3(&j, 0x1AC00C00, 10, n, m)                # sdiv
+    j.m.push(0x1B008000 | (m << 16) | (n << 10) | (10 << 5) | 10)        # msub
+    fine = label(&j)
+    cbnz_w(&j, 10, fine)
+    cmp_wi(&j, n, 0)                             # (-0)
+    b_if(&j, MI, bad)
+    here(&j, fine)
+    set_int(&j, a, 10)
+
+fn whole_part(j: mut As, x: int, d: int, bad: int):     # x = d's whole part, whose low 32 bits are ToInt32's, if it's not huge
+    j.m.push(0x9E780000 | (d << 5) | x)          # fcvtzs
+    op3(&j, 0xCA000400, 9, x, x)                 # eor x9, x, x, lsl #1
+    cmp_i(&j, 9, 0)
+    b_if(&j, MI, bad)
+
+fn int32(j: mut As, v: int, t: int, bad: int) int:       # a register whose low half is ToInt32(v); t: one to use for it
+    if known(j, v) == KN_INT:
+        return xr(&j, v)
+    if known(j, v) == KN_DBL:
+        d = num_or(&j, v, bad)
+        whole_part(&j, t, d, bad)
+        return t
+    x = xr(&j, v)
+    l = label(&j)
+    back = label(&j)
+    tag_is(&j, x, G_INT, l)
+    mov(&j, t, x)
+    here(&j, back)
+    j.cold.push(Cold(COLD_CUT, l, back, j.k, t, x, 0, 0, bad))
+    return t
+
+fn bit_op(j: mut As, vm: mut Vm, op: int, a: int, b: int, y: int, small_: bool, c: int):
+    bad = slow(&j, &vm)
+    n = int32(&j, b, 12, bad)
+    if small_ and op >= OP_SHL:
+        s = c & 31
+        if op == OP_SHL:
+            j.m.push(0x53000000 | (((32 - s) & 31) << 16) | ((31 - s) << 10) | (n << 5) | 10)
+        else:
+            j.m.push((0x13007C00 if op == OP_SHR else 0x53007C00) | (s << 16) | (n << 5) | 10)
+        if op == OP_USHR and s == 0:
+            big_whole(&j, a)
+        set_int(&j, a, 10)
+        return
+    m = 11
+    if small_:
+        imm(&j, 11, c)
+    else:
+        m = int32(&j, y, 13, bad)
+    match op:
+        OP_AND:
+            op3(&j, 0x0A000000, 10, n, m)
+        OP_OR:
+            op3(&j, 0x2A000000, 10, n, m)
+        OP_XOR:
+            op3(&j, 0x4A000000, 10, n, m)
+        OP_SHL:
+            op3(&j, 0x1AC02000, 10, n, m)
+        OP_SHR:
+            op3(&j, 0x1AC02800, 10, n, m)
+        _:
+            op3(&j, 0x1AC02400, 10, n, m)
+            big_whole(&j, a)
+    set_int(&j, a, 10)
+
+fn big_whole(j: mut As, a: int):                 # w10, without a sign, doesn't fit an int
+    l = label(&j)
+    cmp_wi(&j, 10, 0)
+    b_if(&j, MI, l)
+    to = next_(&j)
+    j.cold.push(Cold(COLD_BIG, l, to, j.k, a, 0, 0, 0, 0))
+
+# ---------------------------------------------------------------- comparing and jumping
+
+fn set_bool(j: mut As, a: int, cond: int):
+    r = new_x(&j)
+    j.m.push(0x9A800400 | (FALS << 16) | ((cond ^ 1) << 12) | (FALS << 5) | r)     # csinc
+    set_x(&j, a, r, KN_BOOL)
+
+# Is the next operation a jump on register a, that nothing else jumps to? Then both are one: the jump's operation or -1.
+fn then_jump(j: As, vm: Vm, a: int) int:
+    if j.alone or j.lead[j.k + 1]:
+        return -1
+    w = vm.code[j.ops[j.k + 1]]
+    op = w & 127
+    return j.k + 1 if (op == OP_JF or op == OP_JT) and (w >> 8) & 0xFFFF == a else -1
+
+fn target(j: As, vm: Vm, k: int) int:            # the operation k jumps to
+    p = j.ops[k]
+    return at_op(j, p + 1 + (vm.code[p] >> 40))
+
+fn at_op(j: As, p: int) int:                     # the operation at a place
+    lo = 0
+    hi = j.n
+    while hi - lo > 1:
+        mid = (lo + hi) / 2
+        if j.ops[mid] <= p:
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+fn bool_out(j: mut As, vm: Vm, a: int, cond: int):       # a = the condition, and the jump after it
+    set_bool(&j, a, cond)
+    k = then_jump(j, vm, a)
+    if k >= 0:
+        b_if(&j, cond if vm.code[j.ops[k]] & 127 == OP_JT else cond ^ 1, target(j, vm, k))
+        j.skip = true
+
+fn compare_op(j: mut As, vm: mut Vm, op: int, a: int, b: int, y: int, small_: bool, c: int, floats: bool):
+    bad = slow(&j, &vm)
+    cond = LT
+    fcond = MI
+    match op:
+        OP_LE:
+            cond = LE
+            fcond = LS
+        OP_GT:
+            cond = GT
+            fcond = GT
+        OP_GE:
+            cond = GE
+            fcond = GE
+        OP_EQ | OP_SEQ:
+            cond = EQ
+            fcond = EQ
+        OP_NE | OP_SNE:
+            cond = NE
+            fcond = NE
+        _:
+            pass
+    ints = known(j, b) == KN_INT and (small_ or known(j, y) == KN_INT)
+    if not ints and (floats or known(j, b) == KN_DBL or not small_ and known(j, y) == KN_DBL):
+        n = num_or(&j, b, bad)
+        m = 6
+        if small_:
+            const_d(&j, 6, c)
+        else:
+            m = num_or(&j, y, bad)
+        fcmp(&j, n, m)
+        bool_out(&j, vm, a, fcond)
+        return
+    l = label(&j)
+    n = xr(&j, b)
+    m = 11 if small_ else xr(&j, y)
+    to = next_(&j)
+    kind = COLD_SAME if op == OP_SEQ or op == OP_SNE else COLD_COMPARE
+    j.cold.push(Cold(kind, l, to, j.k, fcond, n, -1 if small_ else m, a if not small_ else a | (c << 16), bad))
+    int_or(&j, b, l)
+    if small_:
+        if c >= 0 and c < 4096:
+            cmp_wi(&j, n, c)
+        else:
+            imm(&j, 11, c)
+            cmp_w(&j, n, 11)
+    else:
+        int_or(&j, y, l)
+        cmp_w(&j, n, m)
+    bool_out(&j, vm, a, cond)
+
+# To yes or no: are two values the same (===)? Neither may be an int with the other an int too.
+fn same_test(j: mut As, x: int, y: int, yes: int, no: int, bad: int):
+    l = label(&j)
+    cmp(&j, x, y)
+    b_if(&j, NE, l)
+    imm(&j, 9, NAN)
+    cmp(&j, x, 9)
+    b_if(&j, NE, yes)
+    b_to(&j, no)
+    here(&j, l)
+    for r in [x, y]:
+        asr(&j, 9, r, 48)
+        for t in [G_OBJ, G_SPC, G_SYM]:
+            cmp_i(&j, 9, t)
+            b_if(&j, EQ, no)
+    any_num(&j, 0, x, bad)
+    any_num(&j, 1, y, bad)
+    fcmp(&j, 0, 1)
+    b_if(&j, EQ, yes)
+    b_to(&j, no)
+
+# To yes or no: is the value in x the constant k? (as same_text says)
+fn const_test(j: mut As, vm: Vm, x: int, k: int, yes: int, no: int, bad: int):
+    v = vm.consts[k]
+    if v >> 48 != G_STR:
+        imm(&j, 9, v)
+        cmp(&j, x, 9)
+        b_if(&j, EQ, yes)
+        if v >> 48 != G_SPC:                     # (a double that is whole: never kept so, but let it be asked)
+            asr(&j, 9, x, 48)
+            put_w(&j, 0xB1001D2A)                # adds x10, x9, #7
+            cmp_i(&j, 10, 7)
+            b_if(&j, HS, bad)
+        b_to(&j, no)
+        return
+    const_x(&j, 11, k)
+    cmp(&j, x, 11)
+    b_if(&j, EQ, yes)
+    tag_is(&j, x, G_STR, no)
+    text_at_(&j, 9, x)
+    ldr(&j, 10, 9, 3)
+    cbz(&j, 10, bad)
+    ldr(&j, 9, 9, 0)
+    cmp_i(&j, 9, S_JOIN1)
+    b_if(&j, GE, bad)
+    text_at_(&j, 9, 11)
+    ldr(&j, 9, 9, 3)
+    cmp(&j, 9, 10)
+    b_if(&j, EQ, yes)
+    b_to(&j, no)
+
+fn text_at_(j: mut As, d: int, x: int):          # d = the machine address of the string in x
+    j.m.push(0xD340BC00 | (x << 5) | d)          # its low 48 bits
+    add_x(&j, d, HEAP, d, 3)
+
+fn const_x(j: mut As, d: int, k: int):           # d = vm.consts[k], which may have moved
+    ldr(&j, d, 0, C_CONSTS)
+    add_i(&j, d, d, k * 8 & ~4095)
+    ldr(&j, d, d, k & 511)
+
+fn yes_no(j: mut As, a: int, yes: int, no: int): # a = true at yes, false at no
+    done = label(&j)
+    here(&j, yes)
+    add_i(&j, 8, FALS, 1)
+    b_to(&j, done)
+    here(&j, no)
+    mov(&j, 8, FALS)
+    here(&j, done)
+    r = new_x(&j)
+    mov(&j, r, 8)
+    set_x(&j, a, r, KN_BOOL)
+
+# To yes or no: is the value in x true? It is neither true nor false itself.
+fn truth(j: mut As, x: int, yes: int, no: int, bad: int):
+    asr(&j, 9, x, 48)
+    l = label(&j)
+    cmp_i(&j, 9, G_INT)
+    b_if(&j, NE, l)
+    cbz_w(&j, x, no)
+    b_to(&j, yes)
+    here(&j, l)
+    cmp_i(&j, 9, G_OBJ)
+    b_if(&j, EQ, yes)
+    cmp_i(&j, 9, G_SPC)
+    b_if(&j, EQ, no)
+    cmp_i(&j, 9, G_SYM)
+    b_if(&j, EQ, yes)
+    cmp_i(&j, 9, G_BIG)
+    b_if(&j, EQ, bad)
+    l = label(&j)
+    cmp_i(&j, 9, G_STR)
+    b_if(&j, NE, l)
+    text_at_(&j, 9, x)
+    ldr(&j, 9, 9, 1)
+    cbz(&j, 9, no)
+    b_to(&j, yes)
+    here(&j, l)
+    fmov_dx(&j, 0, x)
+    put_w(&j, 0x1E602008)                        # fcmp d0, #0
+    b_if(&j, EQ, no)
+    b_if(&j, VS, no)
+    b_to(&j, yes)
+
+fn jump_on(j: mut As, vm: mut Vm, a: int, want: bool, to: int):
+    x = xr(&j, a)
+    if known(j, a) == KN_BOOL:
+        cmp(&j, x, FALS)
+        b_if(&j, NE if want else EQ, to)
+        return
+    if known(j, a) == KN_INT:
+        if want:
+            cbnz_w(&j, x, to)
+        else:
+            cbz_w(&j, x, to)
+        return
+    if known(j, a) == KN_OBJ:
+        if want:
+            b_to(&j, to)
+        return
+    bad = slow(&j, &vm)
+    l = label(&j)
+    back = label(&j)
+    op3(&j, 0xEB000000, 9, x, FALS)              # subs x9, x, false
+    cmp_i(&j, 9, 1)
+    b_if(&j, HI, l)
+    if want:
+        b_if(&j, EQ, to)
+    else:
+        b_if(&j, NE, to)
+    here(&j, back)
+    j.cold.push(Cold(COLD_TRUTH, l, back, j.k, x, to if want else back, back if want else to, 0, bad))
+
+# ---------------------------------------------------------------- memory
+
+fn cache(j: mut As, at: int):                    # x11 = the address of a place's cache
+    if at * 8 >= 1 << 24:
+        j.bad = true
+        return
+    add_i(&j, 11, ICS, at * 8)
+
+# Before the word x10 of the heap is given the value in x: does the collector, or undo(), need a note of it? (put)
+fn jit_may_write(j: mut As, x: int, bad: int):
+    l = label(&j)
+    back = label(&j)
+    cmp(&j, 10, MARK)
+    b_if(&j, LO, l)
+    here(&j, back)
+    j.cold.push(Cold(COLD_NOTE, l, back, j.k, x, 0, 0, 0, bad))
+
+fn slot_of(j: mut As, r: int, o: int, slot: int):        # r = the slot-th property of the object at o; uses x10
+    ldr(&j, 10, o, O_SLOTS)
+    add_x(&j, 10, 10, slot, 0)
+    ldx(&j, r, HEAP, 10)
+
+fn get_op(j: mut As, vm: mut Vm, a: int, b: int, w2: int, method: bool):
+    bad = slow(&j, &vm)
+    at = w2 >> 32
+    key = w2 & LOW32
+    v = xr(&j, b)
+    other = label(&j)
+    to = next_(&j)
+    j.cold.push(Cold(COLD_TEXT_LEN if key == K_LENGTH else COLD_TEXT_GET, other, to, j.k, v, a, at, 1 if method else 0, bad))
+    obj_or(&j, b, other)
+    add_x(&j, 9, OBJS, v, 3)
+    r = new_x(&j)
+    back = label(&j)
+    if key == K_LENGTH:
+        l = label(&j)
+        put_w(&j, 0x3940812A)                    # ldrb w10, [x9, #32]: the class
+        cmp_wi(&j, 10, C_ARRAY)
+        b_if(&j, NE, l)
+        ldr(&j, 8, 9, O_EXTRA)
+        op3(&j, 0xAA000000, r, 8, INTS)
+        j.cold.push(Cold(COLD_LENGTH, l, back, j.k, r, at, key, 0, bad))
+    else:
+        l = label(&j)
+        ldr(&j, 10, 9, 0)
+        cache(&j, at)
+        ldp(&j, 12, 13, 11, 0)
+        cmp(&j, 10, 12)
+        b_if(&j, NE, l)
+        j.cold.push(Cold(COLD_WIDE, l, back, j.k, r, key, 0, 0, bad))
+        l2 = label(&j)
+        if vm.ic[at + 1] > 0:                    # it was inherited so far
+            cbz(&j, 13, l2)
+            get_inherited(&j, r, l)
+            j.cold.push(Cold(COLD_OWN, l2, back, j.k, r, 0, 0, 0, bad))
+        else:
+            cbnz(&j, 13, l2)
+            ldr(&j, 12, 11, 2)
+            slot_of(&j, r, 9, 12)
+            j.cold.push(Cold(COLD_PROTO, l2, back, j.k, r, l, 0, 0, bad))
+    here(&j, back)
+    if method:
+        set_x(&j, a + 1, v, KN_OBJ)
+    set_x(&j, a, r, 0)
+
+fn get_inherited(j: mut As, r: int, miss: int):  # x13: who has it; x11: the cache
+    ldp(&j, 12, 14, 11, 2)
+    ldr(&j, 8, 0, C_EPOCH)
+    cmp(&j, 14, 8)
+    b_if(&j, NE, miss)
+    cmp_i(&j, 13, 0)
+    b_if(&j, LT, miss)
+    add_x(&j, 13, HEAP, 13, 3)
+    slot_of(&j, r, 13, 12)
+
+fn set_op(j: mut As, vm: mut Vm, a: int, b: int, w2: int):       # b.key = a
+    bad = slow(&j, &vm)
+    at = w2 >> 32
+    v = obj_or(&j, b, bad)
+    x = xr(&j, a)
+    add_x(&j, 9, OBJS, v, 3)
+    ldr(&j, 10, 9, 0)
+    cache(&j, at)
+    ldp(&j, 12, 13, 11, 0)
+    cmp(&j, 10, 12)
+    b_if(&j, NE, bad)
+    l = label(&j)
+    back = label(&j)
+    if vm.ic[at + 1] > 0:                        # it was a new key so far
+        cbz(&j, 13, l)
+        set_new(&j, v, x, bad)
+        j.cold.push(Cold(COLD_SET, l, back, j.k, x, 0, 0, 0, bad))
+    else:
+        cbnz(&j, 13, l)
+        set_there(&j, x, bad)
+        j.cold.push(Cold(COLD_ADD, l, back, j.k, x, v, 0, 0, bad))
+    here(&j, back)
+
+fn set_there(j: mut As, x: int, bad: int):
+    ldr(&j, 12, 11, 2)
+    ldr(&j, 10, 9, O_SLOTS)
+    add_x(&j, 10, 10, 12, 0)
+    jit_may_write(&j, x, bad)
+    stx(&j, x, HEAP, 10)
+
+fn is_new(j: mut As, v: int, bad: int):          # is the object in v above the mark? Then it can be written to freely.
+    j.m.push(0xD340BC00 | (v << 5) | 8)          # its low 48 bits
+    cmp(&j, 8, MARK)
+    b_if(&j, LO, bad)
+
+fn set_new(j: mut As, v: int, x: int, bad: int): # gives the object at x9 the shape x13 and the value x at its end
+    ldp(&j, 12, 14, 11, 2)
+    ldr(&j, 8, 0, C_EPOCH)
+    cmp(&j, 14, 8)
+    b_if(&j, NE, bad)
+    ldr(&j, 10, 9, O_META)
+    lsr(&j, 8, 10, 32)
+    cmp(&j, 12, 8)
+    b_if(&j, HS, bad)
+    field(&j, 8, 10, 9, 2)                       # F_FROZEN, F_PROTO
+    cbnz(&j, 8, bad)
+    is_new(&j, v, bad)
+    str_(&j, 13, 9, 0)
+    ldr(&j, 10, 9, O_SLOTS)
+    add_x(&j, 10, 10, 12, 0)
+    stx(&j, x, HEAP, 10)
+
+fn init_op(j: mut As, vm: mut Vm, a: int, b: int, w2: int):      # a.key = b, in a literal
+    bad = slow(&j, &vm)
+    v = xr(&j, a)
+    x = xr(&j, b)
+    add_x(&j, 9, OBJS, v, 3)
+    ldr(&j, 10, 9, 0)
+    cache(&j, w2 >> 32)
+    ldp(&j, 12, 13, 11, 0)
+    cmp(&j, 10, 12)
+    b_if(&j, NE, bad)
+    ldr(&j, 12, 11, 2)
+    ldr(&j, 10, 9, O_META)
+    lsr(&j, 8, 10, 32)
+    cmp(&j, 12, 8)
+    b_if(&j, HS, bad)
+    is_new(&j, v, bad)
+    str_(&j, 13, 9, 0)
+    ldr(&j, 10, 9, O_SLOTS)
+    add_x(&j, 10, 10, 12, 0)
+    stx(&j, x, HEAP, 10)
+
+fn item_op(j: mut As, vm: mut Vm, a: int, b: int, y: int):       # a = b[y]
+    bad = slow(&j, &vm)
+    v = xr(&j, b)
+    i = xr(&j, y)
+    other = label(&j)
+    to = next_(&j)
+    int_or(&j, y, bad)
+    j.cold.push(Cold(COLD_LETTER, other, to, j.k, v, i, a, 0, bad))
+    obj_or(&j, b, other)
+    add_x(&j, 9, OBJS, v, 3)
+    r = new_x(&j)
+    l = label(&j)
+    back = label(&j)
+    put_w(&j, 0x3940812A)                        # ldrb w10, [x9, #32]
+    put_w(&j, 0x2A0003ED | (i << 16))            # mov w13, wi
+    ldr(&j, 12, 9, O_EXTRA)
+    cmp_wi(&j, 10, C_ARRAY)
+    b_if(&j, NE, l)
+    cmp(&j, 13, 12)
+    b_if(&j, HS, bad)
+    slot = 13
+    ldr(&j, 10, 9, O_DATA)
+    add_x(&j, 10, 10, slot, 0)
+    ldx(&j, r, HEAP, 10)
+    j.cold.push(Cold(COLD_BYTES, l, back, j.k, r, 0, 0, 0, bad))
+    no_hole(&j, r)
+    here(&j, back)
+    set_x(&j, a, r, 0)
+
+fn no_hole(j: mut As, r: int):                   # a missing element reads as undefined
+    l = label(&j)
+    back = label(&j)
+    add_i(&j, 9, FALS, 2)
+    cmp(&j, r, 9)
+    b_if(&j, EQ, l)
+    here(&j, back)
+    j.cold.push(Cold(COLD_HOLE, l, back, j.k, r, 0, 0, 0, 0))
+
+fn set_item_op(j: mut As, vm: mut Vm, a: int, b: int, y: int):   # b[y] = a
+    bad = slow(&j, &vm)
+    x = xr(&j, a)
+    i = int_or(&j, y, bad)
+    v = obj_or(&j, b, bad)
+    add_x(&j, 9, OBJS, v, 3)
+    l = label(&j)
+    end = label(&j)
+    back = label(&j)
+    ldr(&j, 10, 9, O_META)
+    imm(&j, 14, F_NOWRITE | 0xFF)
+    op3(&j, 0x8A000000, 10, 10, 14)
+    put_w(&j, 0x2A0003ED | (i << 16))            # mov w13, wi
+    ldr(&j, 12, 9, O_EXTRA)
+    cmp_i(&j, 10, C_ARRAY)
+    b_if(&j, NE, l)
+    cmp(&j, 13, 12)
+    b_if(&j, HS, end)
+    ldr(&j, 10, 9, O_DATA)
+    add_x(&j, 10, 10, 13, 0)
+    jit_may_write(&j, x, bad)
+    stx(&j, x, HEAP, 10)
+    here(&j, back)
+    j.cold.push(Cold(COLD_SETBYTES, l, back, j.k, x, 0, 0, 0, bad))
+    j.cold.push(Cold(COLD_END, end, back, j.k, x, 0, 0, 0, bad))
+
+fn room(j: mut As, bad: int):                    # is there memory for a small thing?
+    ldr(&j, 9, 0, C_END)
+    cmp(&j, TOP, 9)
+    b_if(&j, HS, bad)
+    add_x(&j, 9, HEAP, TOP, 3)
+
+# r = a new object at x9 (= TOP): its shape's number among those of jit.h, its data (x12) and extra (x13), the rest of its words
+fn new_thing(j: mut As, a: int, shape: int, meta: int, more: int):
+    ldr(&j, 10, 0, C_SHAPES + shape)
+    add_i(&j, 11, TOP, O_WORDS)
+    stp(&j, 10, 11, 9, 0)
+    stp(&j, 12, 13, 9, 2)
+    imm(&j, 10, meta)
+    str_(&j, 10, 9, O_META)
+    r = new_x(&j)
+    put_w(&j, 0xD2FFFF40 | r)                    # movz r, #0xFFFA, lsl #48
+    op3(&j, 0xAA000000, r, r, TOP)
+    add_i(&j, TOP, TOP, O_WORDS + more)
+    set_x(&j, a, r, KN_OBJ)
+
+fn scope_of(j: mut As, d: int):                  # d = where the running function was made
+    ldr(&j, d, FP, -2)
+    add_x(&j, d, OBJS, d, 3)
+    ldr(&j, d, d, O_EXTRA)
+
+# ---------------------------------------------------------------- one operation
+
+# Ones left to the interpreter whenever they are met.
+fn done_here(op: int) bool:
+    match op:
+        OP_ENTER | OP_SETG | OP_DEF | OP_PUSH | OP_PUSHALL | OP_ASSIGN | OP_CLASS | OP_CALLV | OP_NEWV | OP_SUPER | OP_SUPERV | OP_SGET | OP_THROW | OP_TRY | OP_ENDTRY | OP_KEYS | OP_REST | OP_OBJREST | OP_CAT | OP_TYPEOF:
+            return false
+        OP_POW | OP_INSTOF | OP_DEL | OP_YIELD | OP_YSTAR | OP_SLICE | OP_REGEX | OP_ANEXT | OP_ADONE | OP_SWITCH | OP_EVAL | OP_WITH | 109:
+            return false
+        _:
+            return true
+    return true
+
+fn is_jump(op: int) bool:
+    match op:
+        OP_JMP | OP_JF | OP_JT | OP_JNULL | OP_JNNULL | OP_JDEF | OP_JNEI | OP_JSEQ | OP_JSNE | OP_JSEQC | OP_JSNEC | OP_NEXTJ | OP_ADONE | OP_TRY:
+            return true
+        _:
+            return false
+    return false
+
+fn two_words(op: int) bool:
+    match op:
+        OP_GET | OP_GETM | OP_SETP | OP_INIT | OP_GETG | OP_SETG | OP_GETA | OP_SETA | OP_WITH:
+            return true
+        _:
+            return false
+    return false
+
+fn is_call(op: int) bool:
+    return op == OP_CALL or op == OP_CALLF or op == OP_NEW
+
+# The copy of an operation behind the bytecode, for the interpreter; an ENTER for the next one follows. Its place.
+fn copy_of(vm: mut Vm, j: mut As, k: int) int:
+    if j.copies[k] != 0:
+        return j.copies[k]
+    p = j.ops[k]
+    w = vm.code[p]
+    op = w & 127
+    at = j.to + len(j.words)
+    j.copies[k] = at
+    if is_jump(op):
+        to = j.ent[target(j, vm, k)]
+        w = (w & 0xFFFFFFFFFF) | ((to - at - 1) << 40)
+    elif op == OP_SWITCH:                        # its table says how far to jump
+        c = w >> 40
+        n = len(vm.cases)
+        for i in 0..(vm.cases[c] + 1) * 2 + 1:
+            x = vm.cases[c + i]
+            if i > 0 and i & 1 == 0 and vm.cases[c + i - 1] != 0:
+                x = j.ent[at_op(j, p + 1 + x)] - at - 1
+            vm.cases.push(x)
+        w = (w & 0xFFFFFFFFFF) | (n << 40)
+    j.words.push(w)
+    j.lines.push(vm.lines[p])
+    if two_words(op):
+        j.words.push(vm.code[p + 1])
+        j.lines.push(vm.lines[p + 1])
+    if k + 1 < j.n and op != OP_RET and op != OP_RETU and op != OP_THROW:
+        j.want[k + 1] = true
+        j.ways.push(len(j.words))
+        j.ways.push(j.n + 1 + k + 1)
+        j.ways.push(k + 1)
+        j.words.push(0)
+        j.lines.push(vm.lines[p])
+    return at
+
+fn write_op(vm: mut Vm, j: mut As, id: int):
+    p = j.ops[j.k]
+    w = vm.code[p]
+    op = w & 127
+    seen = w & 128 != 0                          # numbers that aren't ints were seen
+    a = (w >> 8) & 0xFFFF
+    b = (w << 24) >> 48
+    c = w >> 40
+    if j.alone:
+        lose_all(&j)
+    j.slow = -1
+    j.pins = 0
+    j.dpins = 0
+    if not done_here(op) or is_call(op) and c > 200:
+        l = slow(&j, &vm)
+        b_to(&j, l)
+        return
+    w2 = vm.code[p + 1] if two_words(op) else 0
+    match op:
+        OP_MOV | OP_CALLEE:
+            if op == OP_CALLEE:
+                b = -2
+            if known(j, b) == KN_DBL and j.x_of[b + 2] < 0 and j.d_of[b + 2] >= 0:
+                d = j.d_of[b + 2]
+                str_d(&j, d, FP, a)
+                lose(&j, a)
+                keep_d(&j, d, a)
+                j.kn[a + 2] = KN_DBL
+            elif a != b:
+                r = xr(&j, b)
+                what = known(j, b)
+                d = j.d_of[b + 2]
+                set_x(&j, a, r, what)
+                if d >= 0:
+                    keep_d(&j, d, a)
+        OP_LOADK:
+            v = vm.consts[c]
+            t = v >> 48
+            r = new_x(&j)
+            if t == G_STR or t == G_OBJ or t == G_BIG or t == G_SYM:
+                const_x(&j, r, c)
+                set_x(&j, a, r, 0)
+            else:
+                imm(&j, r, v)
+                set_x(&j, a, r, KN_INT if t == G_INT else KN_DBL if is_dbl(v) else 0)
+        OP_LOADI:
+            r = new_x(&j)
+            imm(&j, r, T_INT | (c & LOW32))
+            set_x(&j, a, r, KN_INT)
+        OP_LOADV:
+            r = new_x(&j)
+            add_i(&j, r, FALS, c - 2)
+            set_x(&j, a, r, KN_BOOL if c == 2 or c == 3 else 0)
+        OP_SETTHIS:
+            r = xr(&j, a)
+            set_x(&j, -1, r, 0)
+        OP_NEWT:
+            r = new_x(&j)
+            ldr(&j, r, FRAME, 5)
+            set_x(&j, a, r, 0)
+        OP_GETE:
+            v = xr(&j, b)
+            r = new_x(&j)
+            add_x(&j, 9, HEAP, v, 3)
+            ldr(&j, r, 9, c)
+            set_x(&j, a, r, 0)
+        OP_SETE:
+            v = xr(&j, b)
+            x = xr(&j, a)
+            add_i(&j, 10, v, c)
+            bad = slow(&j, &vm)
+            jit_may_write(&j, x, bad)
+            stx(&j, x, HEAP, 10)
+        OP_GETU | OP_SETU:
+            scope_of(&j, 9)
+            if b > 64:
+                j.bad = true
+            for i in 0..min(b, 64):
+                ldx(&j, 9, HEAP, 9)
+            if op == OP_GETU:
+                r = new_x(&j)
+                add_x(&j, 9, HEAP, 9, 3)
+                ldr(&j, r, 9, c)
+                set_x(&j, a, r, 0)
+            else:
+                x = xr(&j, a)
+                add_i(&j, 10, 9, c)
+                bad = slow(&j, &vm)
+                jit_may_write(&j, x, bad)
+                stx(&j, x, HEAP, 10)
+        OP_ENV | OP_ENVCOPY:
+            n = b if op == OP_ENV else c
+            bad = slow(&j, &vm)
+            if n > 60:
+                b_to(&j, bad)
+                return
+            old = 0
+            if op == OP_ENVCOPY:
+                old = xr(&j, a)
+                add_x(&j, 12, HEAP, old, 3)
+            elif c >= 0:
+                old = xr(&j, c)
+            else:
+                scope_of(&j, 11)
+                old = 11
+            room(&j, bad)
+            imm(&j, 10, (CELL << 48) | (n + 1))
+            if op == OP_ENV:
+                stp(&j, 10, old, 9, 0)
+                undef(&j, 10)
+                for i in 0..n:
+                    str_(&j, 10, 9, 2 + i)
+            else:
+                str_(&j, 10, 9, 0)
+                for i in 0..n + 1:
+                    ldr(&j, 10, 12, i)
+                    str_(&j, 10, 9, 1 + i)
+            r = new_x(&j)
+            add_i(&j, r, TOP, 1)
+            add_i(&j, TOP, TOP, n + 2)
+            set_x(&j, a, r, 0)
+        OP_GETG:
+            bad = slow(&j, &vm)
+            ldr(&j, 9, 0, C_GLOBAL)
+            add_x(&j, 9, HEAP, 9, 3)
+            ldr(&j, 10, 9, 0)
+            cache(&j, w2 >> 32)
+            ldr(&j, 12, 11, 0)
+            cmp(&j, 10, 12)
+            b_if(&j, NE, bad)
+            ldr(&j, 12, 11, 2)
+            r = new_x(&j)
+            slot_of(&j, r, 9, 12)
+            set_x(&j, a, r, 0)
+        OP_GETA:
+            r = new_x(&j)
+            imm(&j, 9, w2 & LOW32)
+            ldx(&j, r, HEAP, 9)
+            set_x(&j, a, r, 0)
+        OP_SETA:
+            bad = slow(&j, &vm)
+            x = xr(&j, a)
+            ldr(&j, 9, 0, C_NOTES)
+            cbz(&j, 9, bad)
+            imm(&j, 9, w2 & LOW32)
+            stx(&j, x, HEAP, 9)
+        OP_JMP:
+            if c < 0:
+                bad = slow(&j, &vm)
+                ldr(&j, 9, 0, C_LIMIT)
+                cmp(&j, TOP, 9)
+                b_if(&j, GT, bad)
+            b_to(&j, target(j, vm, j.k))
+        OP_JF | OP_JT:
+            jump_on(&j, &vm, a, op == OP_JT, target(j, vm, j.k))
+        OP_JNULL | OP_JNNULL | OP_ISNULL:
+            x = xr(&j, b if op == OP_ISNULL else a)
+            put_w(&j, 0xB2400009 | (x << 5))     # orr x9, x, #1
+            add_i(&j, 10, FALS, -1)
+            cmp(&j, 9, 10)
+            if op == OP_ISNULL:
+                bool_out(&j, vm, a, EQ if c == 0 else NE)
+            else:
+                b_if(&j, EQ if op == OP_JNULL else NE, target(j, vm, j.k))
+        OP_JDEF:
+            x = xr(&j, a)
+            undef(&j, 9)
+            cmp(&j, x, 9)
+            b_if(&j, NE, target(j, vm, j.k))
+        OP_JNEI:
+            x = xr(&j, a)
+            imm(&j, 9, b & 0xFFFF)
+            cmp_w(&j, x, 9)
+            b_if(&j, NE, target(j, vm, j.k))
+        OP_JSEQ | OP_JSNE:
+            bad = slow(&j, &vm)
+            x = xr(&j, a)
+            y = xr(&j, b)
+            to = target(j, vm, j.k)
+            l = label(&j)
+            out = next_(&j)
+            j.cold.push(Cold(COLD_JSAME, l, 0, j.k, x, y, to if op == OP_JSEQ else out, out if op == OP_JSEQ else to, bad))
+            int_or(&j, a, l)
+            int_or(&j, b, l)
+            cmp_w(&j, x, y)
+            b_if(&j, EQ if op == OP_JSEQ else NE, to)
+        OP_JSEQC | OP_JSNEC:
+            bad = slow(&j, &vm)
+            x = xr(&j, a)
+            to = target(j, vm, j.k)
+            on = label(&j)
+            const_test(&j, vm, x, b & 0xFFFF, to if op == OP_JSEQC else on, on if op == OP_JSEQC else to, bad)
+            here(&j, on)
+        OP_SEQC | OP_SNEC:
+            bad = slow(&j, &vm)
+            x = xr(&j, b)
+            yes = label(&j)
+            no = label(&j)
+            if op == OP_SEQC:
+                const_test(&j, vm, x, c, yes, no, bad)
+            else:
+                const_test(&j, vm, x, c, no, yes, bad)
+            yes_no(&j, a, yes, no)
+        122 | OP_SNEK:                           # (a === small number)
+            x = xr(&j, b)
+            imm(&j, 9, T_INT | (c & LOW32))
+            cmp(&j, x, 9)
+            bool_out(&j, vm, a, EQ if op == 122 else NE)
+        OP_NOT:
+            x = xr(&j, b)
+            if known(j, b) == KN_BOOL:
+                cmp(&j, x, FALS)
+                bool_out(&j, vm, a, EQ)
+                return
+            bad = slow(&j, &vm)
+            l = label(&j)
+            to = next_(&j)
+            op3(&j, 0xEB000000, 9, x, FALS)      # subs x9, x, false
+            cmp_i(&j, 9, 1)
+            b_if(&j, HI, l)
+            j.cold.push(Cold(COLD_NOT, l, to, j.k, x, a, 0, 0, bad))
+            bool_out(&j, vm, a, NE)
+        OP_LT | OP_LE | OP_GT | OP_GE | OP_EQ | OP_NE | OP_SEQ | OP_SNE:
+            compare_op(&j, &vm, op, a, b, c, false, 0, seen)
+        OP_LTK | OP_LEK | OP_GTK | OP_GEK | OP_EQK | OP_NEK:
+            compare_op(&j, &vm, op - OP_KNUM, a, b, 0, true, c, seen)
+        OP_ADD | OP_SUB | OP_MUL | OP_DIV:
+            arith_op(&j, &vm, op, a, b, c, false, 0, seen)
+        OP_ADDK | OP_SUBK | 106 | 107:
+            arith_op(&j, &vm, op - OP_KNUM, a, b, 0, true, c, seen)
+        OP_INC | OP_DEC:
+            arith_op(&j, &vm, OP_ADD if op == OP_INC else OP_SUB, a, b, 0, true, 1, seen)
+        OP_NEG:
+            arith_op(&j, &vm, op, a, b, b, false, 0, seen)
+        OP_MOD:
+            mod_op(&j, &vm, a, b, c, false, 0)
+        108:
+            mod_op(&j, &vm, a, b, 0, true, c)
+        OP_AND | OP_OR | OP_XOR | OP_SHL | OP_SHR | OP_USHR:
+            bit_op(&j, &vm, op, a, b, c, false, 0)
+        OP_ANDK | 111 | 112 | 113 | 114 | 115:
+            bit_op(&j, &vm, op - OP_KNUM, a, b, 0, true, c)
+        OP_BNOT:
+            bad = slow(&j, &vm)
+            n = int32(&j, b, 12, bad)
+            op3(&j, 0x2A200000, 10, ZR, n)       # mvn
+            set_int(&j, a, 10)
+        OP_TONUM:
+            what = known(j, b)
+            x = xr(&j, b)
+            if what != KN_INT and what != KN_DBL:
+                bad = slow(&j, &vm)
+                l = label(&j)
+                to = next_(&j)
+                j.cold.push(Cold(COLD_NUM, l, to, j.k, x, a, 0, 0, bad))
+                int_or(&j, b, l)
+                what = KN_INT
+            set_x(&j, a, x, what)
+        OP_GET | OP_GETM:
+            get_op(&j, &vm, a, b, w2, op == OP_GETM)
+        OP_SETP:
+            set_op(&j, &vm, a, b, w2)
+        OP_INIT:
+            init_op(&j, &vm, a, b, w2)
+        OP_GETX:
+            item_op(&j, &vm, a, b, c)
+        OP_SETX:
+            set_item_op(&j, &vm, a, b, c)
+        OP_IN:
+            bad = slow(&j, &vm)
+            i = int_or(&j, b, bad)
+            v = obj_or(&j, c, bad)
+            add_x(&j, 9, OBJS, v, 3)
+            put_w(&j, 0x3940812A)                # ldrb w10, [x9, #32]
+            cmp_wi(&j, 10, C_ARRAY)
+            b_if(&j, NE, bad)
+            put_w(&j, 0x2A0003ED | (i << 16))    # mov w13, wi
+            ldr(&j, 12, 9, O_EXTRA)
+            cmp(&j, 13, 12)
+            b_if(&j, HS, bad)
+            ldr(&j, 10, 9, O_DATA)
+            add_x(&j, 10, 10, 13, 0)
+            ldx(&j, 8, HEAP, 10)
+            add_i(&j, 9, FALS, 2)
+            cmp(&j, 8, 9)
+            b_if(&j, EQ, bad)
+            r = new_x(&j)
+            add_i(&j, r, FALS, 1)
+            set_x(&j, a, r, KN_BOOL)
+        OP_OBJ:
+            bad = slow(&j, &vm)
+            if c > 1000:
+                b_to(&j, bad)
+                return
+            room(&j, bad)
+            put_w(&j, 0xAA1F03EC)                # x12 = x13 = 0
+            put_w(&j, 0xAA1F03ED)
+            new_thing(&j, a, 0, C_OBJECT | (c << 32), c)
+        OP_ARR:
+            bad = slow(&j, &vm)
+            if c > 60:
+                b_to(&j, bad)
+                return
+            room(&j, bad)
+            cap = max(c, 2)
+            imm(&j, 10, cap)
+            str_(&j, 10, 9, O_WORDS)
+            for i in 0..c:
+                x = j.x_of[b + i + 2]
+                if x < 0:
+                    x = 10
+                    ldr(&j, 10, FP, b + i)
+                str_(&j, x, 9, O_WORDS + 1 + i)
+            add_i(&j, 12, TOP, O_WORDS + 1)
+            imm(&j, 13, c)
+            new_thing(&j, a, 1, C_ARRAY, cap + 1)
+        OP_CLOSURE:
+            bad = slow(&j, &vm)
+            if vm.fns[c].kind & (F_GEN | F_ASYNC) != 0:  # (they have prototypes of their own)
+                b_to(&j, bad)
+                return
+            if b != -1:
+                x = xr(&j, b)
+                mov(&j, 13, x)
+            else:
+                scope_of(&j, 13)
+            room(&j, bad)
+            imm(&j, 12, c)
+            new_thing(&j, a, 2, C_FUNC | F_LAZY, 0)
+        OP_ITER:
+            bad = slow(&j, &vm)
+            if c == 1:
+                b_to(&j, bad)
+                return
+            v = obj_or(&j, b, bad)
+            add_x(&j, 9, OBJS, v, 3)
+            put_w(&j, 0x3940812A)                # ldrb w10, [x9, #32]
+            cmp_wi(&j, 10, C_ARRAY)
+            b_if(&j, NE, bad)
+            set_x(&j, a, v, KN_OBJ)
+            r = new_x(&j)
+            mov(&j, r, INTS)
+            set_x(&j, a + 1, r, KN_INT)
+        OP_NEXTJ | OP_NEXTV:
+            bad = slow(&j, &vm)
+            i = int_or(&j, a + 1, bad)
+            v = xr(&j, a)
+            add_x(&j, 9, OBJS, v, 3)
+            put_w(&j, 0x2A0003ED | (i << 16))    # mov w13, wi
+            ldr(&j, 12, 9, O_EXTRA)
+            cmp(&j, 13, 12)
+            l = label(&j)
+            b_if(&j, HS, l)
+            out = target(j, vm, j.k) if op == OP_NEXTJ else next_(&j)
+            j.cold.push(Cold(COLD_LAST, l, out, j.k, a, b, 0, 0, 0))
+            ldr(&j, 10, 9, O_DATA)
+            add_x(&j, 10, 10, 13, 0)
+            r = new_x(&j)
+            ldx(&j, r, HEAP, 10)
+            no_hole(&j, r)
+            add_i(&j, 10, 13, 1)
+            set_int(&j, a + 1, 10)
+            set_x(&j, b, r, 0)
+        OP_CLOSE:
+            bad = slow(&j, &vm)
+            int_or(&j, a + 1, bad)
+        OP_SLOPPY:
+            bad = slow(&j, &vm)
+            obj_or(&j, -1, bad)
+        OP_INITF:
+            if vm.fns[id].cls > 0 or c == 2:
+                l = slow(&j, &vm)
+                b_to(&j, l)
+            elif c == 1:
+                r = xr(&j, a)
+                set_x(&j, -1, r, 0)
+        OP_CALL | OP_CALLF | OP_NEW:
+            k = j.k
+            at = copy_of(&vm, &j, k)
+            if op == OP_CALLF:
+                undef(&j, 9)
+                str_(&j, 9, FP, b + 1)
+            add_i(&j, 10, FP, b * 8)
+            imm(&j, 11, c)
+            add_i(&j, 12, FP, a * 8)
+            imm(&j, 15, at)
+            go(&j, 0x94000000, S_NEW if op == OP_NEW else S_CALL)
+        OP_RET | OP_RETU:
+            k = j.k
+            at = copy_of(&vm, &j, k)
+            if op == OP_RET:
+                r = xr(&j, a)
+                mov(&j, 8, r)
+            else:
+                undef(&j, 8)
+            imm(&j, 15, at)
+            go(&j, 0x14000000, S_RET)
+        _:
+            j.bad = true
+
+# ---------------------------------------------------------------- the unlikely pieces
+
+const COLD_EXIT = 0
+const COLD_INT_D = 1
+const COLD_WHOLE = 2
+const COLD_FLOAT = 3
+const COLD_CUT = 4
+const COLD_BIG = 5
+const COLD_COMPARE = 6
+const COLD_SAME = 7
+const COLD_JSAME = 8
+const COLD_TRUTH = 9
+const COLD_NOT = 10
+const COLD_NUM = 11
+const COLD_NOTE = 12
+const COLD_TEXT_LEN = 13
+const COLD_TEXT_GET = 14
+const COLD_LENGTH = 15
+const COLD_WIDE = 16
+const COLD_OWN = 17
+const COLD_PROTO = 18
+const COLD_SET = 19
+const COLD_ADD = 20
+const COLD_LETTER = 21
+const COLD_BYTES = 22
+const COLD_HOLE = 23
+const COLD_SETBYTES = 24
+const COLD_END = 25
+const COLD_LAST = 26
+
+fn write_cold(vm: mut Vm, j: mut As, q: Cold):
+    here(&j, q.lab)
+    j.k = q.k
+    match q.kind:
+        COLD_EXIT:
+            imm(&j, 15, q.a)
+            go(&j, 0x14000000, S_EXIT)
+        COLD_INT_D:
+            scvtf(&j, q.a, q.b)
+            b_to(&j, q.back)
+        COLD_WHOLE:
+            store_whole(&j, q.a, q.b, q.back)
+        COLD_FLOAT:                              # a: operation, b and c: the values, d: where to | the small number << 16
+            any_num(&j, 0, q.b, q.slow)
+            if q.c >= 0:
+                any_num(&j, 1, q.c, q.slow)
+            else:
+                const_d(&j, 1, q.d >> 16)
+            float_op(&j, q.a, 0, 0, 1)
+            to = q.d if q.c >= 0 or q.a == OP_NEG else q.d & 0xFFFF
+            fcvtzs(&j, 9, 0)
+            scvtf(&j, 7, 9)
+            fcmp(&j, 0, 7)
+            l = label(&j)
+            b_if(&j, EQ, l)
+            str_d(&j, 0, FP, to)
+            b_to(&j, q.back)
+            here(&j, l)
+            store_whole(&j, 0, to, q.back)
+        COLD_CUT:                                # (x9 is the tag)
+            put_w(&j, 0xB1001D2A)                # adds x10, x9, #7
+            cmp_i(&j, 10, 7)
+            b_if(&j, LO, q.slow)
+            fmov_dx(&j, 0, q.b)
+            whole_part(&j, q.a, 0, q.slow)
+            b_to(&j, q.back)
+        COLD_BIG:
+            put_w(&j, 0x1E630140)                # ucvtf d0, w10
+            str_d(&j, 0, FP, q.a)
+            b_to(&j, q.back)
+        COLD_COMPARE:
+            any_num(&j, 0, q.b, q.slow)
+            to = q.d
+            if q.c >= 0:
+                any_num(&j, 1, q.c, q.slow)
+            else:
+                const_d(&j, 1, q.d >> 16)
+                to = q.d & 0xFFFF
+            fcmp(&j, 0, 1)
+            j.m.push(0x9A800400 | (FALS << 16) | ((q.a ^ 1) << 12) | (FALS << 5) | 8)
+            str_(&j, 8, FP, to)
+            b_to(&j, q.back)
+        COLD_SAME:                               # (always two registers)
+            yes = label(&j)
+            no = label(&j)
+            if q.a == EQ:
+                same_test(&j, q.b, q.c, yes, no, q.slow)
+            else:
+                same_test(&j, q.b, q.c, no, yes, q.slow)
+            here(&j, yes)
+            add_i(&j, 8, FALS, 1)
+            str_(&j, 8, FP, q.d)
+            b_to(&j, q.back)
+            here(&j, no)
+            str_(&j, FALS, FP, q.d)
+            b_to(&j, q.back)
+        COLD_JSAME:
+            same_test(&j, q.a, q.b, q.c, q.d, q.slow)
+        COLD_TRUTH:
+            truth(&j, q.a, q.b, q.c, q.slow)
+        COLD_NOT:
+            yes = label(&j)
+            no = label(&j)
+            truth(&j, q.a, yes, no, q.slow)
+            here(&j, no)
+            add_i(&j, 8, FALS, 1)
+            str_(&j, 8, FP, q.b)
+            b_to(&j, q.back)
+            here(&j, yes)
+            str_(&j, FALS, FP, q.b)
+            b_to(&j, q.back)
+        COLD_NUM:                                # a double stays as it is
+            asr(&j, 9, q.a, 48)
+            put_w(&j, 0xB1001D2A)                # adds x10, x9, #7
+            cmp_i(&j, 10, 7)
+            b_if(&j, LO, q.slow)
+            str_(&j, q.a, FP, q.b)
+            b_to(&j, q.back)
+        COLD_NOTE:                               # older(): x10 is below the mark
+            note = label(&j)
+            ldr(&j, 9, 0, C_NOTES)
+            cbz(&j, 9, q.slow)
+            asr(&j, 9, q.a, 48)
+            cbz(&j, 9, note)                     # (a scope's address)
+            for t in [G_OBJ, G_STR, G_BIG]:
+                cmp_i(&j, 9, t)
+                b_if(&j, EQ, note)
+            b_to(&j, q.back)
+            here(&j, note)
+            j.m.push(0xD340BC00 | (q.a << 5) | 9)
+            cmp(&j, 9, MARK)
+            b_if(&j, LO, q.back)
+            imm(&j, 12, FIRST)                   # is it noted already?
+            op3(&j, 0xEB000000, 12, 10, 12)
+            b_if(&j, MI, q.back)                 # (modules' variables are all looked at anyway)
+            ldr(&j, 13, 0, C_BITS)
+            lsr(&j, 14, 12, 6)
+            ldx(&j, 13, 13, 14)
+            op3(&j, 0x9AC02400, 13, 13, 12)      # lsr x13, x13, x12
+            field(&j, 13, 13, 0, 1)
+            cbz(&j, 13, q.slow)
+            b_to(&j, q.back)
+        COLD_TEXT_LEN:
+            cmp_i(&j, 9, G_STR)
+            b_if(&j, NE, q.slow)
+            text_at_(&j, 9, q.a)
+            ldr(&j, 8, 9, 1)
+            op3(&j, 0xAA000000, 8, 8, INTS)
+            if q.d == 1:
+                str_(&j, q.a, FP, q.b + 1)
+            str_(&j, 8, FP, q.b)
+            b_to(&j, q.back)
+        COLD_TEXT_GET:                           # a string's method
+            cmp_i(&j, 9, G_STR)
+            b_if(&j, NE, q.slow)
+            cache(&j, q.c)
+            ldp(&j, 12, 13, 11, 0)
+            cmp_i(&j, 12, IC_STRING)
+            b_if(&j, NE, q.slow)
+            get_inherited(&j, 8, q.slow)
+            if q.d == 1:
+                str_(&j, q.a, FP, q.b + 1)
+            str_(&j, 8, FP, q.b)
+            b_to(&j, q.back)
+        COLD_LENGTH:                             # of a Uint8Array, or a property with that name
+            l = label(&j)
+            cmp_wi(&j, 10, C_BYTES)
+            b_if(&j, NE, l)
+            ldr(&j, 8, 9, O_EXTRA)
+            asr(&j, 10, 8, 31)
+            cbnz(&j, 10, q.slow)
+            op3(&j, 0xAA000000, q.a, 8, INTS)
+            b_to(&j, q.back)
+            here(&j, l)
+            ldr(&j, 10, 9, 0)
+            cache(&j, q.b)
+            ldp(&j, 12, 13, 11, 0)
+            cmp(&j, 10, 12)
+            b_if(&j, NE, q.slow)
+            cbnz(&j, 13, q.slow)
+            ldr(&j, 12, 11, 2)
+            slot_of(&j, q.a, 9, 12)
+            b_to(&j, q.back)
+        COLD_WIDE:                               # (x9 the object; x10 may not be its shape any more)
+            ldr(&j, 10, 9, 0)
+            imm(&j, 14, q.b << 28)
+            at = copy_of(&vm, &j, q.k)
+            imm(&j, 15, at)
+            go(&j, 0x94000000, S_WIDE)
+            mov(&j, q.a, 8)
+            b_to(&j, q.back)
+        COLD_OWN:
+            ldr(&j, 12, 11, 2)
+            slot_of(&j, q.a, 9, 12)
+            b_to(&j, q.back)
+        COLD_PROTO:
+            get_inherited(&j, q.a, q.b)
+            b_to(&j, q.back)
+        COLD_SET:
+            set_there(&j, q.a, q.slow)
+            b_to(&j, q.back)
+        COLD_ADD:
+            set_new(&j, q.b, q.a, q.slow)
+            b_to(&j, q.back)
+        COLD_LETTER:                             # text[i]
+            cmp_i(&j, 9, G_STR)
+            b_if(&j, NE, q.slow)
+            text_at_(&j, 9, q.a)
+            put_w(&j, 0x2A0003ED | (q.b << 16))  # mov w13, wi
+            at = copy_of(&vm, &j, q.k)
+            imm(&j, 15, at)
+            go(&j, 0x94000000, S_LETTER)
+            str_(&j, 8, FP, q.c)
+            b_to(&j, q.back)
+        COLD_BYTES:
+            cmp_wi(&j, 10, C_BYTES)
+            b_if(&j, NE, q.slow)
+            at = copy_of(&vm, &j, q.k)
+            imm(&j, 15, at)
+            go(&j, 0x94000000, S_BYTES)
+            mov(&j, q.a, 8)
+            b_to(&j, q.back)
+        COLD_HOLE:
+            undef(&j, q.a)
+            b_to(&j, q.back)
+        COLD_SETBYTES:
+            cmp_i(&j, 10, C_BYTES)
+            b_if(&j, NE, q.slow)
+            mov(&j, 8, q.a)
+            at = copy_of(&vm, &j, q.k)
+            imm(&j, 15, at)
+            go(&j, 0x94000000, S_SETBYTES)
+            b_to(&j, q.back)
+        COLD_END:                                # an array gets one more, if there is room (x12 its length, x13 where)
+            b_if(&j, NE, q.slow)
+            ldr(&j, 10, 9, O_DATA)
+            add_x(&j, 14, HEAP, 10, 3)
+            ldr(&j, 14, 14, -1)
+            cmp(&j, 13, 14)
+            b_if(&j, HS, q.slow)
+            add_x(&j, 10, 10, 13, 0)
+            cmp(&j, 10, MARK)
+            b_if(&j, LO, q.slow)
+            ldr(&j, 14, 0, C_NOTES)
+            cbz(&j, 14, q.slow)
+            stx(&j, q.a, HEAP, 10)
+            add_i(&j, 13, 13, 1)
+            str_(&j, 13, 9, O_EXTRA)
+            b_to(&j, q.back)
+        _:                                       # COLD_LAST: an array was gone through
+            imm(&j, 10, T_INT | 0x7FFFFFFF)
+            str_(&j, 10, FP, q.a + 1)
+            undef(&j, 10)
+            str_(&j, 10, FP, q.b)
+            b_to(&j, q.back)
+
+# ---------------------------------------------------------------- shared pieces
+
+fn no_as(base: int) As:
+    return As([], base, [], [], [], [], [], [], [NONE] * 20, [NONE] * 32, 0, 0, 0, 0, [], false, 0, 0, [], [], -1, false, [], [], [], 0, [], [], [], false)
+
+# x13 = the function's number: x14 = its row in finfo, where its machine code starts in x9; to bad when it has none
+# for being called so (bit), or there is no room or it's time to collect.
+fn may_call(j: mut As, bit: int, bad: int):
+    ldr(&j, 14, 0, C_FINFO)
+    add_x(&j, 14, 14, 13, 6)
+    ldr(&j, 9, 14, 7)
+    op3(&j, 0xAA200000, 9, ZR, 9)                # mvn
+    cmp_i(&j, 9, 0)
+    b_if(&j, LT, bad)
+    field(&j, 13, 9, bit, 1)
+    cbz(&j, 13, bad)
+    lsr(&j, 9, 9, 2)
+    ldr(&j, 13, 0, C_LIMIT)
+    cmp(&j, TOP, 13)
+    b_if(&j, GT, bad)
+    ldr(&j, 13, 0, C_FRAMEEND)
+    cmp(&j, FRAME, 13)
+    b_if(&j, HI, bad)
+    ldr(&j, 13, 0, C_STACKEND)
+    cmp(&j, 10, 13)
+    b_if(&j, HI, bad)
+
+# A new frame for the function at x14 (x10: callee, x11: arguments, x12: where the result goes, x15: the call's
+# copy), flags in x8 and new.target in x13; then to x9. As push_frame().
+fn new_frame(j: mut As):
+    ldr(&j, 30, 0, C_STACK)
+    op3(&j, 0xCB000000, 12, 12, 30)
+    lsr(&j, 12, 12, 3)
+    add_i(&j, FRAME, FRAME, FR * 8)
+    stp(&j, 8, 13, FRAME, 4)
+    ldr(&j, 8, 0, C_FINFO)
+    op3(&j, 0xCB000000, 8, 14, 8)
+    lsr(&j, 8, 8, 6)
+    stp(&j, 12, 8, FRAME, 2)
+    op3(&j, 0xCB000000, 8, FP, 30)
+    lsr(&j, 8, 8, 3)
+    add_i(&j, 15, 15, 1)
+    stp(&j, 15, 8, FRAME, 0)
+    str_(&j, 15, 0, C_PC)
+    add_i(&j, FP, 10, 16)
+    ldp(&j, 12, 13, 14, 1)                       # registers, parameters
+    cmp(&j, 11, 12)
+    op3(&j, 0x9A800000 | (GT << 12), 12, 11, 12) # the greater
+    op3(&j, 0xCB000000, 8, FP, 30)
+    lsr(&j, 8, 8, 3)
+    add_x(&j, 12, 12, 8, 0)
+    ldr(&j, 8, 0, C_DEEP)
+    cmp(&j, 8, 12)
+    op3(&j, 0x9A800000 | (GT << 12), 12, 8, 12)
+    str_(&j, 12, 0, C_DEEP)
+    ldr(&j, 12, 14, 3)
+    cmp(&j, 11, 13)
+    op3(&j, 0x9A800000 | (LT << 12), 11, 11, 13)
+    undef(&j, 8)
+    more = label(&j)
+    done = label(&j)
+    here(&j, more)
+    cmp(&j, 11, 12)
+    b_if(&j, GE, done)
+    stx(&j, 8, FP, 11)
+    add_i(&j, 11, 11, 1)
+    b_to(&j, more)
+    here(&j, done)
+    ldr(&j, 8, 0, C_MEM)
+    add_x(&j, 9, 8, 9, 2)
+    put_w(&j, 0xD61F0120)                        # br x9
+
+# x8 = what the shared cache has for the key in x14 (<< 28) and the shape in x10, of the object at x9; or leaves
+fn write_wide(j: mut As, bad: int):
+    undefined = label(&j)
+    own = label(&j)
+    op3(&j, 0xAA000000, 10, 10, 14)
+    ldr(&j, 12, 0, C_HASH)
+    op3(&j, 0x9B007C00, 12, 10, 12)              # mul
+    lsr(&j, 12, 12, 51)
+    ldr(&j, 13, 0, C_WIDE)
+    add_x(&j, 12, 13, 12, 5)
+    ldp(&j, 13, 14, 12, 0)
+    cmp(&j, 13, 10)
+    b_if(&j, NE, bad)
+    ldp(&j, 10, 13, 12, 2)
+    ldr(&j, 11, 0, C_EPOCH)
+    cmp(&j, 13, 11)
+    b_if(&j, NE, bad)
+    cmp_i(&j, 14, 0)
+    b_if(&j, LT, undefined)
+    b_if(&j, EQ, own)
+    add_x(&j, 9, HEAP, 14, 3)
+    here(&j, own)
+    ldr(&j, 12, 9, O_SLOTS)
+    add_x(&j, 12, 12, 10, 0)
+    ldx(&j, 8, HEAP, 12)
+    put_w(&j, 0xD65F03C0)                        # ret
+    here(&j, undefined)
+    undef(&j, 8)
+    put_w(&j, 0xD65F03C0)
+
+fn write_ret(j: mut As, exit: int):              # x8: the result, x15: the operation's copy
+    special = label(&j)
+    leave = label(&j)
+    pop = label(&j)
+    ldr(&j, 9, FRAME, 4)
+    cbnz(&j, 9, special)
+    here(&j, pop)
+    ldp(&j, 10, 11, FRAME, 0)
+    ldr(&j, 12, FRAME, 2)
+    add_i(&j, FRAME, FRAME, -FR * 8)
+    ldr(&j, 13, 0, C_STACK)
+    add_x(&j, FP, 13, 11, 3)
+    stx(&j, 8, 13, 12)
+    ldr(&j, 9, 0, C_CODE)
+    ldx(&j, 9, 9, 10)
+    field(&j, 11, 9, 0, 7)
+    cmp_i(&j, 11, OP_ENTER)
+    b_if(&j, NE, leave)
+    field(&j, 9, 9, 8, 32)
+    ldr(&j, 11, 0, C_MEM)
+    add_x(&j, 9, 11, 9, 2)
+    put_w(&j, 0xD61F0120)                        # br x9
+    here(&j, leave)
+    mov(&j, 15, 10)
+    b_to(&j, exit)
+    here(&j, special)                            # `new`: the object made, unless the function gave one
+    cmp_i(&j, 9, FL_NEW)
+    b_if(&j, NE, exit)
+    own = label(&j)
+    asr(&j, 9, 8, 48)
+    cmp_i(&j, 9, G_OBJ)
+    b_if(&j, EQ, own)
+    ldr(&j, 8, FP, -1)
+    asr(&j, 9, 8, 48)
+    cmp_i(&j, 9, G_OBJ)
+    b_if(&j, NE, exit)
+    here(&j, own)
+    add_x(&j, 9, OBJS, 8, 3)
+    ldr(&j, 9, 9, 0)
+    add_x(&j, 9, HEAP, 9, 3)
+    ldr(&j, 9, 9, H_COUNT)
+    ldr(&j, 10, FRAME, 3)
+    ldr(&j, 11, 0, C_FINFO)
+    add_x(&j, 11, 11, 10, 6)
+    ldr(&j, 10, 11, 6)
+    cmp(&j, 9, 10)
+    b_if(&j, LE, pop)
+    cmp_i(&j, 9, 32)
+    b_if(&j, GT, pop)
+    str_(&j, 9, 11, 6)
+    b_to(&j, pop)
+
+fn write_call(j: mut As, exit: int):
+    native_ = label(&j)
+    leave = label(&j)
+    push = label(&j)
+    ldr(&j, 8, 10, 0)
+    tag_is(&j, 8, G_OBJ, exit)
+    add_x(&j, 9, OBJS, 8, 3)
+    ldr(&j, 13, 9, O_DATA)
+    put_w(&j, 0x3940812E)                        # ldrb w14, [x9, #32]
+    cmp_wi(&j, 14, C_FUNC)
+    b_if(&j, NE, native_)
+    may_call(&j, 0, exit)
+    here(&j, push)
+    mov(&j, 8, ZR)
+    undef(&j, 13)
+    new_frame(&j)
+    # built-in functions
+    here(&j, native_)
+    cmp_wi(&j, 14, C_NATIVE)
+    b_if(&j, NE, exit)
+    code = label(&j)
+    push1 = label(&j)
+    math_ = label(&j)
+    cmp_i(&j, 13, N_CODE)
+    b_if(&j, EQ, code)
+    cmp_i(&j, 13, N_PUSH)
+    b_if(&j, EQ, push1)
+    for id in [N_FLOOR, N_CEIL, N_SQRT, N_ABS]:
+        cmp_i(&j, 13, id)
+        b_if(&j, EQ, math_)
+    cmp_i(&j, 13, N_CALL)
+    b_if(&j, NE, exit)
+    # f.call(...): f, with everything one place down. (Not for a call without `this`: that throws, below.)
+    ldr(&j, 8, 10, 1)
+    tag_is(&j, 8, G_OBJ, exit)
+    add_x(&j, 9, OBJS, 8, 3)
+    ldr(&j, 13, 9, O_DATA)
+    put_w(&j, 0x3940812E)
+    cmp_wi(&j, 14, C_FUNC)
+    b_if(&j, NE, exit)
+    may_call(&j, 0, exit)
+    str_(&j, 8, 10, 0)
+    none = label(&j)
+    undef(&j, 8)
+    str_(&j, 8, 10, 1)
+    cbz(&j, 11, none)
+    ldr(&j, 8, 10, 2)
+    str_(&j, 8, 10, 1)
+    add_i(&j, 11, 11, -1)
+    add_i(&j, 13, 10, 16)
+    add_x(&j, 8, 13, 11, 3)
+    more = label(&j)
+    here(&j, more)
+    cmp(&j, 13, 8)
+    b_if(&j, HS, none)
+    ldr(&j, 30, 13, 1)
+    put_w(&j, 0xF80085BE)                        # str x30, [x13], #8
+    b_to(&j, more)
+    here(&j, none)
+    b_to(&j, push)
+    # charCodeAt, of a string with a byte a letter that is in one piece
+    here(&j, code)
+    cbz(&j, 11, exit)
+    ldp(&j, 8, 13, 10, 1)
+    tag_is(&j, 8, G_STR, exit)
+    tag_is(&j, 13, G_INT, exit)
+    text_at_(&j, 9, 8)
+    put_w(&j, 0x2A0D03ED)                        # mov w13, w13
+    ldp(&j, 8, 14, 9, 0)
+    cmp_i(&j, 8, S_ONE)
+    b_if(&j, NE, exit)
+    cmp(&j, 13, 14)
+    b_if(&j, HS, exit)
+    ldr(&j, 8, 9, 2)
+    add_x(&j, 8, 8, 13, 0)
+    ldr(&j, 9, 0, C_CHARS)
+    op3(&j, 0x38606800, 8, 9, 8)                 # ldrb w8, [x9, x8]
+    op3(&j, 0xAA000000, 8, 8, INTS)
+    str_(&j, 8, 12, 0)
+    put_w(&j, 0xD65F03C0)
+    # push of one thing, where there is room
+    here(&j, push1)
+    cmp_i(&j, 11, 1)
+    b_if(&j, NE, exit)
+    ldp(&j, 8, 11, 10, 1)
+    tag_is(&j, 8, G_OBJ, leave)
+    add_x(&j, 9, OBJS, 8, 3)
+    ldr(&j, 13, 9, O_META)
+    field(&j, 14, 13, 0, 8)
+    cmp_i(&j, 14, C_ARRAY)
+    b_if(&j, NE, leave)
+    field(&j, 14, 13, 9, 1)                      # F_FROZEN
+    cbnz(&j, 14, leave)
+    ldr(&j, 14, 0, C_NOTES)
+    cbz(&j, 14, leave)
+    ldp(&j, 13, 14, 9, O_DATA)                   # x14: its length
+    add_x(&j, 8, HEAP, 13, 3)
+    ldr(&j, 8, 8, -1)
+    cmp(&j, 14, 8)
+    b_if(&j, GE, leave)
+    add_x(&j, 13, 13, 14, 0)
+    cmp(&j, 13, MARK)
+    b_if(&j, LO, leave)
+    stx(&j, 11, HEAP, 13)
+    add_i(&j, 14, 14, 1)
+    str_(&j, 14, 9, O_EXTRA)
+    op3(&j, 0xAA000000, 8, 14, INTS)
+    str_(&j, 8, 12, 0)
+    put_w(&j, 0xD65F03C0)
+    here(&j, leave)
+    b_to(&j, exit)
+    # Math
+    here(&j, math_)
+    cbz(&j, 11, exit)
+    ldr(&j, 8, 10, 2)
+    mov(&j, 11, 13)
+    whole = label(&j)
+    root = label(&j)
+    ceil_ = label(&j)
+    size = label(&j)
+    any_num(&j, 0, 8, exit)
+    cmp_i(&j, 11, N_SQRT)
+    b_if(&j, EQ, root)
+    cmp_i(&j, 11, N_CEIL)
+    b_if(&j, EQ, ceil_)
+    cmp_i(&j, 11, N_ABS)
+    b_if(&j, EQ, size)
+    put_w(&j, 0x1E654000)                        # frintm d0, d0
+    b_to(&j, whole)
+    here(&j, root)
+    put_w(&j, 0x1E61C000)
+    b_to(&j, whole)
+    here(&j, ceil_)
+    put_w(&j, 0x1E64C000)
+    b_to(&j, whole)
+    here(&j, size)
+    put_w(&j, 0x1E60C000)
+    here(&j, whole)
+    number_out(&j)
+    str_(&j, 8, 12, 0)
+    put_w(&j, 0xD65F03C0)
+
+fn number_out(j: mut As):                        # x8 = the number in d0 as a value (num_v)
+    l = label(&j)
+    done = label(&j)
+    fmov_xd(&j, 8, 0)
+    fcvtzs(&j, 9, 0)
+    scvtf(&j, 7, 9)
+    fcmp(&j, 0, 7)
+    b_if(&j, NE, done)
+    cbnz_w(&j, 9, l)
+    cbnz(&j, 8, done)
+    here(&j, l)
+    op3(&j, 0xAA000000, 8, 9, INTS)
+    here(&j, done)
+
+fn write_new(j: mut As, exit: int):
+    ldr(&j, 8, 10, 0)
+    tag_is(&j, 8, G_OBJ, exit)
+    add_x(&j, 9, OBJS, 8, 3)
+    ldr(&j, 13, 9, O_DATA)
+    put_w(&j, 0x3940812E)                        # ldrb w14, [x9, #32]
+    cmp_wi(&j, 14, C_FUNC)
+    b_if(&j, NE, exit)
+    mov(&j, 30, 9)
+    may_call(&j, 1, exit)
+    derived = label(&j)
+    push = label(&j)
+    ldr(&j, 13, 14, 5)
+    field(&j, 13, 13, 5, 1)                      # F_DERIVED: the one it extends makes the object
+    cbnz(&j, 13, derived)
+    # its prototype, then the shape of what inherits from that: new_this() put both in the shared cache
+    str_(&j, 11, FRAME, 9)                       # (free: the next frame's place)
+    str_(&j, 12, FRAME, 10)
+    ldr(&j, 8, 30, 0)
+    find_wide(&j, exit)
+    cbnz(&j, 12, exit)
+    ldr(&j, 12, 30, O_SLOTS)
+    add_x(&j, 12, 12, 11, 0)
+    ldx(&j, 8, HEAP, 12)
+    tag_is_x(&j, 8, G_OBJ, exit)
+    put_w(&j, 0xD340BD08)                        # its low 48 bits
+    find_wide(&j, exit)
+    ldr(&j, 13, 0, C_END)
+    cmp(&j, TOP, 13)
+    b_if(&j, HS, exit)
+    add_x(&j, 13, HEAP, TOP, 3)
+    add_i(&j, 8, TOP, O_WORDS)
+    stp(&j, 12, 8, 13, 0)
+    stp(&j, ZR, ZR, 13, 2)
+    ldr(&j, 8, 14, 6)
+    put_w(&j, 0xD3607D0B)                        # lsl x11, x8, #32
+    str_(&j, 11, 13, O_META)                     # (C_OBJECT is 0)
+    put_w(&j, 0xD2FFFF4B)                        # movz x11, #0xFFFA, lsl #48
+    op3(&j, 0xAA000000, 11, 11, TOP)
+    str_(&j, 11, 10, 1)
+    add_i(&j, 8, 8, O_WORDS)
+    add_x(&j, TOP, TOP, 8, 0)
+    ldp(&j, 11, 12, FRAME, 9)
+    here(&j, push)
+    ldr(&j, 13, 10, 0)
+    imm(&j, 8, FL_NEW)
+    new_frame(&j)
+    here(&j, derived)
+    add_i(&j, 13, FALS, 2)
+    str_(&j, 13, 10, 1)
+    b_to(&j, push)
+
+fn tag_is_x(j: mut As, r: int, tag: int, l: int):        # tag_is, but x13 is used and not x9
+    asr(&j, 13, r, 48)
+    cmp_i(&j, 13, tag)
+    b_if(&j, NE, l)
+
+# The shared cache for (x8, `prototype`): x11 = the place, x12 = who has it. Uses x13 and x8; or leaves.
+fn find_wide(j: mut As, bad: int):
+    imm(&j, 13, K_PROTOTYPE << 28)
+    op3(&j, 0xAA000000, 8, 8, 13)
+    ldr(&j, 12, 0, C_HASH)
+    op3(&j, 0x9B007C00, 12, 8, 12)
+    lsr(&j, 12, 12, 51)
+    ldr(&j, 13, 0, C_WIDE)
+    add_x(&j, 13, 13, 12, 5)
+    ldp(&j, 11, 12, 13, 0)
+    cmp(&j, 11, 8)
+    b_if(&j, NE, bad)
+    ldp(&j, 11, 13, 13, 2)
+    ldr(&j, 8, 0, C_EPOCH)
+    cmp(&j, 13, 8)
+    b_if(&j, NE, bad)
+
+# x8 = the x13-th element of the typed array at x9, of length x12
+fn write_bytes(j: mut As, exit: int):
+    leave = label(&j)
+    number = label(&j)
+    cmp(&j, 13, 12)
+    b_if(&j, HS, leave)
+    ldr(&j, 10, 9, O_META)
+    field(&j, 10, 10, E_SHIFT, 4)
+    ldr(&j, 11, 9, O_DATA)
+    ldr(&j, 12, 0, C_CHARS)
+    add_x(&j, 11, 11, 12, 0)
+    # kind, how far to shift the index, the load (from x11 + x13)
+    for t in [(E_U8, 0x38606968), (E_CLAMPED, 0x38606968), (E_I8, 0x38E06968), (E_U16, 0x78607968), (E_I16, 0x78E07968), (E_I32, 0xB8607968)]:
+        l = label(&j)
+        cmp_i(&j, 10, t._0)
+        b_if(&j, NE, l)
+        put_w(&j, t._1 | (13 << 16))
+        op3(&j, 0xAA000000, 8, 8, INTS)
+        put_w(&j, 0xD65F03C0)
+        here(&j, l)
+    l = label(&j)
+    cmp_i(&j, 10, E_U32)
+    b_if(&j, NE, l)
+    put_w(&j, 0xB8607968 | (13 << 16))
+    put_w(&j, 0x9E620100)                        # scvtf d0, x8
+    b_to(&j, number)
+    here(&j, l)
+    l = label(&j)
+    cmp_i(&j, 10, E_F32)
+    b_if(&j, NE, l)
+    put_w(&j, 0xBC607960 | (13 << 16))           # ldr s0, [x11, x13, lsl #2]
+    put_w(&j, 0x1E22C000)                        # fcvt d0, s0
+    b_to(&j, number)
+    here(&j, l)
+    cmp_i(&j, 10, E_F64)
+    b_if(&j, NE, leave)
+    put_w(&j, 0xFC607960 | (13 << 16))           # ldr d0, [x11, x13, lsl #3]
+    here(&j, number)
+    fcmp(&j, 0, 0)
+    b_if(&j, VS, leave)                          # (one of many NaNs)
+    number_out(&j)
+    put_w(&j, 0xD65F03C0)
+    here(&j, leave)
+    b_to(&j, exit)
+
+# the x13-th element of the typed array at x9, of length x12, = the value x8
+fn write_setbytes(j: mut As, exit: int):
+    leave = label(&j)
+    floats = label(&j)
+    cmp(&j, 13, 12)
+    b_if(&j, HS, leave)
+    ldr(&j, 10, 9, O_META)
+    field(&j, 10, 10, E_SHIFT, 4)
+    ldr(&j, 11, 9, O_DATA)
+    ldr(&j, 12, 0, C_CMARK)                      # (what is older is logged)
+    cmp(&j, 11, 12)
+    b_if(&j, LO, leave)
+    ldr(&j, 12, 0, C_CHARS)
+    add_x(&j, 11, 11, 12, 0)
+    cmp_i(&j, 10, E_F32)
+    b_if(&j, GE, floats)
+    tag_is(&j, 8, G_INT, leave)
+    for t in [(E_U8, 0x38206968), (E_I8, 0x38206968), (E_U16, 0x78207968), (E_I16, 0x78207968), (E_I32, 0xB8207968), (E_U32, 0xB8207968)]:
+        l = label(&j)
+        cmp_i(&j, 10, t._0)
+        b_if(&j, NE, l)
+        put_w(&j, t._1 | (13 << 16))
+        put_w(&j, 0xD65F03C0)
+        here(&j, l)
+    b_to(&j, leave)
+    here(&j, floats)
+    b_if(&j, EQ, leave)
+    cmp_i(&j, 10, E_F64)
+    b_if(&j, NE, leave)
+    any_num(&j, 0, 8, leave)
+    put_w(&j, 0xFC207960 | (13 << 16))           # str d0, [x11, x13, lsl #3]
+    put_w(&j, 0xD65F03C0)
+    here(&j, leave)
+    b_to(&j, exit)
+
+# x8 = the x13-th letter of the string at x9
+fn write_letter(j: mut As, exit: int):
+    leave = label(&j)
+    ldp(&j, 8, 12, 9, 0)
+    cmp_i(&j, 8, S_ONE)
+    b_if(&j, NE, leave)
+    cmp(&j, 13, 12)
+    b_if(&j, HS, leave)
+    ldr(&j, 8, 9, 2)
+    add_x(&j, 8, 8, 13, 0)
+    ldr(&j, 9, 0, C_CHARS)
+    op3(&j, 0x38606800, 8, 9, 8)                 # ldrb w8, [x9, x8]
+    ldr(&j, 9, 0, C_ONE)
+    ldx(&j, 8, 9, 8)
+    put_w(&j, 0xD65F03C0)
+    here(&j, leave)
+    b_to(&j, exit)
+
+fn write_stubs(vm: mut Vm) bool:
+    j = no_as(0)
+    j.stubs = [0] * 8
+    exit = label(&j)
+    # the way in: x0 what jit.h gives, x1 where to
+    mov(&j, 9, 1)
+    for i in 0..5:                               # stp, the first making room
+        j.m.push((0xA9BA0000 if i == 0 else 0xA9000000 | (i * 2) << 15) | ((20 + i * 2) << 10) | (31 << 5) | (19 + i * 2))
+    str_(&j, 30, 31, 10)
+    ldr(&j, FP, 0, C_FP)
+    ldr(&j, HEAP, 0, C_HEAP)
+    imm(&j, 10, T_OBJ << 3)
+    op3(&j, 0xCB000000, OBJS, HEAP, 10)
+    ldr(&j, FRAME, 0, C_SP)
+    imm(&j, INTS, T_INT)
+    ldr(&j, ICS, 0, C_IC)
+    imm(&j, FALS, FALSE)
+    ldr(&j, MARK, 0, C_MARK)
+    ldr(&j, TOP, 0, C_TOP)
+    put_w(&j, 0xD61F0120)                        # br x9
+    # and out: x15 where the interpreter goes on
+    j.stubs[S_EXIT] = len(j.m)
+    here(&j, exit)
+    str_(&j, FP, 0, C_FP)
+    str_(&j, FRAME, 0, C_SP)
+    str_(&j, TOP, 0, C_TOP)
+    mov(&j, 0, 15)
+    ldr(&j, 30, 31, 10)
+    for i in 0..5:
+        k = 4 - i
+        j.m.push((0xA8C60000 if k == 0 else 0xA9400000 | (k * 2) << 15) | ((20 + k * 2) << 10) | (31 << 5) | (19 + k * 2))
+    put_w(&j, 0xD65F03C0)
+    j.stubs[S_CALL] = len(j.m)
+    write_call(&j, exit)
+    j.stubs[S_NEW] = len(j.m)
+    write_new(&j, exit)
+    j.stubs[S_RET] = len(j.m)
+    write_ret(&j, exit)
+    j.stubs[S_WIDE] = len(j.m)
+    write_wide(&j, exit)
+    j.stubs[S_BYTES] = len(j.m)
+    write_bytes(&j, exit)
+    j.stubs[S_LETTER] = len(j.m)
+    write_letter(&j, exit)
+    j.stubs[S_SETBYTES] = len(j.m)
+    write_setbytes(&j, exit)
+    finish(&j)
+    if j.bad or not jit_put(vm.jit.mem, 0, j.m, len(j.m)):
+        return false
+    vm.jit.stubs = j.stubs
+    vm.jit.top = len(j.m)
+    return true
+
+# ---------------------------------------------------------------- a function
+
+fn compile_hot(vm: mut Vm, id: int) bool:
+    if vm.jit.mem == 0:
+        vm.jit.mem = jit_map(CODE_MOST * 4)
+        if vm.jit.mem == 0:
+            vm.jit.on = false
+            return false
+    if len(vm.jit.stubs) == 0 and not write_stubs(&vm):
+        vm.jit.on = false
+        return false
+    start = vm.fns[id].code
+    size = vm.fns[id].regs
+    regs = vm.finfo[id * 8 + 1]
+    if start < 0 or size > LONGEST or regs > 4000 or len(vm.code) > 4000000:
+        return false
+    j = no_as(vm.jit.top)
+    j.stubs = vm.jit.stubs
+    p = start
+    while p < start + size:
+        j.ops.push(p)
+        p += 2 if two_words(vm.code[p] & 127) else 1
+    n = len(j.ops)
+    j.n = n
+    j.lead = [false] * (n + 1)
+    j.want = [false] * (n + 1)
+    j.copies = [0] * n
+    j.ent = [0] * n
+    j.lab = [-1] * (n * 2 + 2)
+    j.x_of = [-1] * (regs + 4)
+    j.d_of = [-1] * (regs + 4)
+    j.kn = [0] * (regs + 4)
+    jumped = [false] * n
+    jumped[0] = true
+    for k in 0..n:
+        op = vm.code[j.ops[k]] & 127
+        if is_jump(op):
+            jumped[target(j, vm, k)] = true
+        elif op == OP_SWITCH:
+            t = vm.code[j.ops[k]] >> 40
+            for i in 0..vm.cases[t] + 1:
+                if vm.cases[t + 1 + i * 2] != 0:
+                    jumped[at_op(j, j.ops[k] + 1 + vm.cases[t + 2 + i * 2])] = true
+        if not done_here(op) or is_call(op):
+            j.lead[k + 1] = true
+    # first an ENTER for each place that is jumped to, then the copies
+    here_ = len(vm.code)
+    enters: [int] = []
+    for k in 0..n:
+        if jumped[k]:
+            j.lead[k] = true
+            j.ent[k] = here_ + len(enters)
+            enters.push(k)
+    j.to = here_ + len(enters)
+    for k in 0..n:
+        if j.lead[k]:
+            lose_all(&j)
+            here(&j, n + 1 + k)
+        here(&j, k)
+        if j.skip:
+            j.skip = false
+            continue
+        j.k = k
+        write_op(&vm, &j, id)
+    i = 0
+    while i < len(j.cold):
+        q = j.cold[i]
+        write_cold(&vm, &j, q)
+        i += 1
+    # the operations that can be entered between two such places, each by itself
+    j.alone = true
+    on = false
+    for k in 0..n:
+        if j.lead[k]:
+            if on:
+                b_to(&j, k)
+            on = false
+        elif on or j.want[k]:
+            on = true
+            here(&j, n + 1 + k)
+            j.k = k
+            write_op(&vm, &j, id)
+    while i < len(j.cold):
+        q = j.cold[i]
+        write_cold(&vm, &j, q)
+        i += 1
+    finish(&j)
+    if j.bad:
+        return false
+    if vm.jit.top + len(j.m) > CODE_MOST:        # full: start again, a few times
+        forget_all(&vm)
+        vm.jit.fulls += 1
+        vm.jit.on = vm.jit.fulls < 4
+        return true
+    if not jit_put(vm.jit.mem, vm.jit.top, j.m, len(j.m)):
+        forget_all(&vm)                          # (what was there may not run any more either)
+        vm.jit.on = false
+        return false
+    base = vm.jit.top
+    vm.jit.top += len(j.m)
+    for k in enters:
+        vm.jit.enters.push(len(vm.code))
+        vm.jit.at[j.ops[k]] = len(vm.code)
+        vm.code.push(enter_word(len(vm.code), base + j.lab[k], j.ops[k]))
+        vm.lines.push(vm.lines[j.ops[k]])
+    for z in 0..len(j.ways) / 3:
+        x = j.ways[z * 3]
+        j.words[x] = enter_word(j.to + x, base + j.lab[j.ways[z * 3 + 1]], j.ops[j.ways[z * 3 + 2]])
+        vm.jit.enters.push(j.to + x)
+    for x in 0..len(j.words):
+        vm.code.push(j.words[x])
+        vm.lines.push(j.lines[x])
+    vm.finfo[id * 8] = j.ent[0]
+    kind = vm.finfo[id * 8 + 5]
+    plain = vm.finfo[id * 8 + 4] < 0 and kind & (F_GEN | F_ASYNC) == 0
+    bits = (1 if plain and kind & F_CTOR == 0 else 0) | (2 if plain and kind & (F_ARROW | F_METHOD) == 0 else 0)
+    vm.finfo[id * 8 + 7] = ~(((base + j.lab[0]) << 2) | bits)
+    vm.jit.fns.push(id)
+    return true
+
+fn enter_word(at: int, code: int, back: int) int:
+    return OP_ENTER | (code << 8) | ((back - at - 1) << 40)

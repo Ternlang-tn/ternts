@@ -1,0 +1,3 @@
+// What JSON.parse says about bad texts: servers send it to their clients.
+for (const s of ['{bad','','{','[','[1','[1,','[1,]','[1 2]','{"a"','{"a" 1}','{"a":','{"a":1','{"a":1,','{"a":1,}','{"a":1 "b"}','{,}','nul','nulL','tru','truex','x','"abc','"a\nb"','"\\x"','"\\u12g4"','01','1.','1.x','-','-x','1e','1 2','{} x','\u0001','undefined','{"a":undefined}','<html>','[1,2\n,3 x]','"' + 'a'.repeat(60) + '" x' + 'b'.repeat(60),'{a:1}',"{'a':1}",'['+'1,'.repeat(40)+'x'+',2'.repeat(40)+']','{"a":1}}', NaN, undefined, '+1','.5','"\\u12"','"\\'])
+ try { JSON.parse(s); console.log('fine', s); } catch (e) { console.log(JSON.stringify(s), e.name, e.message); }

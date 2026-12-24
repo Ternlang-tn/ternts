@@ -19,8 +19,10 @@ fn crew(h: mut Host) bool:
     if h.ice == "" and h.alone and h.spent > WORTH and len(h.vm) > 0 and h.session != "":
         keep_warm(&h)
         collect(&h.vm[0])
+        cool(&h.vm[0])
         h.ice = frozen(h.vm[0], crypto.sha256("crew"))
         if h.ice != "":
+            let_go(&h.vm[0])
             h.vm = []
     return h.ice != ""
 
@@ -92,4 +94,5 @@ fn rest(h: mut Host):
             return
         keep_warm(&h)
         keep_engine(&h, t[0])
+    let_go(&h.vm[0])
     h.vm = []

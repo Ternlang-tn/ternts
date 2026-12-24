@@ -223,7 +223,7 @@ fn known_or_done(h: mut engine.Host, path: str, since: float, then0: int, mine: 
         return r, [], then, next
     if not engine.crew(&h):
         r = both(&h, path)
-        engine.tell(&h, false)
+        engine.tell_host(&h, false)
         return r, [], then, engine.GO
     return r, [engine.copied(h)], then, engine.GO
 
@@ -238,7 +238,7 @@ fn crew_member(c: mut engine.Host, base: engine.Host, path: str) engine.News:
 fn heard_of(h: mut engine.Host, n: engine.News, path: str) Plugged:
     engine.hear_news(&h, n)
     r = both(&h, path)                           # (one that couldn't be kept is found out again here)
-    engine.tell(&h, false)
+    engine.tell_host(&h, false)
     return r
 
 fn part_ways(p: Plugins):                        # the files are read: the copies' memory is given back
@@ -271,7 +271,7 @@ fn both(h: mut engine.Host, path: str) Plugged:
 
 fn tell_others(p: Plugins):                      # (what the last few files gave, without waiting for the next one)
     if p.alone:
-        p.host.update(fn(h) engine.tell(&h, true))
+        p.host.update(fn(h) engine.tell_host(&h, true))
 
 fn end_turn(p: Plugins):                         # (see engine/turns.tn)
     p.host.update(fn(h) engine.end_turn(&h))

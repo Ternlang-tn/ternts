@@ -60,7 +60,7 @@ fn beat(by: str, me: str):
 # The files are read, or something changed here: from now on this one is on its own.
 fn end_turn(h: mut Host):
     if h.turn == MINE:
-        tell(&h, true)
+        tell_host(&h, true)
         fs.remove_all(turn_at(h))
     h.turn = OVER
 
@@ -70,7 +70,7 @@ fn next_turn(h: mut Host, was: str):
     h.turn = NOT_ASKED
 
 # What the owner found out goes to the others.
-fn tell(h: mut Host, now: bool):
+fn tell_host(h: mut Host, now: bool):
     if h.turn == MINE and h.session != "" and (now or time.mono_ns() - h.told_at > TELL_EVERY):
         put_answers(&h)
         h.told_at = time.mono_ns()

@@ -9,7 +9,7 @@
 // watch (each save under --watch gives what a clean build would, tests/watch.mjs),
 // nest (NestJS projects, tests/nest.mjs), plugins (a Vite config's own plugins in the dev server,
 // tests/plugins.mjs), keep (what the dev server remembers between starts, tests/keep.mjs),
-// install (`ternts install` with npm, offline, tests/install.mjs); default all. --update rewrites expected outputs from tsc (and snapshots from ternts): read the
+// install (`ternts install` with npm, offline, tests/install.mjs), run (`ternts run`: scripts and tools, and tests/engine/ compared with node, tests/runs.mjs); default all. --update rewrites expected outputs from tsc (and snapshots from ternts): read the
 // git diff before committing. --corpus also runs harness/regress.sh on the pinned Nest corpus
 // (bench/setup.sh fetches it; slow). --tsconformance runs TypeScript's own test cases
 // (harness/tsconformance.mjs) against the passing list in harness/tsconformance-baseline.txt. TERNTS_BIN=path tests that binary instead of building
@@ -28,6 +28,7 @@ import { runWatch } from './watch.mjs';
 import { runPlugins } from './plugins.mjs';
 import { runKeep } from './keep.mjs';
 import { runInstall } from './install.mjs';
+import { runRun } from './runs.mjs';
 
 const args = process.argv.slice(2);
 const update = args.includes('--update');
@@ -36,7 +37,7 @@ const tsconf = args.includes('--tsconformance');
 const group = args.find((a) => a.startsWith('--group='));
 const only = group ? group.slice(8).split(',') : null;
 let suites = args.filter((a) => !a.startsWith('--'));
-if (suites.length === 0) suites = ['fixtures', 'wasm', 'project', 'cli', 'watch', 'nest', 'plugins', 'keep', 'install'];
+if (suites.length === 0) suites = ['fixtures', 'wasm', 'project', 'cli', 'watch', 'nest', 'plugins', 'keep', 'install', 'run'];
 
 const t0 = Date.now();
 const bin = terntsBin();
@@ -55,7 +56,8 @@ for (const s of suites) {
   else if (s === 'plugins') r = await runPlugins({ bin });
   else if (s === 'keep') r = await runKeep({ bin });
   else if (s === 'install') r = await runInstall({ bin });
-  else { console.error(`unknown suite ${s} (fixtures, wasm, project, cli, watch, nest, plugins, keep, install)`); process.exit(2); }
+  else if (s === 'run') r = await runRun({ bin });
+  else { console.error(`unknown suite ${s} (fixtures, wasm, project, cli, watch, nest, plugins, keep, install, run)`); process.exit(2); }
   r.ms = Date.now() - t;
   results.push(r);
 }

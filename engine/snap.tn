@@ -157,9 +157,11 @@ fn frozen(v: Vm, key: str) str:
     r.finfo = []
     r.src = ""
     r.nums = []
+    r.jit = new_jit()
     r.out = ""
     r.seen = {}
     r.clock = []
+    r.loop = no_loop()
     r.slot_bits = []
     r.thing_bits = []
     r.mono += float(time.mono_ns()) / 1000000.0  # (its clock goes on from here)
@@ -182,7 +184,7 @@ fn text_at(s: str, at: int, key: str) str:
     return x if not o.bad else ""
 
 fn rest_at(s: str, at: int, key: str) [Vm]:      # all but the big arrays
-    n = vm_with([], [])
+    n = vm_with([], [], [0] * 1048576, [0] * 262144)
     return [n] if json.decode(text_at(s, at, key), &n) else []
 
 fn thawed(s: str, key: str) [Vm]:                # [] when it isn't one, or not for this key
@@ -227,6 +229,8 @@ fn thawed(s: str, key: str) [Vm]:                # [] when it isn't one, or not 
     n.atom_idx = p[7].xs
     n.atom_tab = p[8].xs
     n.finfo = p[9].xs
+    n.jit = new_jit()
+    jit_mode(&n)
     many = len(n.srcs)
     x = many
     y = 0
@@ -324,6 +328,7 @@ fn keep_engine(h: mut Host, seen: str):
     extra = warm_up(&h)
     looked(&h, extra)
     collect(&h.vm[0])
+    cool(&h.vm[0])
     key = snap_key(&h, seen + extra)
     put_file(snap_file(h), h.session + pack([extra]) + frozen(h.vm[0], key))
     h.on_disk = true

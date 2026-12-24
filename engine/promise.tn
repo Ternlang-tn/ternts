@@ -1,0 +1,342 @@
+# js: promises and async functions. prelude.js has what programs seldom use: classes made from Promise, all(),
+# race() and the like, and async generators.
+#
+# A promise: data is its value; extra is what waits for it: UNDEF, one reaction, or a list of them; how it
+# stands is in its flags. A reaction is an array: [kind, context, promise, ...]. It is put into vm.jobs when its
+# promise is settled, and run_job() runs it. The collector may move things while a script's function runs, so
+# what is needed afterwards is kept on the stack meanwhile (hold_on, held) and read from there again.
+
+const P_KEPT = 1 << 16               # settled: fulfilled, unless
+const P_FAILED = 1 << 17             # rejected
+const P_SEEN = 1 << 18               # rejected, and somebody has asked
+
+# Reactions
+const R_THEN = 0                     # .., what to call when kept, when failed, the promise for what comes of it
+const R_AWAIT = 1                    # .., the async function's generator, its promise
+const R_CALL = 2                     # .., what to call when kept, when failed
+const R_JOIN = 3                     # .., the promise that is to end as this one does
+const R_ASK = 4                      # here `promise` is any object: .., its then(), the promise that was given it
+
+fn hold_on(vm: mut Vm, v: int) int:              # keeps v on the stack; where. vm.free goes back to that when done
+    s = vm.free
+    vm.stack[s] = v
+    vm.free = s + 1
+    vm.deep = max(vm.deep, s + 1)
+    return s
+
+fn item_at(vm: Vm, r: int, i: int) int:
+    return vm.heap[vm.heap[(r & LOW48) + O_DATA] + i]
+
+fn is_promise(vm: Vm, v: int) bool:
+    return is_obj(v) and class_of(vm, v) == C_PROMISE
+
+fn new_promise(vm: mut Vm) int:
+    p = vm.p_promise
+    o = new_of(&vm, p, C_PROMISE)
+    vm.heap[addr(o) + O_DATA] = UNDEF
+    vm.heap[addr(o) + O_EXTRA] = UNDEF
+    return o
+
+# 0: pending, 1: fulfilled, 2: rejected
+fn standing(vm: Vm, p: int) int:
+    m = vm.heap[(p & LOW48) + O_META]
+    return 0 if m & P_KEPT == 0 else 1 if m & P_FAILED == 0 else 2
+
+fn is_native(vm: Vm, f: int, id: int) bool:
+    return is_obj(f) and class_of(vm, f) == C_NATIVE and vm_native(vm, f) == id
+
+# Whether then() on o gives a plain promise: neither o's class nor what Promise says its class is has been changed.
+fn is_plain(vm: mut Vm, o: int) bool:
+    c = get(&vm, o, K_CONSTRUCTOR)
+    if vm.throwing or not is_native(vm, c, N_NEWPROMISE):
+        return false
+    k = vm.sym_species
+    yes, pair, a = own(&vm, c, k)
+    return yes and a & A_GETSET != 0 and is_native(vm, vm.heap[pair & LOW48], N_SPECIES)
+
+fn from_library(vm: mut Vm, name: str, args: [int]) int:     # what prelude.js keeps in $ for the rare cases
+    d = vm.dollar
+    k = atom(&vm, name)
+    f = get(&vm, d, k)
+    return call_fn(&vm, f, d, args)
+
+fn react(vm: mut Vm, kind: int, p: int, a: int, b: int, c: int) int:
+    cx = context(&vm)
+    return array_v(&vm, [small(kind), cx, p, a, b, c])
+
+fn queue_job(vm: mut Vm, r: int):
+    vm.jobs.push(r)
+    vm.jobs.push(UNDEF)
+
+# Has r run once p is settled, always later.
+fn when(vm: mut Vm, p: int, r: int):
+    o = addr(p)
+    m = vm.heap[o + O_META]
+    if m & P_KEPT != 0:
+        if m & (P_FAILED | P_SEEN) == P_FAILED:
+            put_raw(&vm, o + O_META, m | P_SEEN)
+            seen_to(&vm, p)
+        queue_job(&vm, r)
+        return
+    w = vm.heap[o + O_EXTRA]
+    if w == UNDEF:
+        put(&vm, o + O_EXTRA, r)
+    elif is_obj(item_at(vm, w, 0)):
+        array_push(&vm, w, r)
+    else:
+        l = array_v(&vm, [w, r])
+        put(&vm, o + O_EXTRA, l)
+
+fn seen_to(vm: mut Vm, p: int):                   # it is no longer a rejection nobody has seen to
+    d = vm.dollar
+    k = atom(&vm, "lost")
+    l = get(&vm, d, k)
+    n = vm.heap[addr(l) + O_EXTRA]
+    e = vm.heap[addr(l) + O_DATA]
+    i = 0
+    while i < n and vm.heap[e + i] != p:
+        i += 1
+    if i == n:
+        return
+    while i < n - 1:
+        x = vm.heap[e + i + 1]
+        put(&vm, e + i, x)
+        i += 1
+    put_raw(&vm, addr(l) + O_EXTRA, n - 1)
+
+fn end_promise(vm: mut Vm, p: int, flags: int, v: int):
+    o = addr(p)
+    m = vm.heap[o + O_META]
+    if m & P_KEPT != 0:
+        return
+    w = vm.heap[o + O_EXTRA]
+    put(&vm, o + O_DATA, v)
+    put(&vm, o + O_EXTRA, UNDEF)
+    put_raw(&vm, o + O_META, m | P_KEPT | flags | (P_SEEN if w != UNDEF else 0))
+    if w == UNDEF:
+        if flags != 0:
+            d = vm.dollar
+            k = atom(&vm, "lost")
+            l = get(&vm, d, k)
+            array_push(&vm, l, p)
+    elif is_obj(item_at(vm, w, 0)):
+        for i in 0..vm.heap[addr(w) + O_EXTRA]:
+            queue_job(&vm, item_at(vm, w, i))
+    else:
+        queue_job(&vm, w)
+
+fn reject_thrown(vm: mut Vm, p: int):            # with what has just been thrown
+    e = vm.error
+    vm.throwing = false
+    vm.error = UNDEF
+    end_promise(&vm, p, P_FAILED, e)
+
+# p is to be v; if v is a promise, or has a then(), what comes of that.
+fn resolve(vm: mut Vm, p: int, v: int):
+    if v == p:
+        type_error(&vm, "Chaining cycle detected for promise #<Promise>")
+        reject_thrown(&vm, p)
+        return
+    if is_obj(v):
+        t = get(&vm, v, K_THEN)
+        if vm.throwing:
+            reject_thrown(&vm, p)
+            return
+        if is_callable(vm, t):
+            r = react(&vm, R_ASK, v, t, p, UNDEF)
+            queue_job(&vm, r)
+            return
+    end_promise(&vm, p, 0, v)
+
+# The two functions that settle p; only the first call of either does anything.
+fn settlers(vm: mut Vm, p: int) (int, int):
+    once = array_v(&vm, [p])
+    yes = new_native(&vm, N_YES, "", 1)
+    put(&vm, addr(yes) + O_EXTRA, once)
+    no = new_native(&vm, N_NO, "", 1)
+    put(&vm, addr(no) + O_EXTRA, once)
+    return yes, no
+
+fn settler(vm: mut Vm, f: int, v: int, id: int):             # f, one of those, is called
+    once = vm.heap[addr(f) + O_EXTRA]
+    if not is_obj(once) or item_at(vm, once, 0) == UNDEF:
+        return
+    p = item_at(vm, once, 0)
+    at = vm.heap[addr(once) + O_DATA]
+    put(&vm, at, UNDEF)
+    if id == N_YES:
+        resolve(&vm, p, v)
+    else:
+        end_promise(&vm, p, P_FAILED, v)
+
+fn construct_promise(vm: mut Vm, f: int, target: int, clean: bool) int:
+    if target == UNDEF:
+        type_error(&vm, "Promise constructor cannot be invoked without 'new'")
+        return UNDEF
+    if not is_callable(vm, f):
+        return from_library(&vm, "no_resolver", [f])
+    p = new_this(&vm, target, C_PROMISE)
+    if vm.throwing:
+        return UNDEF
+    vm.heap[addr(p) + O_DATA] = UNDEF
+    vm.heap[addr(p) + O_EXTRA] = UNDEF
+    yes, no = settlers(&vm, p)
+    s = hold_on(&vm, p)
+    hold_on(&vm, no)
+    vm.clean = clean
+    call_fn(&vm, f, UNDEF, [yes, no])
+    if vm.throwing:
+        e = vm.error
+        vm.throwing = false
+        vm.error = UNDEF
+        no = vm.stack[s + 1]
+        settler(&vm, no, e, N_NO)
+    vm.free = s
+    return vm.stack[s]
+
+# A promise for v: v itself if it is one already. May throw, as v can say what its constructor is.
+fn promise_of(vm: mut Vm, v: int) int:
+    if is_promise(vm, v):
+        c = get(&vm, v, K_CONSTRUCTOR)
+        if vm.throwing:
+            return UNDEF
+        if is_native(vm, c, N_NEWPROMISE):
+            return v
+    p = new_promise(&vm)
+    resolve(&vm, p, v)
+    return p
+
+fn then(vm: mut Vm, p: int, a: int, b: int) int:
+    if not is_promise(vm, p) or not is_plain(&vm, p):
+        if vm.throwing:
+            return UNDEF
+        return from_library(&vm, "then", [p, a, b])
+    q = new_promise(&vm)
+    r = react(&vm, R_THEN, p, a, b, q)
+    when(&vm, p, r)
+    return q
+
+# After v is settled: a(its value) or b(its reason).
+fn after(vm: mut Vm, v: int, a: int, b: int):
+    p = promise_of(&vm, v)
+    if vm.throwing:
+        e = vm.error
+        vm.throwing = false
+        vm.error = UNDEF
+        call_fn(&vm, b, UNDEF, [e])
+        return
+    r = react(&vm, R_CALL, p, a, b, UNDEF)
+    when(&vm, p, r)
+
+# ---------------------------------------------------------------- async functions
+
+fn start_async(vm: mut Vm, g: int, clean: bool) int:         # g: its generator. Its promise.
+    q = new_promise(&vm)
+    s = hold_on(&vm, g)
+    hold_on(&vm, q)
+    go_on(&vm, s, 0, UNDEF, clean)
+    vm.free = s
+    return vm.stack[s + 1]
+
+# Runs the function whose generator and promise are on the stack at s to its next await. mode: 0 with v, 1 throwing v.
+fn go_on(vm: mut Vm, s: int, mode0: int, v0: int, clean: bool):
+    mode = mode0
+    v = v0
+    while true:
+        g = vm.stack[s]
+        vm.clean = clean
+        done, x = resume(&vm, g, mode, v)
+        q = vm.stack[s + 1]
+        if vm.throwing:
+            reject_thrown(&vm, q)
+            return
+        if done:
+            resolve(&vm, q, x)
+            return
+        p = promise_of(&vm, x)
+        if not vm.throwing:
+            g = vm.stack[s]
+            r = react(&vm, R_AWAIT, p, g, q, UNDEF)
+            when(&vm, p, r)
+            return
+        mode = 1
+        v = vm.error
+        vm.throwing = false
+        vm.error = UNDEF
+
+# ---------------------------------------------------------------- jobs
+
+# Runs one of vm.jobs: a function with its argument, or a reaction. What a function throws is left thrown.
+fn run_job(vm: mut Vm, f: int, x: int):
+    vm.clean = true
+    if class_of(vm, f) != C_ARRAY:
+        call_fn(&vm, f, UNDEF, [x])
+        return
+    s = hold_on(&vm, f)
+    cx = item_at(vm, f, 1)
+    if cx == HOLE:
+        run_reaction(&vm, s)
+    else:                                        # as the code that asked for it had it
+        was = context(&vm)
+        hold_on(&vm, was)
+        set_context(&vm, cx)
+        run_reaction(&vm, s)
+        was = vm.stack[s + 1]
+        set_context(&vm, was)
+    vm.free = s
+
+fn run_reaction(vm: mut Vm, s: int):             # the one on the stack at s
+    r = vm.stack[s]
+    kind = item_at(vm, r, 0) & LOW32
+    p = item_at(vm, r, 2)
+    a = item_at(vm, r, 3)
+    b = item_at(vm, r, 4)
+    if kind == R_ASK:
+        if is_promise(vm, p) and is_native(vm, a, N_THEN) and is_plain(&vm, p):      # nobody sees how it is asked
+            j = react(&vm, R_JOIN, p, b, UNDEF, UNDEF)
+            when(&vm, p, j)
+            return
+        if vm.throwing:                          # (its constructor's getter; then() will ask again)
+            vm.throwing = false
+            vm.error = UNDEF
+        yes, no = settlers(&vm, b)
+        h = hold_on(&vm, no)
+        vm.clean = true
+        call_fn(&vm, a, p, [yes, no])
+        if vm.throwing:
+            e = vm.error
+            vm.throwing = false
+            vm.error = UNDEF
+            no = vm.stack[h]
+            settler(&vm, no, e, N_NO)
+        return
+    failed = standing(vm, p) == 2
+    v = vm.heap[addr(p) + O_DATA]
+    vm.clean = true
+    match kind:
+        R_THEN:
+            f = b if failed else a
+            q = item_at(vm, r, 5)
+            if not is_callable(vm, f):
+                if failed:
+                    end_promise(&vm, q, P_FAILED, v)
+                else:
+                    resolve(&vm, q, v)
+                return
+            x = call_fn(&vm, f, UNDEF, [v])
+            q = item_at(vm, vm.stack[s], 5)
+            if vm.throwing:
+                reject_thrown(&vm, q)
+            else:
+                resolve(&vm, q, x)
+        R_AWAIT:
+            h = hold_on(&vm, a)
+            hold_on(&vm, b)
+            go_on(&vm, h, 1 if failed else 0, v, true)
+        R_JOIN:
+            if failed:
+                end_promise(&vm, a, P_FAILED, v)
+            else:
+                resolve(&vm, a, v)
+        _:
+            call_fn(&vm, b if failed else a, UNDEF, [v])

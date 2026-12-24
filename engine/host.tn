@@ -248,6 +248,7 @@ fn start(h: mut Host):
     h.vm = [base_vm(false)]
     h.vm[0].tracing = true
     h.vm[0].poison = os.env("JS_POISON", "") != ""
+    jit_mode(&h.vm[0])
     h.vm[0].random = hash_int(str(time.now()) + str(os.getpid())) | 1
     r = ask(&h, "open", [h.root, h.how[0], h.how[1], h.how[2], h.how[3]])
     h.started = int((time.now() - t0) * 1000.0)

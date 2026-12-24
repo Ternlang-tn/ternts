@@ -20,6 +20,11 @@ fn push_frame(vm: mut Vm, pc: int, fp: int, dst: int, base: int, argc: int, flag
         compile_fn(&vm, f)
         if vm.throwing:
             return false
+    calls = vm.finfo[f * 8 + 7]
+    if calls >= 0:
+        vm.finfo[f * 8 + 7] = calls + 1
+        if calls >= vm.jit.calls:
+            heat(&vm, f)
     if vm.sp > 9000 or base + 70000 > len(vm.stack):
         throw_error(&vm, "RangeError", "Maximum call stack size exceeded")
         return false
@@ -51,12 +56,31 @@ fn by_call(vm: Vm, b: int) bool:
     return vm.finfo[vm.heap[(f & LOW48) + O_DATA] * 8 + 5] & (F_CTOR | F_GEN | F_ASYNC) == 0
 
 fn new_this(vm: mut Vm, target: int, class_: int) int:   # the object `new target` makes
+    f = vm.heap[addr(target) + O_DATA]
+    plain = class_of(vm, target) == C_FUNC
+    t = vm.heap[addr(target)]
+    if plain:                                    # the shared cache knows where `prototype` is, and the shape for it
+        i = wide_place(t | (K_PROTOTYPE << 28))
+        if vm.wide_ic[i] == t | (K_PROTOTYPE << 28) and vm.wide_ic[i + 1] == 0 and vm.wide_ic[i + 3] == vm.epoch:
+            q = vm.heap[vm.heap[addr(target) + O_SLOTS] + vm.wide_ic[i + 2]]
+            if is_obj(q):
+                x = addr(q) | (K_PROTOTYPE << 28)
+                i = wide_place(x)
+                if vm.wide_ic[i] == x and vm.wide_ic[i + 3] == vm.epoch:
+                    s = vm.wide_ic[i + 1]
+                    n = vm.finfo[f * 8 + 6]
+                    return T_OBJ | new_obj(&vm, s, class_, n)
     p = get(&vm, target, K_PROTOTYPE)
     if not is_obj(p):
         p = vm.p_object
     s = root_shape(&vm, p)
-    f = vm.heap[addr(target) + O_DATA]
-    cap = vm.finfo[f * 8 + 6] if class_of(vm, target) == C_FUNC else 4
+    if plain:
+        t = vm.heap[addr(target)]
+        k = find_key(&vm, t, K_PROTOTYPE)
+        if k >= 0 and (k >> 32) & A_GETSET == 0:
+            keep_wide(&vm, t, K_PROTOTYPE, 0, k & LOW32)
+            keep_wide(&vm, addr(p), K_PROTOTYPE, s, 0)
+    cap = vm.finfo[f * 8 + 6] if plain else 4
     return T_OBJ | new_obj(&vm, s, class_, cap)
 
 # Calls a function from native code.
@@ -404,6 +428,11 @@ fn list_of(vm: mut Vm, v: int) [int]:            # everything an iterable gives
 # Finds the handler for vm.error in the frames above `stop`: (pc, fp), or (-1, 0) when there is none.
 fn unwind(vm: mut Vm, stop: int) (int, int):
     n = len(vm.tries)
+    if vm.dying:                                 # nothing catches this, and no `finally` runs
+        while n > 0 and vm.tries[n - 4] > stop:
+            for i in 0..4:
+                vm.tries.pop()
+            n -= 4
     while vm.error == HOLE and n > 0 and vm.tries[n - 4] > stop and vm.tries[n - 1] >> 20 == 0:
         for i in 0..4:
             vm.tries.pop()
@@ -446,6 +475,9 @@ fn compare(vm: mut Vm, op: int, a: int, b: int) int:
                 return TRUE if x >= y else FALSE
     return TRUE if less(&vm, op, a, b) else FALSE
 
+# Arithmetic and comparisons that meet something that isn't an int say so in their word (w | 128): machine code for
+# them tries a double first.
+
 # Runs from pc until the frame on top returns (or throws: vm.throwing). A negative pc throws vm.error there.
 fn run(vm: mut Vm, start: int, fp0: int) int:
     pc = start
@@ -477,8 +509,8 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
             OP_LOADV:
                 vm.stack[a] = T_SPC | c
                 continue
-            OP_THIS:
-                vm.stack[a] = vm.stack[fp - 1]
+            OP_ENTER:
+                pc = enter(&vm, w, &fp)
                 continue
             OP_SETTHIS:
                 vm.stack[fp - 1] = vm.stack[a]
@@ -487,7 +519,8 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                 vm.stack[a] = vm.stack[fp - 2]
                 continue
             OP_NEWT:
-                vm.stack[a] = vm.frames[(vm.sp - 1) * FR + 5]
+                q = (vm.sp - 1) * FR             # (a generator's frame has itself there)
+                vm.stack[a] = vm.frames[q + 5] if vm.frames[q + 4] & FL_GEN == 0 else UNDEF
                 continue
             OP_GETE:
                 vm.stack[a] = vm.heap[vm.stack[b] + c]
@@ -531,9 +564,18 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                 continue
             OP_JMP:
                 pc += c
-                if c < 0 and wants_collect(vm) and vm.busy == 0:       # (a loop may call no functions)
-                    vm.pc = pc
-                    tidy(&vm, fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1])
+                if c < 0:
+                    if wants_collect(vm):        # (a loop may call no functions)
+                        vm.pc = pc
+                        if vm.busy == 0:
+                            tidy(&vm, fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1])
+                        stopped(&vm)
+                        if vm.dying:
+                            unwind(&vm, stop)
+                            return UNDEF
+                    vm.jit.ticks += 1
+                    if vm.jit.ticks > vm.jit.loops:
+                        pc = hot_loop(&vm, pc)
                 continue
             OP_JF:
                 v = vm.stack[a]
@@ -668,7 +710,8 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                         vm.stack[a] = small(vm.heap[(v & LOW48) + 1])
                         continue
                     if vm.ic[at] == IC_STRING and vm.ic[at + 3] == vm.epoch:
-                        vm.stack[a + 1] = v
+                        if op == OP_GETM:
+                            vm.stack[a + 1] = v
                         vm.stack[a] = vm.heap[vm.heap[vm.ic[at + 1] + O_SLOTS] + vm.ic[at + 2]]
                         continue
                 vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
@@ -783,8 +826,13 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                             vm.pc = pc
                             if push_frame(&vm, pc, fp, a, b, c, fl, t):
                                 fp = b + 2
-                                if vm.busy == 0 and wants_collect(vm):
-                                    tidy(&vm, max(fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1], fp + c))
+                                if wants_collect(vm):
+                                    if vm.busy == 0:
+                                        tidy(&vm, max(fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1], fp + c))
+                                    stopped(&vm)
+                                    if vm.dying:
+                                        unwind(&vm, stop)
+                                        return UNDEF
                                     pc = vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8]
                                     continue
                                 pc = vm.finfo[vm.heap[o + O_DATA] * 8]
@@ -829,17 +877,30 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                 if v >> 48 == G_INT:
                     vm.stack[a] = TRUE if as_int(v) < c else FALSE
                     continue
+                if w & 128 == 0:
+                    saw_double(&vm, pc)
+                if v >> 48 == G_OBJ:                     # (it may have a method that says what it is worth)
+                    vm.pc = pc
+                    vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
                 x = compare(&vm, OP_LT, v, small(c))
                 vm.stack[a] = x
             OP_LT | OP_LE | OP_GT | OP_GE:
                 v = vm.stack[b]
                 k = vm.stack[fp + c]
                 if v >> 48 == G_OBJ or k >> 48 == G_OBJ:
+                    vm.pc = pc
                     vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                if w & 128 == 0 and (v >> 48 != G_INT or k >> 48 != G_INT):
+                    saw_double(&vm, pc)
                 x = compare(&vm, op, v, k)
                 vm.stack[a] = x
             OP_LEK | OP_GTK | OP_GEK:
                 v = vm.stack[b]
+                if w & 128 == 0 and v >> 48 != G_INT:
+                    saw_double(&vm, pc)
+                if v >> 48 == G_OBJ:
+                    vm.pc = pc
+                    vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
                 x = compare(&vm, op - OP_KNUM, v, small(c))
                 vm.stack[a] = x
             OP_SEQ:
@@ -873,6 +934,8 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                 if v >> 48 == G_INT and k >> 48 == G_INT:
                     vm.stack[a] = int_v(as_int(v) + as_int(k))
                     continue
+                if w & 128 == 0:
+                    saw_double(&vm, pc)
                 vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
                 vm.pc = pc
                 x = add(&vm, v, k)
@@ -882,6 +945,8 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                 if v >> 48 == G_INT:
                     vm.stack[a] = int_v(as_int(v) + c)
                     continue
+                if w & 128 == 0:
+                    saw_double(&vm, pc)
                 vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
                 x = add(&vm, v, small(c))
                 vm.stack[a] = x
@@ -890,6 +955,11 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                 if v >> 48 == G_INT:
                     vm.stack[a] = int_v(as_int(v) - c)
                     continue
+                if w & 128 == 0:
+                    saw_double(&vm, pc)
+                if v >> 48 == G_OBJ:
+                    vm.pc = pc
+                    vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
                 x = arith(&vm, OP_SUB, v, small(c))
                 vm.stack[a] = x
             OP_ANDK:
@@ -897,6 +967,9 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                 if v >> 48 == G_INT:
                     vm.stack[a] = small(as_int(v) & c)
                     continue
+                if v >> 48 == G_OBJ:
+                    vm.pc = pc
+                    vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
                 x = arith(&vm, OP_AND, v, small(c))
                 vm.stack[a] = x
             OP_INC | OP_DEC:
@@ -909,6 +982,11 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                     x = big_v(&vm, big_add(big_of(vm, v), big_int(d)))
                     vm.stack[a] = x
                     continue
+                if w & 128 == 0:
+                    saw_double(&vm, pc)
+                if v >> 48 == G_OBJ:
+                    vm.pc = pc
+                    vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
                 x = num_v(to_num(&vm, v) + float(d))
                 vm.stack[a] = x
             OP_NOT:
@@ -1229,6 +1307,7 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                     x = big_v(&vm, big_neg(big_of(vm, v)))
                     vm.stack[a] = x
                     continue
+                vm.pc = pc
                 vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
                 x = num_v(-to_num(&vm, v))
                 vm.stack[a] = x
@@ -1237,6 +1316,7 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                 if v >> 48 == G_INT or v >> 48 == G_BIG:
                     vm.stack[a] = v
                     continue
+                vm.pc = pc
                 vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
                 x = num_v(to_num(&vm, v))
                 vm.stack[a] = x
@@ -1246,6 +1326,9 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                     x = big_v(&vm, big_add(big_neg(big_of(vm, v)), Big(true, [1])))
                     vm.stack[a] = x
                     continue
+                if v >> 48 == G_OBJ:
+                    vm.pc = pc
+                    vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
                 x = small(~to_i32(&vm, v))
                 vm.stack[a] = x
             OP_TYPEOF:
@@ -1255,11 +1338,15 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
             OP_EQ | OP_NE:
                 v = vm.stack[b]
                 k = vm.stack[fp + c]
+                vm.pc = pc
                 vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
                 y = loose(&vm, v, k)
                 vm.stack[a] = TRUE if y == (op == OP_EQ) else FALSE
             OP_EQK | OP_NEK:
                 v = vm.stack[b]
+                if v >> 48 == G_OBJ:
+                    vm.pc = pc
+                    vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
                 y = loose(&vm, v, small(c))
                 vm.stack[a] = TRUE if y == (op == OP_EQK) else FALSE
             OP_IN:
@@ -1271,6 +1358,7 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                         vm.stack[a] = TRUE
                         continue
                 vm.pc = pc
+                vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
                 if is_str(o) and (len(vm.srcs) < 2 or vm.lines[pc - 1] < vm.srcs[1].tok0):
                     o = boxed(&vm, o)            # the library's array methods, called on a string
                 if not is_obj(o):
@@ -1373,6 +1461,8 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                 vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
                 v = vm.stack[b]
                 x = UNDEF
+                if w & 128 == 0 and (v >> 48 != G_INT or op < OP_ADD + OP_KNUM and vm.stack[fp + c] >> 48 != G_INT):
+                    saw_double(&vm, pc)
                 if op >= OP_ADD + OP_KNUM:
                     x = bin_num(&vm, op - OP_KNUM, v, small(c))
                 else:

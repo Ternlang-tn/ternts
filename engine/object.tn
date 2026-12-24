@@ -24,20 +24,40 @@ fn make_error(vm: mut Vm, kind: str, what: str) int:
     return e
 
 fn set_stack(vm: mut Vm, e: int):                # "Name: message" and where it was made
+    set_stack_above(&vm, e, -1)
+
+# `above`: a function (its number) whose calls, and what they called, are left out; -1: none.
+fn set_stack_above(vm: mut Vm, e: int, above: int):
     n = get(&vm, e, K_NAME)
     m = get(&vm, e, K_MESSAGE)
     head = to_text(&vm, n)
     msg = to_text(&vm, m)
-    s = head + (": " + msg if msg != "" else "") + trace(&vm)
+    s = head + (": " + msg if msg != "" else "") + trace(&vm, above)
     v = str_v(&vm, s)
     define(&vm, addr(e), K_STACK, v, A_HIDDEN)
 
-fn trace(vm: mut Vm) str:
+fn trace(vm: mut Vm, above: int) str:
     out = ""
     pc = vm.pc
     s = vm.sp - 1
+    limit = 10
+    k = atom(&vm, "Error")
+    g = vm.global
+    error = get(&vm, g, k)
+    if is_obj(error):
+        k = atom(&vm, "stackTraceLimit")
+        v = get(&vm, error, k)
+        if is_num(v):
+            limit = int(min(num_of(v), 1000.0))
+    if above >= 0:
+        t = s
+        while t >= 0 and vm.frames[t * FR + 3] != above:
+            t -= 1
+        if t >= 0:
+            pc = vm.frames[t * FR]
+            s = t - 1
     n = 0
-    while s >= 0 and n < 10:
+    while s >= 0 and n < limit:
         f = vm.frames[s * FR + 3]
         id = vm.fns[f].name
         name = atom_text(&vm, id)
@@ -91,6 +111,13 @@ fn new_native(vm: mut Vm, id: int, name: str, n: int) int:
 
 fn new_closure(vm: mut Vm, id: int, env: int) int:
     proto = vm.p_function
+    kind = vm.fns[id].kind & (F_GEN | F_ASYNC)
+    if kind != 0:                                # async functions and generators have prototypes of their own
+        k = atom(&vm, "%generator" if kind == F_GEN else "%async" if kind == F_ASYNC else "%asyncgenerator")
+        base = proto
+        own = get(&vm, base, k)
+        if is_obj(own):
+            proto = own
     s = root_shape(&vm, proto)
     o = new_obj(&vm, s, C_FUNC, 0)
     vm.heap[o + O_DATA] = id
@@ -244,17 +271,23 @@ fn get_as(vm: mut Vm, v: int, this: int, key: int, at: int) int:
 
 fn keep(vm: mut Vm, at: int, shape: int, key: int, holder: int, slot: int):      # remembers where a property was
     if vm.ic[at] > 0 and vm.ic[at] != shape and shape > 0:
-        x = shape | (key << 28)                  # the second shape here
-        i = ((x * 0x9E3779B97F4A7C15) >>> 51) * 4
-        vm.wide_ic[i] = x
-        vm.wide_ic[i + 1] = holder
-        vm.wide_ic[i + 2] = slot
-        vm.wide_ic[i + 3] = vm.epoch
+        keep_wide(&vm, shape, key, holder, slot) # the second shape here
         return
     vm.ic[at] = shape
     vm.ic[at + 1] = holder
     vm.ic[at + 2] = slot
     vm.ic[at + 3] = vm.epoch
+
+fn wide_place(x: int) int:                       # (jit.tn does the same)
+    return ((x * 0x9E3779B97F4A7C15) >>> 51) * 4
+
+fn keep_wide(vm: mut Vm, shape: int, key: int, holder: int, slot: int):
+    x = shape | (key << 28)
+    i = wide_place(x)
+    vm.wide_ic[i] = x
+    vm.wide_ic[i + 1] = holder
+    vm.wide_ic[i + 2] = slot
+    vm.wide_ic[i + 3] = vm.epoch
 
 fn spelled(vm: mut Vm, v: int) str:
     if v == UNDEF:
@@ -908,14 +941,19 @@ fn arith(vm: mut Vm, op: int, a: int, b: int) int:
 fn fmod(x: float, y: float) float:
     if y == 0.0 or x != x or y != y or x - x != 0.0:
         return math.from_bits(NAN)
-    if y - y != 0.0:
+    if y - y != 0.0 or x == 0.0:
         return x
     if abs(x) < 9.0e15 and abs(y) < 9.0e15 and x == float(int(x)) and y == float(int(y)):
         r = int(x) % int(y)
         return float(r) if r != 0 or x > 0.0 else -0.0 if x < 0.0 else 0.0
-    q = x / y
-    t = float(int(q)) if abs(q) < 9.0e15 else math.floor(q)
-    return x - t * y
+    r = abs(x)
+    d = abs(y)
+    while r >= d:                                # exact: takes off the greatest power of two times d that fits
+        t = d
+        while t * 2.0 <= r:
+            t *= 2.0
+        r -= t
+    return r if x > 0.0 else -r
 
 fn power(x: float, y: float) float:
     if y != y:

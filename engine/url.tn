@@ -1,0 +1,117 @@
+# Plain web addresses taken apart in one go: what url.js would leave as it is, letter for letter. Everything else (null)
+# is left to url.js.
+
+# How far a part that needs no %XX goes from there. what: 0 a path, 1 a query, 2 a hash.
+fn plain_until(t: str, start: int, what: int) int:
+    n = len(t)
+    i = start
+    while i < n:
+        c = t.byte(i)
+        if c <= 32 or c >= 127 or c == 34 or c == 60 or c == 62:                                   # " < >
+            return i
+        if what == 0 and (c == 35 or c == 63 or c == 92 or c == 94 or c == 96 or c == 123 or c == 125):   # # ? \ ^ ` { }
+            return i
+        if what == 1 and (c == 35 or c == 39) or what == 2 and c == 96:                            # # ' and `
+            return i
+        i += 1
+    return i
+
+# The end of a host that begins there: lower-case names, or four numbers. -1 if it's anything else.
+fn plain_host(t: str, start: int) int:
+    n = len(t)
+    i = start
+    label = i
+    dots = 0
+    digits = true                       # the label so far
+    numbers = true                      # all of them so far
+    while true:
+        c = t.byte(i) if i < n else 0
+        if c >= 48 and c <= 57:
+            if i - label >= 3 and digits:
+                numbers = false
+        elif c >= 97 and c <= 122 or c == 45:
+            digits = false
+        else:
+            if i == label:
+                return -1
+            if digits and i - label <= 3:
+                if t.byte(label) == 48 and i - label > 1 or i - label == 3 and t[label..i].to_int(999) > 255:
+                    numbers = false
+            else:
+                numbers = false
+            if t.byte(label) == 120 and t[label..i].starts_with("xn--"):
+                return -1
+            if c == 46:
+                dots += 1
+                label = i + 1
+                digits = true
+            else:
+                # (a last label of digits, or 0x.., is a number to the standard)
+                if t.byte(label) >= 48 and t.byte(label) <= 57 and not (numbers and dots == 3):
+                    return -1
+                return i
+        i += 1
+    return -1
+
+# [protocol, host, port, path, query, hash], the last two null if there are none; for a text that starts with `/` only
+# the last three count. null: not a plain one.
+fn plain_url(vm: mut Vm, v: int) int:
+    if not is_str(v):
+        return NULL
+    t = to_text(&vm, v)
+    n = len(t)
+    i = 0
+    scheme = ""
+    host = ""
+    port = ""
+    if n == 0:
+        return NULL
+    if t.byte(0) != 47:
+        if t.starts_with("http://"):
+            scheme = "http:"
+        elif t.starts_with("https://"):
+            scheme = "https:"
+        else:
+            return NULL
+        i = len(scheme) + 2
+        end = plain_host(t, i)
+        if end < 0:
+            return NULL
+        host = t[i..end]
+        i = end
+        if i < n and t.byte(i) == 58:
+            i += 1
+            s = i
+            while i < n and t.byte(i) >= 48 and t.byte(i) <= 57:
+                i += 1
+            if i == s or i - s > 5 or t.byte(s) == 48 or t[s..i].to_int(99999) > 65535:
+                return NULL
+            port = t[s..i]
+            if port == "80" and scheme == "http:" or port == "443" and scheme == "https:":
+                port = ""
+    elif n > 1 and (t.byte(1) == 47 or t.byte(1) == 92):
+        return NULL
+    s = i
+    i = plain_until(t, i, 0)
+    path = t[s..i]
+    if path == "":
+        path = "/"
+    if path.byte(0) != 47 or path.contains("/.") or path.contains("%2e") or path.contains("%2E"):
+        return NULL
+    q = NULL
+    h = NULL
+    if i < n and t.byte(i) == 63:
+        s = i + 1
+        i = plain_until(t, s, 1)
+        q = str_v(&vm, t[s..i])
+    if i < n and t.byte(i) == 35:
+        s = i + 1
+        i = plain_until(t, s, 2)
+        h = str_v(&vm, t[s..i])
+    if i < n:
+        return NULL
+    a = str_v(&vm, scheme)
+    b = str_v(&vm, host)
+    c = str_v(&vm, port)
+    d = str_v(&vm, path)
+    return array_v(&vm, [a, b, c, d, q, h])

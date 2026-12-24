@@ -79,6 +79,7 @@ const H_TABLE = 5
 const H_DICT = 6
 const H_KEYS = 7
 const H_WORDS = 8
+const ASKED = 256                    # in H_ATTRS, above the attributes: one more time it was asked for a key
 
 const A_WRITE = 1
 const A_ENUM = 2
@@ -102,7 +103,7 @@ struct Vm:
     fns_new: [int]                   # functions compiled
     names_new: [int]                 # function, the name it had
     regs_new: [str]
-    peak: int
+    peak: int                        # how far the heap was in use, since it was last given back
     kept_shapes: int
     warm: bool
     poison: bool
@@ -131,6 +132,7 @@ struct Vm:
     global: int
     throwing: bool
     error: int
+    ticks: [int]                     # nextTick's callbacks (ticks.tn)
     jobs: [int]                      # promise callbacks waiting: [kind, a, b, c, d]
     # the compiled program (compile.tn)
     toks, tpos: [int]                # the window: one source's tokens; position | partner << 32
@@ -148,20 +150,20 @@ struct Vm:
     nums: [float]
     consts: [int]
     tries: [int]                     # handlers: [frame, where to go, fp, register]
-    finfo: [int]                     # per function: code, registers, parameters, fill, argv, kind
+    finfo: [int]                     # per function: code, registers, parameters, fill, argv, kind, slots, calls (jit.tn)
     free: int                        # the first stack slot a native may use
     yielded: bool
     left: bool                       # a generator told to return has run its finally blocks
     waits: bool                      # an async generator's pause is an await, not a yield
     sent: int                        # how a generator was resumed: 0 next, 1 throw, 2 return
     a_last: int                      # lastIndex
-    a_index, a_input, a_groups, a_tojson, empty_table, dollar: int
+    a_index, a_input, a_groups, a_tojson, a_exec, empty_table, dollar: int
     a_proto: int                     # the name __proto__
     no_tojson: int                   # the epoch in which plain objects and arrays were seen to inherit no toJSON
     type_vals: [int]
     pc: int                          # where the running function is, for error traces
     int_atoms: [int]
-    sym_iter, sym_prim, sym_inst, sym_tag, sym_async: int
+    sym_iter, sym_prim, sym_inst, sym_tag, sym_async, sym_species, sym_replace: int
     out: str
     random: int
     regs: [Prog]
@@ -196,7 +198,15 @@ struct Vm:
     now_low, mono_low: float         # its clocks give no less than these: waiting for a timer moves them on
     mono: float                      # what its clock is ahead of the machine's: it goes on where a kept engine stopped (snap.tn)
     lock: Lock
+    jit: Jit                         # machine code for hot functions (jit.tn)
+    addon: Addon
+    share: Share                     # share.tn
     texts: [byte]                    # the sources' texts of the image it started from (image.tn)
+    kept: Kept                       # code.tn
+    loop: Loop                       # a program's (loop.tn)
+    asked: Asked                     # node.tn
+    engine: int                      # 0: the program's own; a worker thread's number (worker.tn)
+    dying: bool                      # a worker told to end: what it throws can't be caught
 
 struct Source:                       # a file: its text and tokens (lex.tn: at most one is in the window)
     name: str
@@ -236,6 +246,7 @@ struct Scope:
     kinds: [int]
     count: int                       # places in the cell
     index: {int: int}                # past 12 names
+    packed: int                      # where its names are in vm.kept.scopes, while nobody has asked for them; else -1
 
 struct Prog:                         # a regular expression
     code: [int]
@@ -245,11 +256,32 @@ struct Prog:                         # a regular expression
     first: [int]                     # the bytes a match can start with (256 flags), or empty
     fixed: bool                      # matches at the text's start or not at all
 
-fn new_vm() Vm:
-    return vm_with([0] * 268435456, [byte(0)] * 1073741824)
+struct Spare:                        # an ended worker's big arrays, their pages given back (threads.tn): made again, they
+    heap: [int]                      # would be cleared by hand, and all of their pages be there
+    chars: [byte]
+    stack: [int]
+    frames: [int]
 
-fn vm_with(heap: [int], chars: [byte]) Vm:       # (such big arrays are free only while nothing of their size was given back)
-    return Vm(heap, FIRST, 0, [], 0, [], Mark(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), [], false, [], [], [], 0, 0, false, false, chars, 0, [0] * 1048576, 0, [0] * 262144, 0, [], [], [], [0] * 32768, [], 1, [], [], [-1] * 65536, 0, [], {}, [], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, UNDEF, [], [], [], "", -1, 0, 1, [], 0, 0, 0, [], [], [], [], [], [], [], 0, false, false, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, [], 0, [-1] * 4096, 0, 0, 0, 0, 0, "", 88172645463325252, [], {}, {}, {}, 0, {}, false, 0, 16, FIRST + 524288, 4194304, [], 0, false, false, [], [], [], 0, 0, 0, 0, [], os.cwd(), false, [], {}, [], false, 0.0, 0.0, 0.0, no_lock(), [])
+const SPARES: shared[[Spare]] = task.shared(no_spares())
+
+fn no_spares() [Spare]:
+    l: [Spare] = []
+    return l
+
+fn new_vm() Vm:
+    fn one(l: mut [Spare]) [Spare]:
+        if len(l) == 0:
+            return []
+        s = l[len(l) - 1]
+        l.pop()
+        return [s]
+    for s in SPARES.update(one):
+        vm = vm_with(s.heap, s.chars, s.stack, s.frames)
+        return vm
+    return vm_with([0] * 268435456, [byte(0)] * (TEXT + SHARE), [0] * 1048576, [0] * 262144)
+
+fn vm_with(heap: [int], chars: [byte], stack: [int], frames: [int]) Vm:       # (such big arrays are free only while nothing of their size was given back)
+    return Vm(heap, FIRST, 0, [], 0, [], Mark(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), [], false, [], [], [], 0, 0, false, false, chars, 0, stack, 0, frames, 0, [], [], [], [0] * 32768, [], 1, [], [], [-1] * 8192, 0, [], {}, [], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, UNDEF, [], [], [], [], "", -1, 0, 1, [], 0, 0, 0, [], [], [], [], [], [], [], 0, false, false, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, [], 0, [-1] * 4096, 0, 0, 0, 0, 0, 0, 0, "", 88172645463325252, [], {}, {}, {}, 0, {}, false, 0, 16, FIRST + 524288, 4194304, [], 0, false, false, [], [], [], 0, 0, 0, 0, [], os.cwd(), false, [], {}, [], false, 0.0, 0.0, 0.0, no_lock(), new_jit(), no_addon(), no_share(), [], nothing_kept(), no_loop(), not_asked(), 0, false)
 
 # ---------------------------------------------------------------- values
 
@@ -736,34 +768,56 @@ fn plain_keys(vm: Vm, shape: int) int:
     s = shape
     for i in 0..n:
         k = vm.heap[s + H_KEY]
-        if k < 0 or k == K_INIT or vm.heap[s + H_ATTRS] != A_ALL or vm.atom_idx[k] != -1 or vm.atom_val[k] >> 48 == G_SYM:
+        if k < 0 or k == K_INIT or attrs_of(vm, s) != A_ALL or vm.atom_idx[k] != -1 or vm.atom_val[k] >> 48 == G_SYM:
             return -1
         s = vm.heap[s]
     return n
 
-# Where a shape keeps a key: slot | attributes << 32, or -1.
+# Where a shape keeps a key: slot | attributes << 32, or -1. The first times a shape is asked, its last keys are looked
+# at one by one, and those before them in the table of the shape that ended there: one on an object's way to its last
+# key needs no table of its own. One that is asked again and again gets it.
 fn find_key(vm: mut Vm, shape: int, key: int) int:
     n = vm.heap[shape + H_COUNT]
-    if vm.heap[shape + H_DICT] == 0 and n <= 8:
-        s = shape
-        while n > 0:
-            if vm.heap[s + H_KEY] == key:
-                return (n - 1) | (vm.heap[s + H_ATTRS] << 32)
-            s = vm.heap[s]
-            n -= 1
-        return -1
     t = vm.heap[shape + H_TABLE]
-    if t == 0:
-        t = new_table(&vm, n * 2 + 2)
-        s = shape
-        while n > 0:
-            at = vm.heap[s + H_KEY]
-            slot = (n - 1) | (vm.heap[s + H_ATTRS] << 32)
-            table_put(&vm, t, at, slot)
-            s = vm.heap[s]
-            n -= 1
-        link(&vm, shape + H_TABLE, t, shape, E_SHAPE)
+    if t != 0:                                   # (a dictionary always has one)
+        return table_get(vm, t, key)
+    if n > 8:
+        a = vm.heap[shape + H_ATTRS] + ASKED
+        if a >= ASKED * 8:
+            t = table_for(&vm, shape)
+            return table_get(vm, t, key)
+        put_raw(&vm, shape + H_ATTRS, a)
+    s = shape
+    for i in 0..8:
+        if n == 0:
+            return -1
+        if vm.heap[s + H_KEY] == key:
+            return (n - 1) | (attrs_of(vm, s) << 32)
+        s = vm.heap[s]
+        n -= 1
+        t = vm.heap[s + H_TABLE]
+        if t != 0:
+            return table_get(vm, t, key)
+    if n == 0:
+        return -1
+    t = table_for(&vm, shape)
     return table_get(vm, t, key)
+
+fn attrs_of(vm: Vm, s: int) int:                 # (how often it was asked is above them)
+    return vm.heap[s + H_ATTRS] & (ASKED - 1)
+
+fn table_for(vm: mut Vm, shape: int) int:
+    n = vm.heap[shape + H_COUNT]
+    t = new_table(&vm, n * 2 + 2)
+    s = shape
+    while n > 0:
+        at = vm.heap[s + H_KEY]
+        slot = (n - 1) | (attrs_of(vm, s) << 32)
+        table_put(&vm, t, at, slot)
+        s = vm.heap[s]
+        n -= 1
+    link(&vm, shape + H_TABLE, t, shape, E_SHAPE)
+    return t
 
 fn new_table(vm: mut Vm, least: int) int:        # [mask, used, (key + 1, slot | attributes << 32)...]
     size = 16
@@ -814,7 +868,7 @@ fn to_dict(vm: mut Vm, o: int) int:
     while i > 0:
         key = vm.heap[x + H_KEY]
         vm.heap[ks + i] = key
-        slot = (i - 1) | (vm.heap[x + H_ATTRS] << 32)
+        slot = (i - 1) | (attrs_of(vm, x) << 32)
         table_put(&vm, t, key, slot)
         x = vm.heap[x]
         i -= 1

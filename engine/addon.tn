@@ -1,0 +1,942 @@
+# Compiled Node add-ons (.node files), through Node's stable C interface. napi.c has the functions an add-on finds in
+# this program; here is what they ask of the engine. Nothing of this is set up before the first add-on is loaded.
+#
+# C never sees a value, only its place in `hands`: the collector may run while C code waits for a script it called,
+# and then moves what these lead to. A callback's handles go when it returns, a scope's when it closes.
+#
+# References are places in `refs`, held (strong) or not. When something nobody holds goes, and C wants to know
+# (a wrap's finalizer), its place is put in `dead`; the finalizer runs later, between two turns of the event loop.
+#
+# Bytes. C is given the address of a buffer's bytes and may keep it as long as the buffer lives: another thread
+# reads or writes there while scripts go on. But text and bytes share an array in which the collector slides things
+# together. So with the first add-on that array gets a second part, in which nothing ever moves: all buffers' bytes
+# are allocated there from then on, and those there already move over once. A buffer still names its bytes by their
+# place in the same array, so that nothing else in the engine needs to know. What a collection finds no
+# buffer for is given out again: up to 2 KB from pages of pieces of one size, more as whole pages.
+
+extern "napi.h" source "napi.c" link "linux:-Wl,--export-dynamic-symbol=napi_* -Wl,--export-dynamic-symbol=node_api_*" link "macos:-Wl,-exported_symbol,_main -Wl,-exported_symbol,_napi_* -Wl,-exported_symbol,_node_api_*":
+    fn addon_memory(chars: mut [byte], guard: int) int
+    fn addon_open(path: str) str
+    fn addon_run(vm: mut Vm, op: fn(mut Vm, int, int, int, int, int) int, what: int, a: int, b: int, c: int, d: int, e: int) int
+    fn addon_waiting() int
+    fn addon_wake_fd() int
+    fn addon_wait(ms: int)
+    fn addon_pages(at: int, n: int, used: bool)
+
+struct Addon:
+    on: bool                         # one was loaded
+    never: bool                      # they aren't allowed here
+    js: int                          # napi.js's functions, in an array
+    key: int                         # the name a wrap's place is kept under: one no script can get hold of
+    hands: [int]
+    args: [int]                      # for the next call
+    words: [int]                     # of the next BigInt
+    outs: [int]                      # more of an answer than fits a number
+    refs: [int]                      # HOLE: gone
+    how: [int]                       # of each: R_HELD, R_TELL, R_DEAD; R_FREE
+    spare: [int]                     # places to use again
+    dead: [int]
+    deep: int                        # callbacks running inside one another
+    errors: [int]                    # what is pending, by add-on
+    caught: int                      # the exception on its way from one side to the other
+    # bytes that stay where they are
+    start: int                       # their first page
+    pages: [int]                     # P_FREE; P_SMALL: size's number << 8 | first page << 16; P_LARGE: pages << 8; P_MORE
+    free: int                        # of those, how many are
+    next_: int                       # where the search for some goes on
+    pieces: [[int]]                  # free ones, by size
+    young, old: [int]                # what is in use: since the last collection, and longer
+    kept: {int: bool}                # those a collection came across
+    fresh: int                       # bytes given out since the last collection
+    used: int
+    major: int                       # when this much is used, what is old is looked at too
+
+const R_HELD = 1
+const R_TELL = 2
+const R_DEAD = 4
+const R_FREE = 8
+
+const P_FREE = 0
+const P_SMALL = 1
+const P_LARGE = 2
+const P_MORE = 3
+const PAGE4 = 4096
+const STILL = 2147483648             # and for buffers
+const SPAN = 16                      # pages of pieces of one size
+const ENOUGH = 33554432              # bytes of new buffers worth collecting for
+
+# What addon_run does
+const AR_CALL = 0
+const AR_LOAD = 1
+const AR_TURN = 2
+const AR_END = 3
+
+# What napi.c asks. An answer is 0 or more (often a handle), or THREW, or -100 - the status to report, less 1000 more
+# if there is an exception too.
+const AO_OUT = 0                     # outs[a]
+const AO_VALUE = 1                   # undefined, null, false, true, globalThis
+const AO_OBJECT = 2                  # with the prototype a, if there is one
+const AO_ARRAY = 3
+const AO_NUMBER = 4                  # a: a double's bits
+const AO_TEXT = 5                    # room for a string: a: two bytes a unit, b: units; out: where to write it
+const AO_SYMBOL = 6
+const AO_ARG = 7
+const AO_WORD = 8
+const AO_BIG = 9
+const AO_JS = 10                     # calls napi.js's a-th function with the arguments
+const AO_TRUTHY = 11
+const AO_TYPEOF = 12
+const AO_AS_NUMBER = 13
+const AO_AS_BOOL = 14
+const AO_AS_TEXT = 15                # out: where, units
+const AO_AS_BIG = 16                 # how many words; out: negative, words
+const AO_IS = 17
+const AO_SAME = 18
+const AO_COERCE = 19                 # to 0 a number, 1 a string, 2 an object
+const AO_GET = 20                    # object, key, how the key is given: 0 a value, 1 a number, 2 a value to drop
+const AO_SET = 21
+const AO_HAS = 22                    # d: only its own
+const AO_DELETE = 23
+const AO_LENGTH = 24
+const AO_PROTO = 25
+const AO_INSTANCE = 26
+const AO_FUNCTION = 27               # callback, data, env, name
+const AO_CLASS = 28                  # the function a's prototype
+const AO_DEFINE = 29                 # object, key, value, attributes; 1: that can't be
+const AO_ACCESSOR = 30               # object, key, getter << 32 | setter, attributes
+const AO_CALL = 31                   # function, this, 1 for `new`
+const AO_KEEP_ERROR = 32             # the exception that was just caught is add-on a's
+const AO_THROW = 33                  # a is add-on b's exception
+const AO_CAUGHT = 34                 # hands over add-on a's
+const AO_RAISE = 35                  # add-on a's goes on to the scripts
+const AO_MARK = 36
+const AO_CUT = 37
+const AO_PUT = 38
+const AO_REF = 39                    # value, held, whether C is told when it goes
+const AO_UNREF = 40
+const AO_STRONG = 41
+const AO_DEREF = 42
+const AO_DEAD = 43
+const AO_WRAPPED = 44
+const AO_WRAP = 45
+const AO_EXTERNAL = 46
+const AO_AS_EXTERNAL = 47
+const AO_BYTES = 48                  # the kind of its elements; out: where, how many
+const AO_DETACH = 49
+const AO_HEAVIER = 50                # C holds a more bytes for something here
+const AO_METHOD = 51                 # the function a is for objects with the prototype b only
+
+# AO_IS
+const AK_OBJECT = 0
+const AK_ARRAY = 1
+const AK_BUFFER = 2
+const AK_TYPED = 3
+const AK_ERROR = 4
+const AK_PROMISE = 5
+
+# AO_TYPEOF, as napi_valuetype
+const AT_UNDEFINED = 0
+const AT_NULL = 1
+const AT_BOOLEAN = 2
+const AT_NUMBER = 3
+const AT_STRING = 4
+const AT_SYMBOL = 5
+const AT_OBJECT = 6
+const AT_FUNCTION = 7
+const AT_EXTERNAL = 8
+const AT_BIGINT = 9
+
+const THREW = -1
+const BAD_ARG = -101                 # -100 - napi_invalid_arg, and so on
+const NO_OBJECT = -102
+const NO_STRING = -103
+const NO_NUMBER = -106
+const NO_BOOL = -107
+const NO_ARRAY = -108
+const NO_BIG = -117
+
+fn no_addon() Addon:
+    return Addon(false, false, UNDEF, 0, [], [], [], [], [], [], [], [], 0, [], UNDEF, 0, [], 0, 0, [], [], [], {}, 0, 0, 0)
+
+# ---------------------------------------------------------------- loading and calling
+
+# Loads the library at `path` for `module`, whose exports it fills or replaces. False: add-ons can't run here.
+fn load_addon(vm: mut Vm, path: str, module: int) bool:
+    if vm.addon.never or vm.lock.on or vm.tracing or vm.mark != 0 and not vm.gen:     # (what is saved, copied or undone can't hold one)
+        return false
+    vm.busy += 1                                 # (this may be called from anywhere)
+    if not vm.addon.on:
+        start_addons(&vm)
+    s = len(vm.addon.hands)
+    if not vm.throwing:
+        bad = addon_open(path)
+        if bad != "":
+            throw_error(&vm, "Error", bad)
+            e = vm.error
+            k = atom(&vm, "code")
+            v = str_v(&vm, "ERR_DLOPEN_FAILED")
+            define(&vm, addr(e), k, v, A_ALL)
+    if not vm.throwing:
+        m = hand(&vm, module)
+        k = atom(&vm, "exports")
+        x = get(&vm, module, k)
+        x = hand(&vm, x)
+        r = run_c(&vm, AR_LOAD, x, 0, 0, 0, 0)
+        if r > 0 and not vm.throwing and vm.addon.hands[r - 1] != UNDEF:
+            to = vm.addon.hands[m - 1]
+            v = vm.addon.hands[r - 1]
+            set(&vm, to, k, v)
+    cut(&vm, s)
+    vm.busy -= 1
+    return true
+
+# A function of an add-on, called by a script: its extra value is an array with the callback, its data and the env,
+# and for a class's method, the class's prototype.
+fn call_addon(vm: mut Vm, f: int, this: int, at: int, n: int, target: int) int:
+    held = 0 if vm.clean else 1
+    vm.clean = false
+    if vm.addon.deep > 4000:                     # (C's stack is the engine's too)
+        throw_error(&vm, "RangeError", "Maximum call stack size exceeded")
+        return UNDEF
+    p = addr(vm.heap[addr(f) + O_EXTRA])
+    e = vm.heap[p + O_DATA]
+    if vm.heap[p + O_EXTRA] > 6:
+        proto = vm.heap[e + 6]
+        if not made_by(&vm, this, proto):
+            type_error(&vm, "Illegal invocation")
+            return UNDEF
+    cb = pointer(vm, e)
+    data = pointer(vm, e + 2)
+    env = pointer(vm, e + 4)
+    t = this
+    if target != UNDEF:
+        t = new_this(&vm, target, C_OBJECT)
+        if vm.throwing:
+            return UNDEF
+    elif this == UNDEF or this == NULL or this == HOLE:
+        t = vm.global
+    elif not is_obj(this):
+        t = boxed(&vm, this)
+    s = len(vm.addon.hands)
+    vm.addon.hands.push(t)
+    vm.addon.hands.push(target)
+    for i in 0..n:
+        vm.addon.hands.push(vm.stack[at + i])
+    vm.busy += held
+    vm.addon.deep += 1
+    r = run_c(&vm, AR_CALL, cb, data, env, s + 1, n)
+    vm.addon.deep -= 1
+    vm.busy -= held
+    x = UNDEF
+    if r > 0 and r <= len(vm.addon.hands):
+        x = vm.addon.hands[r - 1]
+    if target != UNDEF and not is_obj(x):
+        x = vm.addon.hands[s]
+    cut(&vm, s)
+    return x if r != THREW else UNDEF
+
+fn made_by(vm: mut Vm, v: int, proto: int) bool:
+    x = v
+    while is_obj(x):
+        x = get_proto(&vm, x)
+        if x == proto:
+            return true
+    return false
+
+fn run_c(vm: mut Vm, what: int, a: int, b: int, c: int, d: int, e: int) int:
+    r = addon_run(&vm, addon_op, what, a, b, c, d, e)
+    if r == THREW:
+        vm.error = vm.addon.caught
+        vm.addon.caught = UNDEF
+        vm.throwing = true
+    return r
+
+fn pointer(vm: Vm, p: int) int:                  # one kept as two small numbers
+    return (as_int(vm.heap[p]) << 32) | (vm.heap[p + 1] & LOW32)
+
+fn halves(p: int) [int]:
+    return [small(p >> 32), small(p)]
+
+# The event loop calls these. addon_pending: must the program stay for add-ons (work on other threads, functions
+# those may call)? addon_drain: runs one thing they left for this thread; false when there is none. Its promises'
+# callbacks come next, before another. vm.throwing: an exception nobody can catch.
+fn addon_pending(vm: Vm) bool:
+    return vm.addon.on and (addon_waiting() > 0 or len(vm.addon.dead) > 0)
+
+fn addon_drain(vm: mut Vm) bool:
+    if not vm.addon.on:
+        return false
+    return run_c(&vm, AR_TURN, 0, 0, 0, 0, 0) != 0
+
+fn addon_exit(vm: mut Vm):                       # the program ends: hooks and finalizers
+    if vm.addon.on:
+        run_c(&vm, AR_END, 0, 0, 0, 0, 0)
+
+fn start_addons(vm: mut Vm):
+    chars = [byte(0)] * (TEXT + SHARE + STILL + 65536)
+    for i in 0..vm.ctop:
+        chars[i] = vm.chars[i]
+    far = carry_share(&vm, &chars)
+    vm.chars = chars
+    chars = []
+    first = addon_memory(&vm.chars, TEXT + SHARE)
+    vm.addon.pieces = [[]] * 8
+    vm.addon.major = ENOUGH * 2
+    move_buffers(&vm, first, far)
+    vm.addon.on = true
+    s = new_symbol(&vm, UNDEF)
+    vm.atom_idx[addr(s)] = -2
+    vm.addon.key = addr(s)
+    f = load_module(&vm, "<add-ons>", NAPI)
+    d = vm.dollar
+    vm.addon.js = call_fn(&vm, f, UNDEF, [d])
+
+# ---------------------------------------------------------------- what napi.c asks
+
+fn hand(vm: mut Vm, v: int) int:                 # a value's handle
+    vm.addon.hands.push(v if v != HOLE else UNDEF)
+    return len(vm.addon.hands)
+
+fn got(vm: Vm, h: int) int:                      # a handle's value; HOLE: it is none
+    return vm.addon.hands[h - 1] if h > 0 and h <= len(vm.addon.hands) else HOLE
+
+fn cut(vm: mut Vm, n: int):
+    while len(vm.addon.hands) > max(n, 0):
+        vm.addon.hands.pop()
+
+fn addon_op(vm: mut Vm, what: int, a: int, b: int, c: int, d: int) int:
+    r = reply(&vm, what, a, b, c, d)
+    if vm.throwing:                              # C is told, and decides
+        vm.throwing = false
+        vm.addon.caught = vm.error
+        vm.error = UNDEF
+        vm.addon.args = []
+        return r - 1000 if r <= -100 else THREW
+    return r
+
+fn key_of(vm: mut Vm, b: int, how: int) int:     # a property's key as a value; HOLE: a bad handle
+    if how == 1:
+        return int_v(b)
+    v = got(vm, b)
+    if how == 2:
+        vm.addon.hands.pop()
+    return v
+
+fn reply(vm: mut Vm, what: int, a: int, b: int, c: int, d: int) int:
+    match what:
+        AO_OUT:
+            return vm.addon.outs[a]
+        AO_VALUE:
+            return hand(&vm, vm.global if a == 4 else UNDEF + a)
+        AO_OBJECT:
+            if a == 0:
+                return hand(&vm, new_object(&vm))
+            p = got(vm, a)
+            if p != NULL and not is_obj(p):
+                return NO_OBJECT
+            return hand(&vm, new_of(&vm, p, C_OBJECT))
+        AO_ARRAY:
+            x = new_array(&vm, min(a, 1000000))
+            array_len(&vm, addr(x), a)
+            return hand(&vm, x)
+        AO_NUMBER:
+            return hand(&vm, num_v(math.from_bits(a)))
+        AO_TEXT:
+            if b == 0:
+                vm.addon.outs = [vm.ctop]
+                v = vm.one[256]
+                return hand(&vm, v)
+            n = b * (a + 1)
+            if vm.ctop + n + 1 > TEXT:
+                throw_error(&vm, "Error", "Cannot create a string longer than 0x1fffffe8 characters")
+                return THREW
+            if a == 1 and vm.ctop & 1 == 1:
+                vm.ctop += 1
+            at = vm.ctop
+            vm.addon.outs = [at]
+            x = str_cell(&vm, S_TWO if a == 1 else S_ONE, b, at)
+            vm.ctop += n
+            return hand(&vm, x)
+        AO_SYMBOL:
+            v = got(vm, a) if a != 0 else UNDEF
+            if v == HOLE:
+                return BAD_ARG
+            if a != 0 and not is_str(v):
+                return NO_STRING
+            return hand(&vm, new_symbol(&vm, v))
+        AO_ARG:
+            v = got(vm, a)
+            if v == HOLE:
+                vm.addon.args = []
+                return BAD_ARG
+            vm.addon.args.push(v)
+            return 0
+        AO_WORD:
+            vm.addon.words.push(a)
+            return 0
+        AO_BIG:
+            x = big_words(vm.addon.words, a != 0)
+            vm.addon.words = []
+            return hand(&vm, big_v(&vm, x))
+        AO_JS:
+            args = vm.addon.args
+            vm.addon.args = []
+            f = vm.heap[vm.heap[addr(vm.addon.js) + O_DATA] + a]
+            vm.clean = true                      # (nothing here holds an address, and C has only handles)
+            return hand(&vm, call_fn(&vm, f, UNDEF, args))
+        AO_CALL:
+            args = vm.addon.args
+            vm.addon.args = []
+            f = got(vm, a)
+            this = got(vm, b)
+            if not is_callable(vm, f) or c == 0 and this == HOLE:
+                return BAD_ARG
+            if c == 1:
+                if not is_ctor(&vm, f):
+                    type_error(&vm, f"{describe(&vm, f)} is not a constructor")
+                    return THREW
+                vm.clean = true
+                return hand(&vm, invoke(&vm, f, UNDEF, args, f))
+            vm.clean = true
+            return hand(&vm, call_fn(&vm, f, this, args))
+        AO_FUNCTION:
+            name = got(vm, d) if d != 0 else vm.one[256]
+            if name >> 48 == G_SYM:
+                name = str_v(&vm, "[" + atom_text(&vm, addr(name)) + "]")
+            if not is_str(name):
+                return BAD_ARG
+            f = new_native(&vm, N_ADDONFN, "", 0)
+            define(&vm, addr(f), K_NAME, name, A_CONFIG)
+            x = array_v(&vm, joined([halves(a), halves(b), halves(c)]))
+            put(&vm, addr(f) + O_EXTRA, x)
+            p = new_object(&vm)                  # (any of these can be called with `new`)
+            define(&vm, addr(f), K_PROTOTYPE, p, A_WRITE)
+            define(&vm, addr(p), K_CONSTRUCTOR, f, A_HIDDEN)
+            return hand(&vm, f)
+        AO_CLASS:
+            p = get(&vm, got(vm, a), K_PROTOTYPE)
+            return hand(&vm, p)
+        AO_METHOD:
+            x = addr(vm.heap[addr(got(vm, a)) + O_EXTRA])
+            e = vm.heap[x + O_DATA]
+            vs = vm.heap[e..e + 6]
+            vs.push(got(vm, b))
+            x = array_v(&vm, vs)
+            put(&vm, addr(got(vm, a)) + O_EXTRA, x)
+            return 0
+        AO_KEEP_ERROR:
+            v = vm.addon.caught
+            keep_error(&vm, a, v)
+            vm.addon.caught = UNDEF
+            return 0
+        AO_THROW:
+            v = got(vm, a)
+            if v == HOLE:
+                return BAD_ARG
+            keep_error(&vm, b, v)
+            return 0
+        AO_CAUGHT:
+            v = vm.addon.errors[a]
+            vm.addon.errors[a] = UNDEF
+            return hand(&vm, v)
+        AO_RAISE:
+            vm.addon.caught = vm.addon.errors[a]
+            vm.addon.errors[a] = UNDEF
+            return 0
+        AO_MARK:
+            return len(vm.addon.hands)
+        AO_CUT:
+            cut(&vm, a)
+            return 0
+        AO_PUT:
+            v = got(vm, b)
+            if v == HOLE or a > len(vm.addon.hands):
+                return BAD_ARG
+            vm.addon.hands[a - 1] = v
+            return 0
+        AO_REF | AO_UNREF | AO_STRONG | AO_DEREF | AO_DEAD:
+            return about_refs(&vm, what, a, b, c)
+        AO_HEAVIER:
+            heavier(&vm, a)
+            return 0
+        AO_EXTERNAL:
+            o = new_of(&vm, NULL, C_EXTERNAL)
+            put_raw(&vm, addr(o) + O_DATA, (a >> 32) & LOW32)
+            put_raw(&vm, addr(o) + O_EXTRA, a & LOW32)
+            return hand(&vm, o)
+        _:
+            v = got(vm, a)
+            if v == HOLE:
+                return BAD_ARG
+            return about(&vm, what, v, b, c, d)
+    return BAD_ARG
+
+fn about(vm: mut Vm, what: int, v: int, b: int, c: int, d: int) int:     # questions about a value
+    match what:
+        AO_TRUTHY:
+            return 1 if truthy(vm, v) else 0
+        AO_TYPEOF:
+            return type_of(vm, v)
+        AO_AS_NUMBER:
+            if not is_num(v):
+                return NO_NUMBER
+            vm.addon.outs = [math.bits(num_of(v))]
+            return 0
+        AO_AS_BOOL:
+            return 1 if v == TRUE else 0 if v == FALSE else NO_BOOL
+        AO_AS_TEXT:
+            if not is_str(v):
+                return NO_STRING
+            p = flat(&vm, v)
+            vm.addon.outs = [vm.heap[p + 2], vm.heap[p + 1]]
+            return 1 if vm.heap[p] == S_TWO else 0
+        AO_AS_BIG:
+            if v >> 48 != G_BIG:
+                return NO_BIG
+            x = big_of(vm, v)
+            ws = words_of(x)
+            vm.addon.outs = joined([[1 if x.neg else 0], ws])
+            return len(ws)
+        AO_AS_EXTERNAL:
+            if type_of(vm, v) != AT_EXTERNAL:
+                return BAD_ARG
+            vm.addon.outs = [(vm.heap[addr(v) + O_DATA] << 32) | vm.heap[addr(v) + O_EXTRA]]
+            return 0
+        AO_IS:
+            if not is_obj(v):
+                return NO_OBJECT if b == AK_OBJECT else 0
+            k = class_of(vm, v)
+            match b:
+                AK_ARRAY:
+                    return 1 if k == C_ARRAY else 0
+                AK_BUFFER:
+                    return 1 if k == C_BYTES and elem_kind(vm, addr(v)) == E_BUFFER else 0
+                AK_TYPED:
+                    return 1 if k == C_BYTES and elem_kind(vm, addr(v)) != E_BUFFER else 0
+                AK_ERROR:
+                    return 1 if k == C_ERROR else 0
+                AK_PROMISE:
+                    return 1 if k == C_PROMISE else 0
+                _:
+                    return 1
+        AO_SAME:
+            w = got(vm, b)
+            return BAD_ARG if w == HOLE else 1 if same(&vm, v, w) else 0
+        AO_INSTANCE:
+            w = got(vm, b)
+            return BAD_ARG if w == HOLE else 1 if instance(&vm, v, w) else 0
+        AO_COERCE:
+            if b == 0:
+                p = to_prim(&vm, v, 2) if is_obj(v) else v
+                if p >> 48 == G_BIG and not vm.throwing:
+                    type_error(&vm, "Cannot convert a BigInt value to a number")
+                x = 0.0 if vm.throwing else to_num(&vm, p)
+                return NO_NUMBER if vm.throwing else hand(&vm, num_v(x))
+            if b == 1:
+                x = to_str(&vm, v)
+                return NO_STRING if vm.throwing else hand(&vm, x)
+            if v == UNDEF or v == NULL:
+                return no_object(&vm)
+            return hand(&vm, boxed(&vm, v))
+        AO_LENGTH:
+            if not is_obj(v) or class_of(vm, v) != C_ARRAY:
+                return NO_ARRAY
+            return vm.heap[addr(v) + O_EXTRA]
+        AO_PROTO:
+            if v == UNDEF or v == NULL:
+                return no_object(&vm)
+            return hand(&vm, get_proto(&vm, v) if is_obj(v) else proto_for(vm, v))
+        AO_GET | AO_SET | AO_HAS | AO_DELETE:
+            k = key_of(&vm, b, c)
+            if k == HOLE:
+                return BAD_ARG
+            if v == UNDEF or v == NULL:
+                return no_object(&vm)
+            return about_property(&vm, what, v, k, d)
+        AO_DEFINE | AO_ACCESSOR:
+            k = got(vm, b)
+            if k == HOLE or not is_obj(v):
+                return BAD_ARG
+            x = got(vm, c) if what == AO_DEFINE else HOLE
+            if what == AO_DEFINE and x == HOLE:
+                return BAD_ARG
+            return define_on(&vm, v, k, x, c, d)
+        AO_WRAPPED | AO_WRAP:
+            if not is_obj(v):
+                return NO_OBJECT
+            k = vm.addon.key
+            if what == AO_WRAP:
+                define(&vm, addr(v), k, small(b), A_WRITE)
+                return 0
+            s = vm.heap[addr(v)]
+            at = find_key(&vm, s, k)
+            return as_int(vm.heap[vm.heap[addr(v) + O_SLOTS] + (at & LOW32)]) if at >= 0 else 0
+        AO_BYTES:
+            if not is_obj(v) or class_of(vm, v) != C_BYTES:
+                return BAD_ARG
+            n = vm.heap[addr(v) + O_EXTRA]
+            vm.addon.outs = [vm.heap[addr(v) + O_DATA] if n > 0 else vm.addon.start, n]
+            return elem_kind(vm, addr(v))
+        AO_DETACH:
+            put_raw(&vm, addr(v) + O_EXTRA, 0)
+            put_raw(&vm, addr(v) + O_DATA, 0)
+            return 0
+        _:
+            return BAD_ARG
+    return BAD_ARG
+
+fn no_object(vm: mut Vm) int:
+    type_error(&vm, "Cannot convert undefined or null to object")
+    return NO_OBJECT
+
+fn type_of(vm: Vm, v: int) int:
+    match type_name(vm, v):
+        0:
+            return AT_STRING
+        1:
+            return AT_FUNCTION
+        2:
+            return AT_NULL if v == NULL else AT_EXTERNAL if class_of(vm, v) == C_EXTERNAL else AT_OBJECT
+        3:
+            return AT_UNDEFINED
+        4:
+            return AT_BOOLEAN
+        5:
+            return AT_NUMBER
+        6:
+            return AT_SYMBOL
+        _:
+            return AT_BIGINT
+    return AT_UNDEFINED
+
+fn about_property(vm: mut Vm, what: int, v: int, k: int, d: int) int:
+    if what == AO_GET:
+        return hand(&vm, get_item(&vm, v, k))
+    if what == AO_SET:
+        x = got(vm, d)
+        if x == HOLE:
+            return BAD_ARG
+        if is_obj(v):
+            set_item(&vm, v, k, x)
+            if vm.refused != 0:                  # (sloppy, as V8's own functions for this are)
+                vm.throwing = false
+                vm.refused = 0
+        return 0
+    if what == AO_HAS and d == 1 and not is_str(k) and k >> 48 != G_SYM:
+        return -104                              # (napi_name_expected)
+    o = boxed(&vm, v)
+    key = to_key(&vm, k)
+    if vm.throwing:
+        return THREW
+    if what == AO_DELETE:
+        yes = remove_key(&vm, o, key)
+        if vm.refused != 0:
+            vm.throwing = false
+            vm.refused = 0
+        return 1 if yes else 0
+    if d == 1:
+        yes, x, a = own(&vm, o, key)
+        return 1 if yes and x != HOLE else 0
+    return 1 if has(&vm, o, key) else 0
+
+fn define_on(vm: mut Vm, o: int, k: int, x: int, pair: int, attrs: int) int:
+    if is_num(k) == false and not is_str(k) and k >> 48 != G_SYM:
+        return -104
+    key = to_key(&vm, k)
+    yes, old, oa = own(&vm, o, key)
+    if yes and oa & A_CONFIG == 0:               # (then it stays what it is; one that can be written gets the value)
+        if x == HOLE or oa & A_GETSET != 0 or attrs & (A_ENUM | A_CONFIG) != oa & A_ENUM:
+            return 1
+        if oa & A_WRITE == 0:
+            return 0 if attrs & A_WRITE == 0 and same(&vm, old, x) else 1
+    if not yes and vm.heap[addr(o) + O_META] & F_FROZEN != 0:
+        return 1
+    if x != HOLE:
+        define_item(&vm, o, key, x, attrs)
+        return 0
+    g = got(vm, pair >> 32) if pair >> 32 != 0 else UNDEF
+    s = got(vm, pair & LOW32) if pair & LOW32 != 0 else UNDEF
+    define_accessor(&vm, o, key, g, s, attrs)
+    return 0
+
+fn keep_error(vm: mut Vm, env: int, v: int):
+    while len(vm.addon.errors) <= env:
+        vm.addon.errors.push(UNDEF)
+    vm.addon.errors[env] = v
+
+fn about_refs(vm: mut Vm, what: int, a: int, b: int, c: int) int:
+    match what:
+        AO_REF:
+            v = got(vm, a)
+            if v == HOLE:
+                return BAD_ARG
+            how = (R_HELD if b != 0 else 0) | (R_TELL if c != 0 else 0)
+            if len(vm.addon.spare) > 0:
+                i = vm.addon.spare.pop()
+                vm.addon.refs[i] = v
+                vm.addon.how[i] = how
+                return i
+            vm.addon.refs.push(v)
+            vm.addon.how.push(how)
+            return len(vm.addon.refs) - 1
+        AO_UNREF:
+            if vm.addon.how[a] & R_DEAD != 0:    # (C won't be told any more)
+                vm.addon.dead = vm.addon.dead.filter(fn(x) x != a)
+            vm.addon.refs[a] = HOLE
+            vm.addon.how[a] = R_FREE
+            vm.addon.spare.push(a)
+            return 0
+        AO_STRONG:
+            if vm.addon.refs[a] == HOLE:
+                return 0
+            vm.addon.how[a] = (vm.addon.how[a] & ~R_HELD) | b
+            if b == 0 and not is_obj(vm.addon.refs[a]):      # (what isn't an object can't be held weakly)
+                vm.addon.refs[a] = HOLE
+            return 1
+        AO_DEREF:
+            v = vm.addon.refs[a]
+            return hand(&vm, v) if v != HOLE else 0
+        _:
+            if len(vm.addon.dead) == 0:
+                return -1
+            i = vm.addon.dead.pop()
+            vm.addon.how[i] = vm.addon.how[i] & ~R_DEAD
+            return i
+    return 0
+
+# A BigInt's 64-bit words, the lowest first, and the engine's 30-bit digits (bigint.tn).
+fn big_words(ws: [int], neg: bool) Big:
+    x = Big(neg, [])
+    for i in 0..(len(ws) * 64 + DIGIT - 1) / DIGIT:
+        at = i * DIGIT
+        w = at >> 6
+        s = at & 63
+        v = ws[w] >>> s
+        if s > 64 - DIGIT and w + 1 < len(ws):
+            v |= ws[w + 1] << (64 - s)
+        x.d.push(v & DMASK)
+    big_trim(&x)
+    return x
+
+fn words_of(x: Big) [int]:
+    out: [int] = []
+    for i in 0..len(x.d):
+        at = i * DIGIT
+        while len(out) <= (at + DIGIT - 1) >> 6:
+            out.push(0)
+        w = at >> 6
+        s = at & 63
+        out[w] = out[w] | (x.d[i] << s)
+        if s > 64 - DIGIT:
+            out[w + 1] = out[w + 1] | (x.d[i] >> (64 - s))
+    while len(out) > 0 and out[len(out) - 1] == 0:
+        out.pop()
+    return out
+
+# ---------------------------------------------------------------- bytes that stay where they are
+
+fn piece_size(n: int) int:                       # the number of the smallest size that will do: 16 << it
+    k = 0
+    while 16 << k < n:
+        k += 1
+    return k
+
+fn still(vm: mut Vm, n: int) int:                # room for n bytes, n > 0; what is there is anything
+    at = 0
+    size = 0
+    if n <= PAGE4 / 2:
+        k = piece_size(n)
+        size = 16 << k
+        if len(vm.addon.pieces[k]) == 0:
+            p = take_pages(&vm, SPAN)
+            for i in 0..SPAN:
+                vm.addon.pages[p + i] = P_SMALL | (k << 8) | (p << 16)
+            i = (SPAN * PAGE4 >> (k + 4)) - 1
+            while i >= 0:                        # (the first ones come off first)
+                vm.addon.pieces[k].push(vm.addon.start + p * PAGE4 + (i << (k + 4)))
+                i -= 1
+        at = vm.addon.pieces[k].pop()
+    else:
+        m = (n + PAGE4 - 1) / PAGE4
+        size = m * PAGE4
+        p = take_pages(&vm, m)
+        vm.addon.pages[p] = P_LARGE | (m << 8)
+        for i in 1..m:
+            vm.addon.pages[p + i] = P_MORE
+        at = vm.addon.start + p * PAGE4
+    vm.addon.young.push(at)
+    vm.addon.used += size
+    heavier(&vm, size)
+    return at
+
+fn take_pages(vm: mut Vm, m: int) int:           # the first of m free ones in a row
+    n = len(vm.addon.pages)
+    if vm.addon.free >= m:
+        i = vm.addon.next_
+        run = 0
+        for k in 0..n + m:
+            if i == n:
+                i = 0
+                run = 0
+            run = run + 1 if vm.addon.pages[i] == P_FREE else 0
+            i += 1
+            if run == m:
+                vm.addon.next_ = i
+                vm.addon.free -= m
+                if m >= SPAN:
+                    addon_pages(vm.addon.start + (i - m) * PAGE4, m * PAGE4, true)
+                return i - m
+    if (n + m) * PAGE4 > STILL:
+        os.eprint("out of memory: buffers take more than 2 GB")
+        os.exit(134)
+    for i in 0..m:
+        vm.addon.pages.push(P_FREE)
+    return n
+
+fn block_of(vm: Vm, at: int) int:                # the block an address is in
+    q = at - vm.addon.start
+    p = q / PAGE4
+    x = vm.addon.pages[p]
+    if x & 255 == P_SMALL:
+        k = ((x >> 8) & 255) + 4
+        s = (x >> 16) * PAGE4
+        return vm.addon.start + s + ((q - s) >> k << k)
+    while vm.addon.pages[p] == P_MORE:
+        p -= 1
+    return vm.addon.start + p * PAGE4
+
+fn block_size(vm: Vm, at: int) int:
+    x = vm.addon.pages[(at - vm.addon.start) / PAGE4]
+    return 16 << ((x >> 8) & 255) if x & 255 == P_SMALL else (x >> 8) * PAGE4
+
+fn give_back(vm: mut Vm, at: int):
+    p = (at - vm.addon.start) / PAGE4
+    x = vm.addon.pages[p]
+    if x & 255 == P_SMALL:
+        vm.addon.pieces[(x >> 8) & 255].push(at)
+        return
+    m = x >> 8
+    for i in 0..m:
+        vm.addon.pages[p + i] = P_FREE
+    vm.addon.free += m
+    if m >= SPAN:
+        addon_pages(at, m * PAGE4, false)
+
+fn heavier(vm: mut Vm, n: int):                  # enough of this and there is a collection, as soon as there can be one
+    vm.addon.fresh += n
+    if vm.addon.fresh > ENOUGH:
+        vm.limit = 0
+
+# Moves the bytes there are when the first add-on comes. Views of the same bytes keep sharing them.
+fn move_buffers(vm: mut Vm, first: int, far: int):
+    words = (vm.top - FIRST) / 64 + 1
+    pieces = vm.ctop / 512 + 1
+    g = Live(FIRST, 0, text_end(vm), [0] * words, [0] * words, [0] * pieces, [0] * pieces, [], [], [], [])
+    used = vm.free
+    find_live(&vm, &g, used)
+    spans: [int] = []                            # first byte << 31 | length
+    owners: [int] = []
+    for x in g.things:
+        o = x >> 3
+        if x & 7 == E_OBJ and vm.heap[o + O_META] & 0xFF == C_BYTES and vm.heap[o + O_EXTRA] > 0:
+            if vm.heap[o + O_DATA] >= g.cend:    # (what is shared stays as it is: share.tn)
+                put_raw(&vm, o + O_DATA, vm.heap[o + O_DATA] + far)
+                continue
+            owners.push(o)
+            spans.push((vm.heap[o + O_DATA] << 31) | (vm.heap[o + O_EXTRA] * elem_size(elem_kind(vm, o))))
+    vm.addon.start = first
+    froms: [int] = []
+    ends: [int] = []
+    tos: [int] = []
+    for x in spans.sorted():
+        a = x >> 31
+        b = a + (x & 0x7FFFFFFF)
+        k = len(froms) - 1
+        if k >= 0 and a < ends[k]:
+            ends[k] = max(ends[k], b)
+        else:
+            froms.push(a)
+            ends.push(b)
+    for k in 0..len(froms):
+        to = still(&vm, ends[k] - froms[k])
+        for i in 0..ends[k] - froms[k]:
+            vm.chars[to + i] = vm.chars[froms[k] + i]
+        tos.push(to)
+    for o in owners:
+        d = vm.heap[o + O_DATA]
+        lo = 0
+        hi = len(froms)
+        while hi - lo > 1:
+            mid = (lo + hi) / 2
+            if froms[mid] <= d:
+                lo = mid
+            else:
+                hi = mid
+        put_raw(&vm, o + O_DATA, tos[lo] + d - froms[lo])
+    vm.addon.old = vm.addon.young                # (what they belong to may be old)
+    vm.addon.young = []
+
+# ---------------------------------------------------------------- the collector's part (collect.tn)
+
+fn see_addon(vm: Vm, g: mut Live):
+    see(vm, &g, vm.addon.js)
+    see(vm, &g, vm.addon.caught)
+    for xs in [vm.addon.hands, vm.addon.args, vm.addon.errors]:
+        for v in xs:
+            see(vm, &g, v)
+    for i in 0..len(vm.addon.refs):
+        if vm.addon.how[i] & R_HELD != 0:
+            see(vm, &g, vm.addon.refs[i])
+
+# Once it is known what lives: what nobody holds goes, and so do the bytes of buffers that are gone.
+fn sweep_addon(vm: mut Vm, g: Live, all: bool):
+    for i in 0..len(vm.addon.refs):
+        v = vm.addon.refs[i]
+        if vm.addon.how[i] & (R_HELD | R_FREE) == 0 and v >> 48 == G_OBJ and not lives(g, v & LOW48):
+            vm.addon.refs[i] = HOLE
+            if vm.addon.how[i] & R_TELL != 0:
+                vm.addon.how[i] = R_DEAD
+                vm.addon.dead.push(i)
+    for d in g.still:
+        if d >= vm.addon.start:
+            vm.addon.kept[block_of(vm, d)] = true
+    old = vm.addon.old
+    young = vm.addon.young
+    if all:
+        young = joined([old, young])
+        old = []
+    sweep(&vm, young, &old)
+    vm.addon.old = old
+    vm.addon.young = []
+    vm.addon.kept = {}
+    vm.addon.fresh = 0
+    if all:
+        vm.addon.used = 0
+        for at in old:
+            vm.addon.used += block_size(vm, at)
+        vm.addon.major = max(ENOUGH * 2, vm.addon.used * 2)
+    elif vm.addon.used > vm.addon.major:         # (what died young was counted too: at worst this is early)
+        vm.major = 0
+    if vm.ctop > TEXT:
+        os.eprint("out of memory: text takes more than 1 GB")
+        os.exit(134)
+
+fn sweep(vm: mut Vm, blocks: [int], to: mut [int]):
+    for at in blocks:
+        if at in vm.addon.kept:
+            to.push(at)
+        else:
+            vm.addon.used -= block_size(vm, at)
+            give_back(&vm, at)
+
+fn move_addon(vm: mut Vm, g: Live):
+    vm.addon.js = shifted(vm, g, vm.addon.js)
+    vm.addon.caught = shifted(vm, g, vm.addon.caught)
+    for i in 0..len(vm.addon.hands):
+        vm.addon.hands[i] = shifted(vm, g, vm.addon.hands[i])
+    for i in 0..len(vm.addon.args):
+        vm.addon.args[i] = shifted(vm, g, vm.addon.args[i])
+    for i in 0..len(vm.addon.errors):
+        vm.addon.errors[i] = shifted(vm, g, vm.addon.errors[i])
+    for i in 0..len(vm.addon.refs):
+        vm.addon.refs[i] = shifted(vm, g, vm.addon.refs[i])

@@ -22,7 +22,7 @@ jobs:
       - name: Tern
         run: |
           mkdir -p ~/.ssh && printf "%s\n" "$TERN_DEPLOY_KEY" > ~/.ssh/tern && chmod 600 ~/.ssh/tern
-          GIT_SSH_COMMAND="ssh -i ~/.ssh/tern -o StrictHostKeyChecking=accept-new" git clone --depth 1 git@github.com:Ternlang-tn/tern.git "$RUNNER_TEMP/tern"
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/tern -o StrictHostKeyChecking=accept-new" git clone --depth 1 --branch "${{ github.ref_name == 'dev' && 'dev' || 'main' }}" git@github.com:Ternlang-tn/tern.git "$RUNNER_TEMP/tern"
           "$RUNNER_TEMP/tern/install.sh" "$HOME/.local/bin"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: llvm-mingw

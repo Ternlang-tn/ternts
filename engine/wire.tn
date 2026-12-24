@@ -1,0 +1,558 @@
+# HTTP/1.1 as it goes over the wire: finding where messages begin and end, as strictly as Node's parser does
+# (two readings of one message are how requests get smuggled), and writing the lines before a body.
+import time
+
+const P_HEAD = 0                     # the lines before a body
+const P_BODY = 1                     # `left` bytes of it
+const P_SIZE = 2                     # a chunk's size
+const P_CHUNK = 3
+const P_AFTER = 4                    # the line's end after a chunk
+const P_TRAILER = 5
+const P_REST = 6                     # all until the connection ends
+const P_HELD = 7                     # the message is over; the next waits until this one is answered
+const P_BAD = 8
+
+const HEAD_MOST = 16384              # bytes of header lines, as in Node
+
+const H_KEEP = 1                     # ON_HEAD's flags: the connection may be used again
+const H_UPGRADE = 2
+const H_BODY = 4                     # there may be one
+const H_CONTINUE = 8                 # it waits for "100 Continue"
+const H_OLD = 16                     # HTTP/1.0
+const H_OVER = 32                    # a request that ends with its header lines: no ON_OVER follows
+
+struct Parser:
+    kind: int                        # 0: not HTTP, 1: requests, 2: responses
+    state: int
+    buf: str
+    at: int                          # what is before it is done with
+    seen: int                        # and searched for the end of the header lines up to here
+    left: int
+    bare: int                        # the next response has no body, whatever it says: 1 for HEAD, 2 for CONNECT
+    most: int
+    paused: bool                     # JavaScript doesn't want more of the body now
+    asked: bool                      # the reading task has been told to go on
+    since: int                       # when header lines began to come that aren't complete yet, or 0 (milliseconds)
+
+struct Head:
+    a, b: str                        # method and target; or status and reason
+    flags: int
+    length: int                      # -1: not said
+    chunked: bool
+    why: str                         # what is wrong with it
+
+fn new_parser(kind: int) Parser:
+    return Parser(kind, P_HEAD, "", 0, 0, 0, 0, HEAD_MOST, false, false, 0)
+
+fn is_token(s: str, a: int, b: int) bool:
+    for i in a..b:
+        c = s.byte(i)
+        if not (c >= 97 and c <= 122 or c >= 65 and c <= 90 or c >= 48 and c <= 57 or c == 45 or c == 95 or c == 33 or c >= 35 and c <= 39 or c == 42 or c == 43 or c == 46 or c == 94 or c == 96 or c == 124 or c == 126):
+            return false
+    return b > a
+
+# Is this part of s the word (which is in lower case)?
+fn same_word(s: str, a: int, b: int, w: str) bool:
+    if b - a != len(w):
+        return false
+    for i in 0..len(w):
+        c = s.byte(a + i)
+        if (c + 32 if c >= 65 and c <= 90 else c) != w.byte(i):
+            return false
+    return true
+
+fn has_token(s: str, a: int, b: int, w: str) bool:       # one of a list with commas
+    i = a
+    while i < b:
+        j = i
+        while j < b and s.byte(j) != 44:
+            j += 1
+        x = i
+        y = j
+        while x < y and (s.byte(x) == 32 or s.byte(x) == 9):
+            x += 1
+        while y > x and (s.byte(y - 1) == 32 or s.byte(y - 1) == 9):
+            y -= 1
+        if same_word(s, x, y, w):
+            return true
+        i = j + 1
+    return false
+
+fn cr_at(s: str, from_: int, end: int) int:
+    i = from_
+    while i < end and s.byte(i) != 13:
+        i += 1
+    return i
+
+# The header line at i: where its name ends, its value begins and ends, and the line does.
+fn next_line(s: str, i: int, end: int) (int, int, int, int):
+    e = cr_at(s, i, end)
+    c = i
+    while c < e and s.byte(c) != 58:
+        c += 1
+    x = c + 1
+    y = e
+    while x < y and (s.byte(x) == 32 or s.byte(x) == 9):
+        x += 1
+    while y > x and (s.byte(y - 1) == 32 or s.byte(y - 1) == 9):
+        y -= 1
+    return c, x, max(x, y), e
+
+fn read_head(s: str, from_: int, end: int, requests: bool, bare: int) Head:
+    h = Head("", "", 0, -1, false, "")
+    e = cr_at(s, from_, end)
+    v = 0                                        # where "HTTP/1.x" is
+    if requests:
+        i = from_
+        while i < e and s.byte(i) != 32:
+            i += 1
+        j = i + 1
+        while j < e and s.byte(j) != 32:
+            j += 1
+        h.a = s[from_..i]
+        if not METHODS.contains(" " + h.a + " "):
+            h.why = "HPE_INVALID_METHOD"
+            return h
+        if j + 9 != e or j == i + 1:
+            h.why = "HPE_INVALID_CONSTANT"
+            return h
+        h.b = s[i + 1..j]
+        for k in i + 1..j:
+            if s.byte(k) < 33 or s.byte(k) == 127:
+                h.why = "HPE_INVALID_URL"
+                return h
+        v = j + 1
+    else:
+        v = from_
+        if e - v < 12 or s.byte(v + 8) != 32 or e - v > 12 and s.byte(v + 12) != 32:
+            h.why = "HPE_INVALID_CONSTANT Expected HTTP/, RTSP/ or ICE/"
+            return h
+        h.a = s[v + 9..v + 12]
+        h.b = s[min(v + 13, e)..e]
+        if h.a.to_int(0) < 100:
+            h.why = "HPE_INVALID_STATUS"
+            return h
+    if s[v..v + 7] != "HTTP/1." or s.byte(v + 7) != 48 and s.byte(v + 7) != 49:
+        h.why = "HPE_INVALID_VERSION" if s[v..v + 5] == "HTTP/" else "HPE_INVALID_CONSTANT" if requests else "HPE_INVALID_CONSTANT Expected HTTP/, RTSP/ or ICE/"
+        return h
+    old = s.byte(v + 7) == 48
+    keep = not old
+    upgrade = false
+    asked = false
+    coded = false
+    hosts = 0
+    i = e + 2
+    while i < end:
+        c, x, y, z = next_line(s, i, end)
+        if z + 1 < len(s) and s.byte(z + 1) != 10:
+            h.why = "HPE_LF_EXPECTED"
+            return h
+        if not is_token(s, i, c) or c >= z:
+            h.why = "HPE_INVALID_HEADER_TOKEN"
+            return h
+        for k in x..y:
+            b = s.byte(k)
+            if b < 32 and b != 9 or b == 127:
+                h.why = "HPE_INVALID_HEADER_TOKEN"
+                return h
+        match c - i:
+            4:
+                if same_word(s, i, c, "host"):
+                    hosts += 1
+            6:
+                if same_word(s, i, c, "expect") and same_word(s, x, y, "100-continue"):
+                    h.flags = h.flags | H_CONTINUE
+            7:
+                if same_word(s, i, c, "upgrade"):
+                    asked = true
+            10:
+                if same_word(s, i, c, "connection"):
+                    if has_token(s, x, y, "close"):
+                        keep = false
+                    elif has_token(s, x, y, "keep-alive"):
+                        keep = true
+                    if has_token(s, x, y, "upgrade"):
+                        upgrade = true
+            14:
+                if same_word(s, i, c, "content-length"):
+                    if h.length >= 0 or x == y or y - x > 15:
+                        h.why = "HPE_UNEXPECTED_CONTENT_LENGTH Duplicate Content-Length" if h.length >= 0 else "HPE_INVALID_CONTENT_LENGTH"
+                        return h
+                    n = 0
+                    for k in x..y:
+                        if s.byte(k) < 48 or s.byte(k) > 57:
+                            h.why = "HPE_INVALID_CONTENT_LENGTH"
+                            return h
+                        n = n * 10 + s.byte(k) - 48
+                    h.length = n
+            17:
+                if same_word(s, i, c, "transfer-encoding"):
+                    coded = true
+                    k = y                        # chunked must be the last of them
+                    while k > x and s.byte(k - 1) != 44 and s.byte(k - 1) != 32:
+                        k -= 1
+                    h.chunked = same_word(s, k, y, "chunked")
+            _:
+                pass
+        i = z + 2
+    if coded and h.length >= 0:
+        h.why = "HPE_UNEXPECTED_CONTENT_LENGTH"
+    elif coded and requests and not h.chunked:
+        h.why = "HPE_INVALID_TRANSFER_ENCODING"
+    elif requests and not old and hosts != 1:
+        h.why = "host"
+    if requests:
+        if h.length > 0 or h.chunked:
+            h.flags = h.flags | H_BODY
+        if upgrade and asked or h.a == "CONNECT":
+            h.flags = h.flags | H_UPGRADE
+    else:
+        code = h.a.to_int(0)
+        if code == 101 and upgrade and asked or bare == 2 and code >= 200:
+            h.flags = h.flags | H_UPGRADE
+        elif bare != 1 and code >= 200 and code != 204 and code != 304:
+            h.flags = h.flags | H_BODY
+            if not h.chunked and h.length < 0:
+                keep = false                     # (it lasts until the connection ends)
+    if keep:
+        h.flags = h.flags | H_KEEP
+    if old:
+        h.flags = h.flags | H_OLD
+    return h
+
+const METHODS = " GET POST PUT DELETE HEAD OPTIONS PATCH CONNECT TRACE ACL BIND CHECKOUT COPY LINK LOCK M-SEARCH MERGE MKACTIVITY MKCALENDAR MKCOL MOVE NOTIFY PROPFIND PROPPATCH PURGE QUERY REBIND REPORT SEARCH SOURCE SUBSCRIBE UNBIND UNLINK UNLOCK UNSUBSCRIBE "
+
+fn head_end(s: str, from_: int) int:             # where the empty line begins that ends the header lines, or -1
+    return s.find_from("\r\n\r\n", from_)
+
+# Goes on reading what socket `id` has got, and tells JavaScript what it finds. Each call into JavaScript may
+# close the socket or take the connection over.
+fn pump(vm: mut Vm, id: int):
+    while id in vm.loop.socks:
+        n = len(vm.loop.socks[id].p.buf)
+        at = vm.loop.socks[id].p.at
+        st = vm.loop.socks[id].p.state
+        if at >= n and n > 0:
+            vm.loop.socks[id].p.buf = ""
+            vm.loop.socks[id].p.at = 0
+            vm.loop.socks[id].p.seen = 0
+            return
+        if n == 0 or vm.loop.socks[id].p.kind == 0 or vm.loop.socks[id].p.paused:
+            return
+        match st:
+            P_HEAD:
+                if not pump_head(&vm, id, at):
+                    return
+            P_BODY | P_CHUNK | P_REST:
+                k = n - at if st == P_REST else min(vm.loop.socks[id].p.left, n - at)
+                piece = vm.loop.socks[id].p.buf if at == 0 and k == n else vm.loop.socks[id].p.buf[at..at + k]
+                b = buffer_of(&vm, piece)
+                vm.loop.socks[id].p.at = at + k
+                vm.loop.socks[id].p.left -= k
+                if st != P_REST and vm.loop.socks[id].p.left == 0:
+                    vm.loop.socks[id].p.state = P_AFTER if st == P_CHUNK else P_HELD
+                turn(&vm, ON_BODY, [small(id), b])
+                if id in vm.loop.socks and vm.loop.socks[id].p.state == P_HELD and st == P_BODY:
+                    message_over(&vm, id, UNDEF)
+            P_SIZE:
+                e = vm.loop.socks[id].p.buf.find_from("\r\n", at)
+                if e < 0:
+                    if n - at > HEAD_MOST:
+                        bad(&vm, id, "HPE_CHUNK_EXTENSIONS_OVERFLOW")
+                    return
+                size = 0
+                i = at
+                while i < e and hex_digit(vm.loop.socks[id].p.buf.byte(i)) >= 0:
+                    size = size * 16 + hex_digit(vm.loop.socks[id].p.buf.byte(i))
+                    i += 1
+                c = vm.loop.socks[id].p.buf.byte(i)
+                if i == at or i - at > 12 or i < e and c != 59 and c != 32 and c != 9:
+                    bad(&vm, id, "HPE_INVALID_CHUNK_SIZE")
+                    return
+                vm.loop.socks[id].p.at = e + 2
+                vm.loop.socks[id].p.left = size
+                vm.loop.socks[id].p.state = P_CHUNK if size > 0 else P_TRAILER
+            P_AFTER:
+                if n - at < 2:
+                    return
+                if vm.loop.socks[id].p.buf[at..at + 2] != "\r\n":
+                    bad(&vm, id, "HPE_STRICT")
+                    return
+                vm.loop.socks[id].p.at = at + 2
+                vm.loop.socks[id].p.state = P_SIZE
+            P_TRAILER:
+                if n - at < 2:
+                    return
+                t = UNDEF
+                e = at
+                if vm.loop.socks[id].p.buf[at..at + 2] != "\r\n":
+                    e = head_end(vm.loop.socks[id].p.buf, at)
+                    if e < 0:
+                        if n - at > HEAD_MOST:
+                            bad(&vm, id, "HPE_HEADER_OVERFLOW")
+                        return
+                    lines = vm.loop.socks[id].p.buf[at..e + 2]
+                    t = latin(&vm, lines)
+                    e += 2
+                vm.loop.socks[id].p.at = e + 2
+                vm.loop.socks[id].p.state = P_HELD
+                message_over(&vm, id, t)
+            P_HELD:                              # bytes after a response that nobody asked for
+                bad(&vm, id, "HPE_CLOSED_CONNECTION")
+                return
+            _:
+                return
+
+fn message_over(vm: mut Vm, id: int, trailers: int):
+    turn(&vm, ON_OVER, [small(id), trailers])
+    next_request(&vm, id)
+
+# Requests are read on while earlier ones are being answered; a response only when the next request was sent (S_GO).
+fn next_request(vm: mut Vm, id: int):
+    if id in vm.loop.socks and vm.loop.socks[id].p.kind == 1 and vm.loop.socks[id].p.state == P_HELD:
+        vm.loop.socks[id].p.state = P_HEAD
+
+fn bad(vm: mut Vm, id: int, why: str):
+    vm.loop.socks[id].p.state = P_BAD
+    s = str_v(&vm, why)
+    all = vm.loop.socks[id].p.buf
+    p = latin(&vm, all)
+    vm.loop.socks[id].p.buf = ""
+    vm.loop.socks[id].p.at = 0
+    vm.loop.socks[id].p.since = 0
+    turn(&vm, ON_BAD, [small(id), s, p])
+
+fn pump_head(vm: mut Vm, id: int, at0: int) bool:        # false: nothing more to do now
+    requests = vm.loop.socks[id].p.kind == 1
+    at = at0
+    n = len(vm.loop.socks[id].p.buf)
+    while at < n and (vm.loop.socks[id].p.buf.byte(at) == 13 or vm.loop.socks[id].p.buf.byte(at) == 10):
+        at += 1                                  # (empty lines before a message are let pass)
+    if at == n:
+        vm.loop.socks[id].p.at = n
+        return true
+    e = head_end(vm.loop.socks[id].p.buf, max(at, vm.loop.socks[id].p.seen))
+    if e < 0 and n - at <= vm.loop.socks[id].p.most:
+        vm.loop.socks[id].p.at = at
+        if vm.loop.socks[id].p.since == 0:
+            vm.loop.socks[id].p.since = time.now_ms()
+        for i in max(at + 1, vm.loop.socks[id].p.seen)..n:
+            if vm.loop.socks[id].p.buf.byte(i) == 10 and vm.loop.socks[id].p.buf.byte(i - 1) != 13:
+                bad(&vm, id, "HPE_CR_EXPECTED")
+                return false
+        vm.loop.socks[id].p.seen = max(at, n - 3)
+        c = vm.loop.socks[id].p.buf.byte(at)     # (nonsense is refused without waiting for its end)
+        if requests and (c < 65 or c > 90) or not requests and c != 72:
+            bad(&vm, id, "HPE_INVALID_METHOD" if requests else "HPE_INVALID_CONSTANT Expected HTTP/, RTSP/ or ICE/")
+            return false
+        return false
+    if e < 0 or e - at > vm.loop.socks[id].p.most:
+        bad(&vm, id, "HPE_HEADER_OVERFLOW")
+        return false
+    h = read_head(vm.loop.socks[id].p.buf, at, e, requests, vm.loop.socks[id].p.bare)
+    if h.why != "" and h.why != "host":
+        bad(&vm, id, h.why)
+        return false
+    code = 0 if requests else h.a.to_int(0)
+    early = not requests and code < 200 and code != 101
+    vm.loop.socks[id].p.at = e + 4
+    vm.loop.socks[id].p.seen = 0
+    vm.loop.socks[id].p.since = 0
+    vm.loop.socks[id].p.left = max(h.length, 0)
+    vm.loop.socks[id].p.state = P_HEAD if early else P_HELD if h.flags & H_BODY == 0 or h.length == 0 and not h.chunked else P_SIZE if h.chunked else P_BODY if h.length > 0 else P_REST
+    over = vm.loop.socks[id].p.state == P_HELD
+    lines = min(cr_at(vm.loop.socks[id].p.buf, at, e) + 2, e + 2)
+    rest = vm.loop.socks[id].p.buf[lines..e + 2]
+    raw = latin(&vm, rest)
+    m = latin(&vm, h.a)
+    u = latin(&vm, h.b)
+    hs = headers_of(&vm, raw)
+    v = turn(&vm, ON_HEAD, [small(id), m if requests else small(code), u, hs, raw, small(h.flags | (H_OVER if over and requests else 0))])
+    if not (id in vm.loop.socks):
+        return false
+    if v == TRUE and (h.flags & H_UPGRADE != 0):         # taken over: what follows is no longer HTTP
+        return false
+    if over and requests:
+        next_request(&vm, id)
+    elif over:
+        message_over(&vm, id, UNDEF)
+    return true
+
+# ---------------------------------------------------------------- header lines and JavaScript
+
+fn latin(vm: mut Vm, s: str) int:                # a byte is a character
+    n = len(s)
+    if n == 0:
+        return vm.one[256]
+    off = vm.ctop
+    for i in 0..n:
+        vm.chars[off + i] = byte(s.byte(i))
+    vm.ctop += n
+    return str_cell(&vm, S_ONE, n, off)
+
+# Which of several lines with one name counts: the first (1), all, joined by "; " (2), all in an array (3), or
+# joined by ", " (0).
+fn repeats(name: str) int:
+    match name:
+        "age" | "authorization" | "content-length" | "content-type" | "etag" | "expires" | "from" | "host" | "if-modified-since" | "if-unmodified-since" | "last-modified" | "location" | "max-forwards" | "proxy-authorization" | "referer" | "retry-after" | "server" | "user-agent":
+            return 1
+        "cookie":
+            return 2
+        "set-cookie":
+            return 3
+        _:
+            return 0
+
+fn headers_of(vm: mut Vm, raw: int) int:         # req.headers, from the lines as one string
+    p = flat(&vm, raw)
+    off = vm.heap[p + 2]
+    end = off + vm.heap[p + 1]
+    o = new_object(&vm)
+    i = off
+    while i < end:
+        e = i
+        while vm.chars[e] != 13:
+            e += 1
+        c = i
+        while vm.chars[c] != 58:
+            c += 1
+        low = vm.ctop
+        for k in i..c:
+            x = int(vm.chars[k])
+            vm.chars[low + k - i] = byte(x + 32 if x >= 65 and x <= 90 else x)
+        vm.ctop += c - i
+        name = str_cell(&vm, S_ONE, c - i, low)
+        k = atom_of(&vm, name)
+        a = c + 1
+        b = e
+        while a < b and (vm.chars[a] == 32 or vm.chars[a] == 9):
+            a += 1
+        while b > a and (vm.chars[b - 1] == 32 or vm.chars[b - 1] == 9):
+            b -= 1
+        v = vm.one[256] if a == b else str_cell(&vm, S_ONE, b - a, a)
+        if vm.chars[low..low + c - i].to_str() == "__proto__":
+            i = e + 2
+            continue
+        yes, was, at = own(&vm, o, k)
+        many = 0
+        if yes or c - i == 10:
+            many = repeats(vm.chars[low..low + c - i].to_str())
+        if not yes:
+            define_item(&vm, o, k, array_v(&vm, [v]) if many == 3 else v, A_ALL)
+        elif many == 3:
+            array_push(&vm, was, v)
+        elif many != 1:
+            sep = str_v(&vm, "; " if many == 2 else ", ")
+            j = concat(&vm, was, sep)
+            j = concat(&vm, j, v)
+            set(&vm, o, k, j)
+        i = e + 2
+    return o
+
+fn raw_lines(vm: mut Vm, raw: int) int:          # req.rawHeaders: [name, value, name, value...]
+    p = flat(&vm, raw)
+    off = vm.heap[p + 2]
+    n = vm.heap[p + 1]
+    s = vm.chars[off..off + n].to_str()
+    out: [int] = []
+    i = 0
+    while i < n:
+        c, x, y, z = next_line(s, i, n)
+        out.push(sub_str(&vm, raw, i, c))
+        out.push(sub_str(&vm, raw, x, y))
+        i = z + 2
+    return array_v(&vm, out)
+
+fn date_line(vm: mut Vm) str:                    # the Date header, made once a second
+    now = time.now_ms() / 1000
+    if now != vm.loop.date_at:
+        vm.loop.date_at = now
+        vm.loop.date = "Date: " + time.format(float(now), "%a, %d %b %Y %H:%M:%S GMT") + "\r\n"
+    return vm.loop.date
+
+# A header's name or value as the bytes to send; false and an error when it holds what could end the line.
+fn put_field(vm: mut Vm, out: mut str, v: int, name: bool) bool:
+    x = v
+    if not is_str(x):
+        x = to_str(&vm, v)
+        if vm.throwing:
+            return false
+    p = flat(&vm, x)
+    off = vm.heap[p + 2]
+    n = vm.heap[p + 1]
+    one = vm.heap[p] == S_ONE
+    for i in 0..n:
+        c = unit(vm, p, i)
+        if c > 255:
+            return bad_field(&vm, x, name)
+        if c < 32 and c != 9 or c == 127 or name and (c <= 32 or c == 58 or c > 127):
+            return bad_field(&vm, x, name)
+    if name and n == 0:
+        return bad_field(&vm, x, name)
+    if one:
+        out += vm.chars[off..off + n].to_str()
+    else:                                            # (kept two bytes each, as a piece of a text with wider ones is)
+        for i in 0..n:
+            out += chr(unit(vm, p, i))
+    return true
+
+fn bad_field(vm: mut Vm, v: int, name: bool) bool:
+    s = to_text(&vm, v)
+    if name:
+        type_error(&vm, f"Header name must be a valid HTTP token [\"{s}\"]")
+    else:
+        type_error(&vm, "Invalid character in header content")
+    k = atom(&vm, "code")
+    c = str_v(&vm, "ERR_INVALID_HTTP_TOKEN" if name else "ERR_INVALID_CHAR")
+    e = vm.error
+    define_item(&vm, e, k, c, A_ALL)
+    return false
+
+# Can this be sent as a header? 0: yes, 1: the name can't, 2: the value can't.
+fn check_field(vm: mut Vm, name: int, v: int) int:
+    if not is_str(name):
+        return 1
+    p = flat(&vm, name)
+    n = vm.heap[p + 1]
+    if vm.heap[p] == S_ONE:
+        if not is_token(vm.chars[vm.heap[p + 2]..vm.heap[p + 2] + n].to_str(), 0, n):
+            return 1
+    else:
+        s = ""
+        for i in 0..n:
+            c = unit(vm, p, i)
+            if c > 127:
+                return 1
+            s += chr(c)
+        if not is_token(s, 0, n):
+            return 1
+    if not is_str(v):
+        return 0
+    q = flat(&vm, v)
+    for i in 0..vm.heap[q + 1]:
+        c = unit(vm, q, i)
+        if c < 32 and c != 9 or c == 127 or c > 255:
+            return 2
+    return 0
+
+# The first line, then the lines of [name, value, ...] (a value may be a list: a line each), then `more` as it is.
+fn head_text(vm: mut Vm, first: str, list: int, date: bool, more: str) str:
+    out = first
+    out.reserve(256)
+    xs = items_of(vm, list)
+    i = 0
+    while i + 1 < len(xs):
+        vals = [xs[i + 1]]
+        if is_obj(vals[0]) and class_of(vm, vals[0]) == C_ARRAY:
+            vals = items_of(vm, vals[0])
+        for v in vals:
+            if not put_field(&vm, &out, xs[i], true):
+                return ""
+            out += ": "
+            if not put_field(&vm, &out, v, false):
+                return ""
+            out += "\r\n"
+        i += 2
+    if date:
+        out += date_line(&vm)
+    return out + more + "\r\n"

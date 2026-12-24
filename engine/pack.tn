@@ -1,0 +1,524 @@
+# Structured clones: a value written as bytes, and made again from them, here or in another thread's engine. What is
+# plain is written and read here; the few kinds that JavaScript made (dates, views of buffers, ports...) through one
+# function of clone.js, `help(what, ...)`, which also throws the DataCloneErrors.
+import binary
+
+struct Packed:                       # on its way; whoever takes it out of the way unread calls drop_packed
+    s: str
+    blocks: [int]                    # shared memory in it, held once for each time it is there
+    ports: [int]                     # ports that move with it
+
+const PK_REF = 0                     # what follows, each a byte
+const PK_UNDEF = 1
+const PK_NULL = 2
+const PK_TRUE = 3
+const PK_FALSE = 4
+const PK_INT = 5
+const PK_NUM = 6
+const PK_ONE = 7                     # text, a byte a unit
+const PK_TWO = 8
+const PK_BIG = 9
+const PK_OBJECT = 10
+const PK_ARRAY = 11
+const PK_HOLE = 12
+const PK_MAP = 13
+const PK_SET = 14
+const PK_BOX = 15
+const PK_DATE = 16
+const PK_REGEXP = 17
+const PK_ERROR = 18
+const PK_BUFFER = 19
+const PK_SHARED = 20
+const PK_VIEW = 21                   # kind, first byte, elements; then the buffer
+const PK_BYTES = 22                  # a view of all of a buffer nobody has asked for: kind, bytes
+const PK_PORT = 23
+const PK_DOM = 24                    # a DOMException
+
+const HP_CANT = 0                    # what help is asked: to throw because this can't be cloned
+const HP_DATE = 1                    # a date's time
+const HP_OTHER = 2                   # what an object is that isn't plain: [kind, parts...], or undefined
+const HP_PORT = 10                   # to make: a port by its number
+const HP_NEW_DATE = 11
+const HP_REGEXP = 12
+const HP_ERROR = 13                  # name, message, stack, cause
+const HP_BUFFER = 14                 # an ArrayBuffer of these bytes
+const HP_SHARED = 15                 # address, size: a SharedArrayBuffer
+const HP_VIEW = 16                   # kind, buffer, first byte, elements
+const HP_BOX = 17
+const HP_DOM = 18
+
+const DEEP = 6000                    # objects inside one another
+
+struct Packing:
+    out: [byte]
+    seen: {int: int}                 # an object's address -> its number
+    keys: {int: int}                 # names written before
+    moved: {int: bool}               # buffers whose bytes go along instead of being copied
+    ports: {int: int}                # the transferred ports' objects -> their numbers
+    views: [int]                     # views of buffers that are moved
+    blocks: [int]
+    help: int
+
+fn put_n(out: mut [byte], n: int):               # 7 bits at a time
+    x = n
+    while x >>> 7 != 0:
+        out.push(byte(x & 127 | 128))
+        x = x >>> 7
+    out.push(byte(x))
+
+fn put_8(out: mut [byte], x: int):
+    for i in 0..8:
+        out.push(byte(x >> (i * 8)))
+
+fn put_bytes(vm: Vm, out: mut [byte], from_: int, n: int):
+    if n < 32:
+        for i in from_..from_ + n:
+            out.push(vm.chars[i])
+    else:
+        out.extend(vm.chars[from_..from_ + n])
+
+fn ask_help(vm: mut Vm, k: Packing, args: [int]) int:
+    return call_fn(&vm, k.help, UNDEF, args)
+
+# `value` as bytes. Nothing may be collected meanwhile: getters run scripts, and addresses are held here (vm.busy).
+fn to_packed(vm: mut Vm, value: int, buffers: [int], ports: [int], numbers: [int], help: int) Packed:
+    k = Packing([], {}, {}, {}, {}, [], [], help)
+    for b in buffers:
+        k.moved[addr(b)] = true
+    for i in 0..len(ports):
+        k.ports[addr(ports[i])] = as_int(numbers[i])
+    vm.busy += 1
+    pack_value(&vm, &k, value, 0)
+    vm.busy -= 1
+    if vm.throwing:
+        for b in k.blocks:
+            js_share_drop(b)
+        return Packed("", [], [])
+    for b in buffers:                            # they are the other side's now
+        empty_bytes(&vm, addr(b))
+    for v in k.views:
+        empty_bytes(&vm, v)
+    p: [int] = []
+    for x in numbers:
+        p.push(as_int(x))
+    return Packed(k.out.to_str(), k.blocks, p)
+
+fn empty_bytes(vm: mut Vm, o: int):
+    put_raw(&vm, o + O_EXTRA, 0)
+    put_raw(&vm, o + O_DATA, 0)
+
+fn drop_packed(p: Packed):
+    for b in p.blocks:
+        js_share_drop(b)
+
+fn pack_text(vm: mut Vm, out: mut [byte], v: int):
+    p = flat(&vm, v)
+    n = vm.heap[p + 1]
+    two = vm.heap[p] == S_TWO
+    out.push(byte(PK_TWO if two else PK_ONE))
+    put_n(&out, n)
+    put_bytes(vm, &out, vm.heap[p + 2], n * 2 if two else n)
+
+fn pack_value(vm: mut Vm, k: mut Packing, v: int, deep: int):
+    match v >> 48:
+        G_INT:
+            k.out.push(byte(PK_INT))
+            x = as_int(v)
+            put_n(&k.out, (x << 1) ^ (x >> 63))
+            return
+        G_SPC:
+            k.out.push(byte(PK_NULL if v == NULL else PK_TRUE if v == TRUE else PK_FALSE if v == FALSE else PK_HOLE if v == HOLE else PK_UNDEF))
+            return
+        G_STR:
+            pack_text(&vm, &k.out, v)
+            return
+        G_BIG:
+            b = big_of(vm, v)
+            k.out.push(byte(PK_BIG))
+            k.out.push(byte(1 if b.neg else 0))
+            put_n(&k.out, len(b.d))
+            for d in b.d:
+                put_n(&k.out, d)
+            return
+        G_SYM:
+            ask_help(&vm, k, [small(HP_CANT), v])
+            return
+        G_OBJ:
+            pass
+        _:
+            k.out.push(byte(PK_NUM))
+            put_8(&k.out, v)
+            return
+    o = addr(v)
+    if o in k.seen:
+        k.out.push(byte(PK_REF))
+        put_n(&k.out, k.seen[o])
+        return
+    if deep > DEEP:
+        throw_error(&vm, "RangeError", "Maximum call stack size exceeded")
+        return
+    k.seen[o] = len(k.seen)
+    match vm.heap[o + O_META] & 0xFF:
+        C_OBJECT:
+            proto = proto_of(vm, o)
+            if proto != vm.p_object and proto != NULL:
+                parts = ask_help(&vm, k, [small(HP_OTHER), v])
+                if vm.throwing:
+                    return
+                if parts != UNDEF:
+                    pack_other(&vm, &k, v, items_of(vm, parts), deep)
+                    return
+            k.out.push(byte(PK_OBJECT))
+            pack_props(&vm, &k, v, deep, 0)
+        C_ARRAY:
+            k.out.push(byte(PK_ARRAY))
+            n = vm.heap[o + O_EXTRA]
+            put_n(&k.out, n)
+            i = 0
+            while i < n and not vm.throwing:
+                x = vm.heap[vm.heap[o + O_DATA] + i] if i < vm.heap[o + O_EXTRA] else HOLE       # (a getter may cut it)
+                pack_value(&vm, &k, x, deep + 1)
+                i += 1
+            if vm.heap[vm.heap[o] + H_COUNT] == 0:
+                put_n(&k.out, 0)
+            elif not vm.throwing:
+                pack_props(&vm, &k, v, deep, 1)
+        C_MAP | C_SET:
+            is_map = vm.heap[o + O_META] & 0xFF == C_MAP
+            t = vm.heap[o + O_DATA]
+            all: [int] = []                      # (as they are now)
+            for i in 0..vm.heap[t + 1]:
+                e = vm.heap[t + 4] + i * 4
+                if vm.heap[e] != HOLE:
+                    all.push(vm.heap[e])
+                    if is_map:
+                        all.push(vm.heap[e + 2])
+            k.out.push(byte(PK_MAP if is_map else PK_SET))
+            put_n(&k.out, len(all))
+            for x in all:
+                if vm.throwing:
+                    return
+                pack_value(&vm, &k, x, deep + 1)
+        C_BYTES:
+            pack_bytes(&vm, &k, v, deep)
+        C_BOX:
+            x = vm.heap[o + O_EXTRA]
+            if x >> 48 == G_SYM:
+                ask_help(&vm, k, [small(HP_CANT), v])
+                return
+            k.out.push(byte(PK_BOX))
+            pack_value(&vm, &k, x, deep + 1)
+        C_DATE:
+            x = ask_help(&vm, k, [small(HP_DATE), v])
+            k.out.push(byte(PK_DATE))
+            pack_value(&vm, &k, x, deep)
+        C_REGEXP:
+            k.out.push(byte(PK_REGEXP))
+            x = vm.heap[o + O_EXTRA]
+            pack_text(&vm, &k.out, x)
+            a = atom(&vm, "flags")
+            x = get(&vm, v, a)
+            pack_value(&vm, &k, x, deep)
+        C_ERROR:
+            parts = ask_help(&vm, k, [small(HP_OTHER), v])
+            if vm.throwing:
+                return
+            if parts != UNDEF:
+                pack_other(&vm, &k, v, items_of(vm, parts), deep)
+                return
+            k.out.push(byte(PK_ERROR))
+            for w in ["name", "message", "stack", "cause"]:
+                a = atom(&vm, w)
+                x = UNDEF
+                there = w == "name"
+                if not there:
+                    there = own(&vm, v, a).0
+                if there and not vm.throwing:
+                    x = get(&vm, v, a)
+                    if w != "cause" and not vm.throwing and x != UNDEF:
+                        x = to_str(&vm, x)
+                if vm.throwing:
+                    return
+                pack_value(&vm, &k, x if there else HOLE, deep + 1)
+        _:
+            ask_help(&vm, k, [small(HP_CANT), v])
+
+# An object's own enumerable properties: how many, then name and value of each. `skip` 1: not an array's elements.
+fn pack_props(vm: mut Vm, k: mut Packing, v: int, deep: int, skip: int):
+    o = addr(v)
+    n = plain_keys(vm, vm.heap[o])
+    if n >= 0:
+        names = keys_of(vm, o)
+        put_n(&k.out, n)
+        for i in 0..n:
+            pack_key(&vm, &k, names[i])
+            x = vm.heap[vm.heap[o + O_SLOTS] + i]
+            pack_value(&vm, &k, x, deep + 1)
+            if vm.throwing:
+                return
+        return
+    names = own_keys(&vm, v, false, false)
+    if skip > 0:
+        names = names.filter(fn(a) vm.atom_idx[a] < 0)
+    put_n(&k.out, len(names))
+    for a in names:
+        pack_key(&vm, &k, a)
+        x = get(&vm, v, a)
+        if vm.throwing:
+            return
+        pack_value(&vm, &k, x, deep + 1)
+        if vm.throwing:
+            return
+
+fn pack_key(vm: mut Vm, k: mut Packing, a: int):
+    if a in k.keys:
+        put_n(&k.out, k.keys[a])
+        return
+    k.keys[a] = len(k.keys) + 1
+    put_n(&k.out, 0)
+    x = vm.atom_val[a]
+    pack_text(&vm, &k.out, x)
+
+fn pack_bytes(vm: mut Vm, k: mut Packing, v: int, deep: int):
+    o = addr(v)
+    kind = elem_kind(vm, o)
+    d = vm.heap[o + O_DATA]
+    n = vm.heap[o + O_EXTRA]
+    if kind == E_BUFFER:
+        s = share_of(vm, d) if n > 0 else -1
+        if s >= 0:
+            js_share_hold(vm.share.ids[s])
+            k.blocks.push(vm.share.ids[s])
+            k.out.push(byte(PK_SHARED))
+            put_n(&k.out, vm.share.ids[s])
+            put_n(&k.out, n)
+            return
+        x = ask_help(&vm, k, [small(HP_OTHER), v])           # (a detached one can't be)
+        if vm.throwing:
+            return
+        k.out.push(byte(PK_BUFFER))
+        put_n(&k.out, n)
+        put_bytes(vm, &k.out, d, n)
+        return
+    a = atom(&vm, "%buf")
+    b = own(&vm, v, a).1
+    if b == UNDEF or b == HOLE:
+        k.out.push(byte(PK_BYTES))
+        k.out.push(byte(kind))
+        n = n * elem_size(kind)
+        put_n(&k.out, n)
+        put_bytes(vm, &k.out, d, n)
+        return
+    a = atom(&vm, "%off")
+    x = own(&vm, v, a).1
+    k.out.push(byte(PK_VIEW))
+    k.out.push(byte(kind))
+    put_n(&k.out, as_int(x) if x >> 48 == G_INT else 0)
+    put_n(&k.out, n)
+    if addr(b) in k.moved:
+        k.views.push(o)
+    pack_value(&vm, &k, b, deep + 1)
+
+fn pack_other(vm: mut Vm, k: mut Packing, v: int, parts: [int], deep: int):
+    kind = as_int(parts[0])
+    k.out.push(byte(kind))
+    if kind == PK_PORT:
+        if not (addr(v) in k.ports):
+            ask_help(&vm, k, [small(HP_CANT), UNDEF])
+            return
+        put_n(&k.out, k.ports[addr(v)])
+        return
+    if kind == PK_VIEW:                          # a DataView: its buffer, first byte, size
+        k.out.push(byte(E_BUFFER))
+        put_n(&k.out, as_int(parts[2]))
+        put_n(&k.out, as_int(parts[3]))
+        pack_value(&vm, &k, parts[1], deep + 1)
+        return
+    for x in parts[1..]:
+        if vm.throwing:
+            return
+        pack_value(&vm, &k, x, deep + 1)
+
+# ---------------------------------------------------------------- and back
+
+struct Unpacking:
+    at: int
+    made: [int]
+    keys: [int]
+    help: int
+
+# Makes the value. Shared memory in it becomes this engine's.
+fn from_packed(vm: mut Vm, s: str, help: int) int:
+    k = Unpacking(0, [], [], help)
+    vm.busy += 1
+    v = unpack_value(&vm, s, &k)
+    vm.busy -= 1
+    return v if not vm.throwing else UNDEF
+
+fn get_n(s: str, at: mut int) int:
+    x = 0
+    z = 0
+    while true:
+        c = s.byte(at)
+        at += 1
+        x |= (c & 127) << z
+        if c < 128:
+            return x
+        z += 7
+    return x
+
+fn unpack_text(vm: mut Vm, s: str, k: mut Unpacking, two: bool) int:
+    n = get_n(s, &k.at)
+    if n == 0:
+        return vm.one[256]
+    m = n * 2 if two else n
+    if not two and n == 1:
+        k.at += 1
+        return vm.one[s.byte(k.at - 1)]
+    if two and vm.ctop & 1 == 1:
+        vm.ctop += 1
+    off = vm.ctop
+    vm.ctop += m
+    js_copy_from(&vm.chars, off, s, k.at, m)
+    k.at += m
+    return str_cell(&vm, S_TWO if two else S_ONE, n, off)
+
+fn unpack_props(vm: mut Vm, s: str, k: mut Unpacking, o: int):
+    n = get_n(s, &k.at)
+    for i in 0..n:
+        a = 0
+        z = get_n(s, &k.at)
+        if z > 0:
+            a = k.keys[z - 1]
+        else:
+            two = s.byte(k.at) == PK_TWO
+            k.at += 1
+            t = unpack_text(&vm, s, &k, two)
+            a = atom_of(&vm, t)
+            k.keys.push(a)
+        v = unpack_value(&vm, s, &k)
+        if vm.throwing:
+            return
+        define_item(&vm, o, a, v, A_ALL)
+
+fn helped(vm: mut Vm, k: mut Unpacking, args: [int]) int:      # by clone.js; it gets the next number
+    v = call_fn(&vm, k.help, UNDEF, args)
+    k.made.push(v)
+    return v
+
+fn unpack_value(vm: mut Vm, s: str, k: mut Unpacking) int:
+    kind = s.byte(k.at)
+    k.at += 1
+    match kind:
+        PK_REF:
+            return k.made[get_n(s, &k.at)]
+        PK_UNDEF:
+            return UNDEF
+        PK_NULL:
+            return NULL
+        PK_TRUE:
+            return TRUE
+        PK_FALSE:
+            return FALSE
+        PK_HOLE:
+            return HOLE
+        PK_INT:
+            x = get_n(s, &k.at)
+            return small((x >>> 1) ^ -(x & 1))
+        PK_NUM:
+            k.at += 8
+            return binary.u64le(s, k.at - 8)
+        PK_ONE | PK_TWO:
+            return unpack_text(&vm, s, &k, kind == PK_TWO)
+        PK_BIG:
+            b = Big(s.byte(k.at) == 1, [])
+            k.at += 1
+            n = get_n(s, &k.at)
+            for i in 0..n:
+                b.d.push(get_n(s, &k.at))
+            return big_v(&vm, b)
+        PK_OBJECT:
+            o = new_object(&vm)
+            k.made.push(o)
+            unpack_props(&vm, s, &k, o)
+            return o
+        PK_ARRAY:
+            n = get_n(s, &k.at)
+            o = new_array(&vm, n)
+            k.made.push(o)
+            for i in 0..n:                       # (its length counts only what is there: nothing looks further)
+                v = unpack_value(&vm, s, &k)
+                if vm.throwing:
+                    return UNDEF
+                put(&vm, vm.heap[addr(o) + O_DATA] + i, v)
+                put_raw(&vm, addr(o) + O_EXTRA, i + 1)
+            unpack_props(&vm, s, &k, o)
+            return o
+        PK_MAP | PK_SET:
+            p = vm.p_map if kind == PK_MAP else vm.p_set
+            o = new_map(&vm, p, C_MAP if kind == PK_MAP else C_SET)
+            k.made.push(o)
+            n = get_n(s, &k.at)
+            i = 0
+            while i < n:
+                x = unpack_value(&vm, s, &k)
+                y = unpack_value(&vm, s, &k) if kind == PK_MAP and not vm.throwing else x
+                if vm.throwing:
+                    return UNDEF
+                t = vm.heap[addr(o) + O_DATA]
+                map_put(&vm, t, x, y)
+                i += 2 if kind == PK_MAP else 1
+            return o
+        PK_BUFFER | PK_BYTES:
+            view = -1
+            place = len(k.made)
+            if kind == PK_BYTES:
+                view = s.byte(k.at)
+                k.at += 1
+            n = get_n(s, &k.at)
+            b = new_bytes(&vm, n)
+            js_copy_from(&vm.chars, vm.heap[addr(b) + O_DATA], s, k.at, n)
+            k.at += n
+            if view == E_U8:
+                k.made.push(b)
+                return b
+            v = helped(&vm, &k, [small(HP_BUFFER), b])
+            if view >= 0 and not vm.throwing:
+                v = call_fn(&vm, k.help, UNDEF, [small(HP_VIEW), small(view), v, small(0), int_v(n / elem_size(view))])
+                k.made[place] = v
+            return v
+        PK_SHARED:
+            id = get_n(s, &k.at)
+            n = get_n(s, &k.at)
+            d = map_share(&vm, id)
+            if d < 0:
+                js_share_drop(id)
+                throw_error(&vm, "RangeError", "Array buffer allocation failed")
+                return UNDEF
+            return helped(&vm, &k, [small(HP_SHARED), int_v(d), int_v(n)])
+        PK_VIEW:
+            place = len(k.made)
+            k.made.push(UNDEF)
+            view = s.byte(k.at)
+            k.at += 1
+            off = get_n(s, &k.at)
+            n = get_n(s, &k.at)
+            b = unpack_value(&vm, s, &k)
+            v = call_fn(&vm, k.help, UNDEF, [small(HP_VIEW), small(view), b, int_v(off), int_v(n)]) if not vm.throwing else UNDEF
+            k.made[place] = v
+            return v
+        PK_PORT:
+            id = get_n(s, &k.at)
+            return helped(&vm, &k, [small(HP_PORT), int_v(id)])
+        _:
+            place = len(k.made)
+            k.made.push(UNDEF)
+            args = [small(HP_NEW_DATE if kind == PK_DATE else HP_REGEXP if kind == PK_REGEXP else HP_BOX if kind == PK_BOX else HP_DOM if kind == PK_DOM else HP_ERROR)]
+            for i in 0..1 if kind == PK_DATE or kind == PK_BOX else 2 if kind == PK_REGEXP else 4:
+                x = unpack_value(&vm, s, &k)
+                if vm.throwing:
+                    return UNDEF
+                args.push(x if x != HOLE else UNDEF)
+            v = call_fn(&vm, k.help, UNDEF, args)
+            k.made[place] = v
+            return v

@@ -1,0 +1,2 @@
+const http = require('http'); const s = http.createServer((q, r) => { const w = "script-src 'self'; x \u4e2d"; for (const v of [w.slice(0, 17), w.replace('\u4e2d', ''), Buffer.from("abc", 'utf16le').toString('utf16le')]) try { r.setHeader('X-A', v); r.setHeader(('X-B\u4e2d').slice(0, 3), 'n'); console.log('ok'); } catch (e) { console.log(e.message); } r.end('b'); });
+s.listen(0, () => http.get({ port: s.address().port }, (r) => { console.log(r.headers['x-a'], r.headers['x-b']); r.resume(); s.close(); }));

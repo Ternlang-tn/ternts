@@ -1,0 +1,426 @@
+# A program's event loop. One engine runs in one task: it takes what its sockets have (sock.tn) and what others post to
+# its inbox: tasks that wait (handshakes, connecting) and pool threads (files, name lookups), between two callbacks.
+#
+# The JavaScript half is loop.js. Tern asks it for a turn (ON_... below): the callbacks of one phase, one at a
+# time, so that nextTick callbacks and promises run between them, as in Node. While the engine waits
+# nothing runs, so a server nobody talks to costs no CPU.
+import fs
+import net
+import os
+import task
+import time
+
+const E_DATA = 0                     # a socket has read s
+const E_END = 1                      # the other side is done
+const E_FAIL = 2                     # reading failed: s is the reason
+const E_WROTE = 3                    # n bytes that were waiting are written; s: why not
+const E_OPEN = 4                     # connect: n is the socket
+const E_REFUSED = 5                  # connect or a TLS handshake failed: s
+const E_READY = 14                   # there is something to read
+const E_SECURE = 7                   # a TLS handshake is done
+const E_DONE = 8                     # a job is: n and the text s
+const E_BYTES = 9                    # the same, s being bytes
+const E_SIGNAL = 10                  # number id came
+const E_ADDON = 15                   # an add-on's thread left something for this one
+const E_CALL = 11                    # posted by an addon (`post`): JavaScript's $.called(id, n, s)
+
+struct Event:
+    kind: int
+    id: int
+    n: int
+    s: str
+
+struct Inbox:                        # how others reach an engine's loop: they take a copy along
+    q: chan[Event]
+    bell: int                        # its poller (poller.h), on which it sleeps
+
+struct Boxes:
+    of: {int: Inbox}                 # by their bell: that is what an engine keeps, being plain data (snap.tn)
+
+const BOXES: shared[Boxes] = task.shared(Boxes({}))
+
+fn new_inbox() int:
+    bell = js_poll_new()
+    add_box(bell, Inbox(task.channel(0), bell))
+    return bell
+
+fn add_box(bell: int, x: Inbox):
+    fn add(b: mut Boxes):
+        b.of[bell] = x
+    BOXES.update(add)
+
+fn inbox(vm: Vm) Inbox:
+    bell = vm.loop.bell
+    return BOXES.update(fn(b) b.of[bell])
+
+fn close_inbox(bell: int):           # when an engine ends but not the process; telling it something afterwards does no harm
+    BOXES.update(fn(b) b.of.remove(bell))
+    js_poll_close(bell)
+
+fn tell(to: Inbox, e: Event):        # from any thread
+    to.q.send(e)
+    js_poll_ring(to.bell)
+
+struct Loop:
+    bell: int                        # its inbox, and its poller; 0 before it runs a program
+    again: [int]                     # sockets to be read without waiting for news of them
+    going: [int]                     # HTTP connections that may go on with what they have already read
+    on: bool                         # this engine runs a program, not plugins
+    keep: int                        # where in vm.keep the K_ things begin
+    code_dir: str                    # where packages' prepared code is to be kept (code.tn), until that is done
+    ids: int
+    socks: {int: Sock}
+    stops: {int: int}                # those that are listeners
+    leaving: {int: int}              # sockets to close once the task that waits on them is done
+    watching: bool                   # a task waits for signals
+    addons: bool                     # a task waits for add-ons' threads
+    carries: bool                    # somebody uses AsyncLocalStorage, so promises' callbacks get $.ctx back
+    idle: bool                       # nothing has run since memory was last tidied
+    worker: int                      # this worker's number (threads.tn); 0: the main thread
+    code: int                        # and what it ended with
+    rested, crested: int             # what was in use then
+    cmajor: int                      # when so many bytes of texts and buffers are old, all is collected
+    cpeak: int                       # how far the texts were in use, since that memory was last given back
+    date: str                        # the Date header, and the second it is for
+    date_at: int
+    unpackers: {int: Unpacker}       # zlib's streams (unpack.tn)
+
+const K_TURN = 0                     # what vm.keep holds for a program, from loop.keep on
+const K_LOST = 1
+const K_BUFFER = 2
+
+const ON_TIMER = 1
+const ON_WAIT = 2
+const ON_IMMEDIATE = 3
+const ON_CLOSING = 4
+const ON_LOST = 5
+const ON_UNCAUGHT = 6
+const ON_BEFORE = 7
+const ON_EXIT = 8
+const ON_DATA = 9
+const ON_END = 10
+const ON_FAIL = 11
+const ON_WROTE = 12
+const ON_OPEN = 13
+const ON_REFUSED = 14
+const ON_CONN = 15
+const ON_SECURE = 16
+const ON_DONE = 17
+const ON_SIGNAL = 18
+const ON_HEAD = 19                    # an HTTP message began
+const ON_BODY = 20
+const ON_OVER = 21                    # and ended
+const ON_BAD = 22                     # what came wasn't HTTP
+const ON_CALL = 23
+
+const IDLE_MS = 400                  # quiet for so long: tidy up, once
+
+fn no_loop() Loop:
+    return Loop(0, [], [], false, 0, "", 0, {}, {}, {}, false, false, false, false, 0, 0, 0, 0, 0, 0, "", 0, {})
+
+# From any thread: has the engine run JavaScript's $.called(id, n, s) soon. Whoever will post keeps the program
+# alive meanwhile with $.hold(), and lets go with $.release().
+fn post(to: Inbox, id: int, n: int, s: str):
+    tell(to, Event(E_CALL, id, n, s))
+
+fn new_id(vm: mut Vm) int:
+    vm.loop.ids += 1
+    return vm.loop.ids
+
+# Calls JavaScript, which may use memory as it likes: nothing here holds an address across it.
+fn turn(vm: mut Vm, what: int, args: [int]) int:
+    all = [small(what)]
+    for v in args:
+        all.push(v)
+    if vm.dying:
+        return UNDEF
+    f = vm.keep[vm.loop.keep + K_TURN]
+    vm.clean = true
+    v = call_fn(&vm, f, UNDEF, all)
+    if vm.throwing:
+        uncaught(&vm)
+        return UNDEF
+    return v
+
+fn uncaught(vm: mut Vm):                         # ends the program, unless it has a listener for that
+    if vm.dying:
+        return
+    e = vm.error
+    vm.throwing = false
+    f = vm.keep[vm.loop.keep + K_TURN]
+    v = call_fn(&vm, f, UNDEF, [small(ON_UNCAUGHT), e])
+    if not vm.throwing and v == TRUE:
+        return
+    if vm.dying:
+        return
+    code = 7 if vm.throwing else 1
+    if not vm.throwing:
+        d = vm.dollar
+        k = atom(&vm, "failed")
+        vm.error = get(&vm, d, k)
+    if vm.engine != 0:                           # (its parent hears of it)
+        vm.throwing = false
+        e = vm.error
+        call_fn(&vm, f, UNDEF, [small(ON_THROWN), e])
+        if vm.dying:
+            return
+    else:
+        report(&vm)
+    vm.throwing = false
+    quit(&vm, code)
+
+fn quit(vm: mut Vm, code: int):                 # process.exit
+    f = vm.keep[vm.loop.keep + K_TURN]
+    v = call_fn(&vm, f, UNDEF, [small(ON_EXIT), small(code)])
+    if vm.dying:
+        return
+    keep_code(&vm)
+    last = as_int(v) if v >> 48 == G_INT else code
+    if vm.throwing:
+        report(&vm)
+        last = 7
+    addon_exit(&vm)                              # (their hooks)
+    exit_engine(&vm, last)
+
+# Between two callbacks: nextTick's queue, promises' callbacks, and again until there are none; then the
+# rejected promises nobody has handled.
+fn calm(vm: mut Vm):
+    while not vm.dying:
+        if len(vm.ticks) > 0:
+            run_ticks(&vm)
+        elif len(vm.jobs) > 0:
+            run_jobs(&vm)
+        elif vm.heap[addr(vm.keep[vm.loop.keep + K_LOST]) + O_EXTRA] > 0:
+            turn(&vm, ON_LOST, [])
+        else:
+            break
+    if wants_collect(vm):
+        tidy(&vm, 0)
+
+fn run_jobs(vm: mut Vm):
+    i = 0
+    while i < len(vm.jobs) and not vm.dying:
+        f = vm.jobs[i]
+        x = vm.jobs[i + 1]
+        i += 2
+        run_job(&vm, f, x)
+        if vm.throwing or wants_collect(vm):
+            vm.jobs = vm.jobs[i..]
+            i = 0
+            if vm.throwing:
+                uncaught(&vm)
+            else:
+                tidy(&vm, 0)
+    vm.jobs = []
+
+# What add-ons' threads left, and finalizers (addon.tn), each a callback of its own. True: there may be more.
+fn run_addons(vm: mut Vm) bool:
+    if not vm.addon.on:
+        return false
+    n = 0
+    while n < 256 and addon_drain(&vm):
+        if vm.throwing:
+            uncaught(&vm)
+        calm(&vm)
+        n += 1
+    if addon_pending(vm) and not vm.loop.addons:
+        vm.loop.addons = true
+        c = net.Conn(addon_wake_fd())
+        to = inbox(vm)
+        task.spawn(fn() wait_addons(to, c))
+    return n == 256
+
+fn wait_addons(to: Inbox, c: net.Conn) int:
+    while not net.wait_read(c, 3600000):
+        pass
+    tell(to, Event(E_ADDON, 0, 0, ""))
+    return 0
+
+# How long the loop may wait: milliseconds, -1 until something happens, -2 when nothing can happen any more.
+fn may_wait(vm: mut Vm) int:
+    w = turn(&vm, ON_WAIT, [])
+    ms = as_int(w) if w >> 48 == G_INT else 0
+    return -1 if ms == -2 and addon_pending(vm) else ms
+
+fn run_loop(vm: mut Vm):
+    calm(&vm)
+    e = Event(0, 0, 0, "")
+    to = inbox(vm)
+    while not vm.dying:
+        while turn(&vm, ON_TIMER, []) == TRUE:
+            calm(&vm)
+        calm(&vm)
+        more = run_addons(&vm)
+        ms = 0 if more else may_wait(&vm)
+        os.flush()
+        if ms == -2:                             # nothing left that could happen
+            code = turn(&vm, ON_BEFORE, [])
+            calm(&vm)
+            if may_wait(&vm) == -2:
+                quit(&vm, as_int(code) if code >> 48 == G_INT else 0)
+            continue
+        if ms == 0:
+            task.yield_now()                     # (tasks get their turn too)
+        else:
+            sleep_for(&vm, to, ms)
+        ask_poller(&vm)
+        look_back(&vm)
+        n = 0
+        while n < 256 and not vm.dying and to.q.try_recv(&e):
+            vm.loop.idle = false
+            handle(&vm, e)
+            calm(&vm)
+            n += 1
+        while turn(&vm, ON_IMMEDIATE, []) == TRUE:
+            calm(&vm)
+        calm(&vm)
+        while turn(&vm, ON_CLOSING, []) == TRUE:
+            calm(&vm)
+
+# Nothing to do for a while. A look at everything is worth its time only once a good part is new.
+fn tidy_up(vm: mut Vm):
+    if vm.top > vm.loop.rested + vm.loop.rested / 8 + 65536 or vm.ctop > vm.loop.crested + vm.loop.crested / 8 + 1048576:
+        collect(&vm)
+        rest_less(&vm, 0)
+        return_memory(&vm)
+        vm.loop.rested = vm.top
+        vm.loop.crested = vm.ctop
+    elif vm.top > vm.mark + 65536 or vm.ctop > vm.cold + 1048576 or len(vm.addon.dead) > 0:
+        tidy(&vm, 0)
+
+fn sleep_for(vm: mut Vm, to: Inbox, ms: int):    # until there is something to do, or for so long (-1: for ever)
+    if not vm.loop.idle and (ms < 0 or ms > IDLE_MS):
+        if sleep_on(&vm, to, IDLE_MS):
+            return
+        vm.loop.idle = true
+        keep_code(&vm)
+        tidy_up(&vm)
+        if ms > 0 or len(vm.addon.dead) > 0:
+            return                               # (asked again for what is left of it, after finalizers)
+    sleep_on(&vm, to, 3600000 if ms < 0 else ms)
+
+# Whether something came. It sleeps on the poller, which sockets and the bell wake.
+fn sleep_on(vm: mut Vm, to: Inbox, ms: int) bool:
+    if js_poll_open(to.bell) == 0:               # (none here: sockets have tasks, and all news comes by the inbox)
+        e = Event(0, 0, 0, "")
+        if not to.q.recv_timeout(&e, ms):
+            return false
+        vm.loop.idle = false
+        handle(&vm, e)
+        calm(&vm)
+        return true
+    if ask_poller(&vm) or len(vm.loop.again) + len(vm.loop.going) > 0:
+        return true
+    js_poll_sleep(to.bell, 1)
+    came = len(to.q) > 0 or net.wait_read(net.Conn(js_poll_fd(to.bell)), ms)
+    js_poll_sleep(to.bell, 0)
+    return came
+
+fn handle(vm: mut Vm, e: Event):
+    id = small(e.id)
+    match e.kind:
+        E_READY:
+            got_ready(&vm, e.id)
+        E_ADDON:
+            vm.loop.addons = false
+            run_addons(&vm)
+        E_DATA:
+            if e.id in vm.loop.socks:
+                vm.loop.socks[e.id].armed = false
+                got_data(&vm, e.id, e.s)
+        E_END:
+            if e.id in vm.loop.socks:
+                vm.loop.socks[e.id].armed = false
+                got_end(&vm, e.id)
+                turn(&vm, ON_END, [id])
+        E_FAIL:
+            if e.id in vm.loop.socks:
+                s = str_v(&vm, e.s)
+                turn(&vm, ON_FAIL, [id, s])
+        E_WROTE:
+            if e.id in vm.loop.socks:
+                wrote(&vm, e.id, e.n, e.s)
+        E_OPEN:
+            add_sock(&vm, e.id, e.n)
+            turn(&vm, ON_OPEN, [id])
+        E_REFUSED:
+            s = str_v(&vm, e.s)
+            turn(&vm, ON_REFUSED, [id, s])
+        E_SECURE:
+            if e.id in vm.loop.socks:
+                vm.loop.socks[e.id].busy = false
+                vm.loop.socks[e.id].armed = false        # (what was asked for before is the plain socket's)
+                vm.loop.socks[e.id].ready = true         # (it may have read more than the handshake)
+                turn(&vm, ON_SECURE, [id])
+        E_DONE:
+            s = str_v(&vm, e.s)
+            turn(&vm, ON_DONE, [id, int_v(e.n), s])
+        E_BYTES:
+            b = buffer_of(&vm, e.s)
+            turn(&vm, ON_DONE, [id, int_v(e.n), b])
+        E_SIGNAL:
+            turn(&vm, ON_SIGNAL, [id])
+        E_PORT:
+            got_mail(&vm, e.id)
+        E_WORKER:
+            from_worker(&vm, e.id, e.n, e.s)
+        E_STOP:
+            stopped(&vm)
+        E_WAKE:
+            turn(&vm, ON_WAKE, [id])
+        _:
+            s = str_v(&vm, e.s)
+            turn(&vm, ON_CALL, [id, int_v(e.n), s])
+
+fn buffer_of(vm: mut Vm, s: str) int:            # a Buffer of these bytes
+    b = bytes_of(&vm, s)
+    p = vm.keep[vm.loop.keep + K_BUFFER]
+    sh = root_shape(&vm, p)
+    put_raw(&vm, addr(b), sh)
+    return b
+
+fn keep_code(vm: mut Vm):                        # once: when the program is quiet for the first time, or ends
+    dir = vm.loop.code_dir
+    vm.loop.code_dir = ""
+    if dir == "":
+        return
+    keep_times(vm)
+    list = list_code(vm)
+    if list != "":
+        to = code_file(dir, vm.kept.root, vm.kept.main)
+        make_dirs(dir)
+        fs.write(to + ".list", list)
+        _ = os.spawn(os.executable(), ["--prepare", to + ".list", to])
+
+# js FILE: runs it as Node would, until nothing is left to happen.
+fn run_program(vm: mut Vm, path: str, code_dir: str):
+    if os.env("TERN_BLOCKING_THREADS", "") == "":
+        os.setenv("TERN_BLOCKING_THREADS", os.env("UV_THREADPOOL_SIZE", "4"))
+    if vm.throwing:
+        report(&vm)
+        os.exit(1)
+    vm.loop.code_dir = code_dir
+    vm.poison = os.env("JS_POISON", "") != ""
+    if vm.poison:
+        vm.limit = FIRST
+    vm.loop.on = true
+    vm.loop.bell = new_inbox()
+    d = vm.dollar
+    k = atom(&vm, "program")
+    f = get(&vm, d, k)
+    vm.clean = true
+    call_fn(&vm, f, d, [])
+    if vm.throwing:
+        report(&vm)
+        os.exit(1)
+    d = vm.dollar
+    k = atom(&vm, "run")
+    f = get(&vm, d, k)
+    p = str_v(&vm, path)
+    vm.clean = true
+    esm = call_fn(&vm, f, d, [p])
+    if vm.throwing:
+        uncaught(&vm)
+    elif esm == TRUE:                            # (a module's promises come before its nextTick callbacks)
+        run_jobs(&vm)
+    run_loop(&vm)

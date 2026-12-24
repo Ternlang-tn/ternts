@@ -1,0 +1,10 @@
+console.log(Array.from({ length: 30 }, (_, i) => i * 7));
+console.log(Array.from({ length: 120 }, (_, i) => i));
+console.log(['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta', 'eta', 'theta']);
+console.log([true, false, null, undefined, 1, 2, 3, 4, 5]);
+console.log({ name: 'x', list: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], nested: { a: { b: { c: 1 } } } });
+console.log([{ a: 1, b: 2 }, { a: 3, b: 4 }, { a: 5, b: 6 }, { a: 7, b: 8 }, { a: 9, b: 10 }, { a: 11, b: 12 }, { a: 13, b: 14 }]);
+console.log({ one: 'aaaaaaaaaaaaaaaaaaaa', two: 'bbbbbbbbbbbbbbbbbbbbbbbbbb', three: 'cccccccccccccccc' }, { a: 1 });
+console.log(new Map([[1, { x: [1, 2] }], [2, 'y']]), new Set([1, 2, 3, 4, 5, 6, 7, 8]));
+console.log(Buffer.from('hello'), new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]));
+console.log([1.5, 100, -3, 4n, 5, 6, 7], 'x', ['ab'.repeat(40)]);

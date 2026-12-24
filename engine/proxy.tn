@@ -1,5 +1,6 @@
 # Proxy: data is the target, extra the handler (null: revoked). Its shape is its own, so no cache ever holds it.
 const C_PROXY = 18
+const C_EXTERNAL = 19                # a pointer of a compiled add-on's, in two halves (addon.tn)
 const F_CALL = 8192                  # its target can be called
 
 fn new_proxy(vm: mut Vm, target: int, handler: int) int:

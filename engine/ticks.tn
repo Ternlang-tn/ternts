@@ -1,0 +1,107 @@
+# js: process.nextTick's queue, and what http.js has done natively with header fields.
+
+# vm.ticks: [function, context or HOLE, how many arguments, the arguments] of each callback that waits.
+fn add_tick(vm: mut Vm, at: int, n: int):
+    f = vm.stack[at] if n > 0 else UNDEF
+    if not is_callable(vm, f):
+        from_library(&vm, "bad_callback", [f])
+        return
+    cx = context(&vm)
+    vm.ticks.push(f)
+    vm.ticks.push(cx)
+    vm.ticks.push(small(n - 1))
+    for i in 1..n:
+        vm.ticks.push(vm.stack[at + i])
+
+# $.ctx, which AsyncLocalStorage's values hang from; HOLE as long as nobody uses that.
+fn context(vm: mut Vm) int:
+    if not vm.loop.carries:
+        return HOLE
+    d = vm.dollar
+    k = atom(&vm, "ctx")
+    return get(&vm, d, k)
+
+fn set_context(vm: mut Vm, cx: int):
+    if vm.loop.carries:
+        d = vm.dollar
+        k = atom(&vm, "ctx")
+        set(&vm, d, k, cx if cx != HOLE else UNDEF)
+
+fn run_ticks(vm: mut Vm):                        # these and those they add
+    i = 0
+    while i < len(vm.ticks) and not vm.dying:
+        f = vm.ticks[i]
+        cx = vm.ticks[i + 1]
+        n = vm.ticks[i + 2] & LOW32
+        args = vm.ticks[i + 3..i + 3 + n]
+        i += 3 + n
+        if i > 4096:                             # (what has run needn't be kept)
+            vm.ticks = vm.ticks[i..]
+            i = 0
+        set_context(&vm, cx)
+        vm.clean = true
+        call_fn(&vm, f, UNDEF, args)
+        if vm.throwing:
+            vm.ticks = vm.ticks[i..]
+            i = 0
+            uncaught(&vm)
+    vm.ticks = []
+    set_context(&vm, UNDEF)
+
+# ---------------------------------------------------------------- header fields: {lower-case name: [name, value]}
+
+# Puts one there. 0, or why not: 1 bad name, 2 bad value (check_field), 3 it is neither text nor a number.
+fn put_header(vm: mut Vm, fields: int, name: int, v: int) int:
+    if not is_str(name) or not (is_str(v) or is_num(v)):
+        return 3
+    bad = check_field(&vm, name, v)
+    if bad != 0:
+        return bad
+    low = recase(&vm, name, false)
+    k = to_key(&vm, low)
+    pair = array_v(&vm, [name, v])
+    define(&vm, addr(fields), k, pair, A_ALL)
+    return 0
+
+fn means_more(s: str) bool:                      # as note() in http.js has them
+    match len(s):
+        4:
+            return s == "date"
+        6:
+            return s == "expect"
+        7:
+            return s == "trailer"
+        10:
+            return s == "connection" or s == "keep-alive"
+        14:
+            return s == "content-length"
+        17:
+            return s == "transfer-encoding"
+        _:
+            return false
+
+# Adds all of them to a list: name, value, ... Gives those that mean something for the message itself, as
+# [lower-case name, value, ...], or null if there are none; undefined: there are cookies to join (http.js does it).
+fn list_headers(vm: mut Vm, list: int, fields: int) int:
+    out = NULL
+    for k in own_keys(&vm, fields, false, false):
+        pair = get(&vm, fields, k)
+        name = item_at(vm, pair, 0)
+        v = item_at(vm, pair, 1)
+        s = atom_text(&vm, k)
+        vals = [v]
+        if is_obj(v) and class_of(vm, v) == C_ARRAY:
+            vals = items_of(vm, v)
+            if len(vals) > 1 and s == "cookie":
+                return UNDEF
+        means = means_more(s)
+        for x in vals:
+            array_push(&vm, list, name)
+            array_push(&vm, list, x)
+            if means:
+                if out == NULL:
+                    out = array_v(&vm, [])
+                key = vm.atom_val[k]
+                array_push(&vm, out, key)
+                array_push(&vm, out, x)
+    return out

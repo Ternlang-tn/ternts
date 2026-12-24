@@ -201,8 +201,10 @@ fn look_at(vm: mut Vm, tok: int):                # moves the window to the sourc
     k = source_at(vm, tok)
     put_away(&vm)
     if vm.srcs[k].cold:
+        again = vm.srcs[k].left > 0              # (the first time, for one from an image, says nothing)
         wake(&vm, k)
-        vm.rest_max += len(vm.srcs[k].toks)      # (so that no program spends its time on this)
+        if again:
+            vm.rest_max += len(vm.srcs[k].toks)  # (so that no program spends its time on this)
     else:
         vm.rest_n -= len(vm.srcs[k].toks)
     open_window(&vm, k)
@@ -295,6 +297,9 @@ fn tokenize(vm: mut Vm, name: str, text_: str) int:
 fn scan(vm: mut Vm, again: bool):                # the window's text into tokens; `again`: its numbers are known
     first = vm.tok0 + 1
     num = vm.srcs[vm.cur].num0
+    if len(vm.src) > 20000:                      # (dense code has a token every three letters; growing leaves the old ones)
+        vm.toks.reserve(len(vm.src) / 3 + 64)
+        vm.tpos.reserve(len(vm.src) / 3 + 64)
     vm.toks.push(T_EOF)
     vm.tpos.push(0)
     n = len(vm.src)

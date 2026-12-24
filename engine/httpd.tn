@@ -1,0 +1,65 @@
+# An experiment: js --http FILE PORT [ENGINES] runs a file's exports.handle(method, url, body) behind Tern's HTTP
+# server. It returns [status, content type, body], or a promise of that.
+import http
+import os
+import task
+import fs
+
+struct Desk:                                     # an engine that has the app loaded
+    vm: [Vm]
+
+fn open_app(path: str) Vm:
+    vm = base_vm(false)
+    d = vm.dollar
+    k = atom(&vm, "run")
+    f = get(&vm, d, k)
+    p = str_v(&vm, path)
+    vm.clean = true
+    call_fn(&vm, f, d, [p])
+    if vm.throwing or not drain(&vm):
+        report(&vm)
+        os.exit(1)
+    g = vm.global
+    k = atom(&vm, "serve_app")
+    f = get(&vm, g, k)
+    vm.keep = [f]
+    collect(&vm)
+    return vm
+
+fn answer(d: mut Desk, req: http.Request) http.Response:
+    f = d.vm[0].keep[0]
+    m = str_v(&d.vm[0], req.method)
+    u = str_v(&d.vm[0], req.path + ("?" + req.raw_query if req.raw_query != "" else ""))
+    b = str_v(&d.vm[0], req.body)
+    d.vm[0].clean = true
+    v = call_fn(&d.vm[0], f, UNDEF, [m, u, b])
+    if d.vm[0].throwing or not is_obj(v):
+        report(&d.vm[0])
+        d.vm[0].throwing = false
+        return http.status(500, "error")
+    items = list_like(&d.vm[0], v)
+    r = http.status(int(num_of(items[0])), text(&d.vm[0], items[2]))
+    r.content_type = text(&d.vm[0], items[1])
+    if wants_collect(d.vm[0]):
+        tidy(&d.vm[0], 0)
+    return r
+
+fn serve_http():
+    a = os.args()
+    n = a[4].to_int(1) if len(a) > 4 else 1
+    desks: [shared[Desk]] = []
+    free: chan[int] = task.channel(n)
+    for i in 0..n:
+        desks.push(task.shared(Desk([open_app(a[2])])))
+        free.send(i)
+    srv = http.new_server()
+    srv.listen("127.0.0.1", a[3].to_int(0), fn(req) at_a_desk(desks, free, req))
+    print("ready")
+    os.flush()
+    srv.wait()
+
+fn at_a_desk(desks: [shared[Desk]], free: chan[int], req: http.Request) http.Response:
+    i = free.recv()
+    r = desks[i].update(fn(d) answer(&d, req))
+    free.send(i)
+    return r

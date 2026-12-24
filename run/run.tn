@@ -1,0 +1,130 @@
+# run: `ternts run`, a program on ternts' own JavaScript engine instead of Node's.
+#
+#   ternts run FILE [ARGS]     a .js, .mjs, .cjs or .ts file, with any of node's options before it
+#   ternts run NAME [ARGS]     a script of package.json, or a tool installed in node_modules
+#
+# What such a program starts in turn stays on it: there is a link named `node` to this binary, first in PATH and as
+# process.execPath, and under that name the binary takes node's arguments (engine/node.tn).
+import crypto
+import engine
+import fs
+import json
+import os
+
+extern "exec.h":
+    fn tn_exec(file: str, args: str, n: int) int
+    fn tn_symlink(to: str, at: str) int
+
+struct Package:
+    name: str
+    version: str
+    scripts: {str: str}
+
+fn base(p: str) str:
+    parts = p.split("/")
+    return parts[len(parts) - 1]
+
+fn parent(p: str) str:
+    parts = p.split("/")
+    parts.pop()
+    return "/" if len(parts) < 2 else "/".join(parts)
+
+fn as_node() bool:                   # was this started under node's name?
+    return os.name() != "windows" and (base(os.args()[0]) == "node" or base(os.executable()) == "node")
+
+# The link, made when it isn't there. Each ternts that is installed has its own.
+fn node_link() str:
+    me = fs.realpath(os.executable())
+    dir = engine.cache_dir() + "/node/" + crypto.hex(crypto.sha256(me)[..8])
+    at = dir + "/node"
+    if fs.realpath(at) != me:
+        engine.make_dirs(dir)
+        _ = fs.remove(at)
+        if tn_symlink(me, at) != 0 and fs.realpath(at) != me:   # (another may have made it just now)
+            os.eprint("ternts: can't make " + at)
+    return at
+
+fn node(args: [str]):                # never comes back
+    exe = os.args()[0]
+    if not exe.starts_with("/") or base(exe) != "node":
+        exe = node_link()
+    engine.node_main(args, exe, engine.cache_dir() + "/code")
+
+fn quoted(s: str) str:
+    return "'" + s.replace("'", "'\\''") + "'"
+
+fn become(file: str, args: [str]) int:
+    s = ""
+    for a in args:
+        s += a + "\0"
+    os.flush()
+    _ = tn_exec(file, s, len(args))
+    os.eprint("ternts: can't run " + file)
+    return 127
+
+fn run(args: [str]) int:
+    if os.name() == "windows":
+        os.eprint("ternts: `run` isn't there on Windows yet")
+        return 1
+    here = fs.realpath(os.cwd())
+    dir = here                                   # the project's: the nearest with a package.json
+    while dir != "/" and not fs.exists(dir + "/package.json"):
+        dir = parent(dir)
+    p = Package("", "", {})
+    _ = json.decode(fs.read(dir + "/package.json"), &p)
+    if len(args) == 0:
+        return list_scripts(p)
+    name = args[0]
+    bins: [str] = [parent(node_link())]
+    d = here
+    while true:
+        bins.push(d + "/node_modules/.bin")
+        if d == "/":
+            break
+        d = parent(d)
+    settle(bins)
+    is_path = name.starts_with("-") or name.starts_with("/") or name.starts_with("./") or name.starts_with("../")
+    if not is_path and name in p.scripts:
+        os.setenv("npm_lifecycle_event", name)
+        os.setenv("npm_lifecycle_script", p.scripts[name])
+        os.setenv("npm_package_name", p.name)
+        os.setenv("npm_package_version", p.version)
+        os.setenv("npm_package_json", dir + "/package.json")
+        if os.env("INIT_CWD", "") == "":
+            os.setenv("INIT_CWD", here)
+        all: [str] = ["cd " + quoted(dir)]
+        if "pre" + name in p.scripts:
+            all.push("{ " + p.scripts["pre" + name] + "\n}")
+        s = p.scripts[name]
+        for a in args[1..]:
+            s += " " + quoted(a)
+        if "post" + name in p.scripts:
+            all.push("{ " + s + "\n}")
+            all.push("{ " + p.scripts["post" + name] + "\n}")
+        else:
+            all.push(s)
+        return become("/bin/sh", ["sh", "-c", " && ".join(all)])
+    if not is_path and not fs.exists(name):
+        for b in bins[1..]:
+            if fs.exists(b + "/" + name):
+                with: [str] = [name]
+                for a in args[1..]:
+                    with.push(a)
+                return become(b + "/" + name, with)
+    if not is_path and not name.contains(".") and not name.contains("/") and not fs.exists(name) and not fs.exists(name + ".js") and not fs.exists(name + ".ts"):
+        os.eprint("ternts: there is no file, no script in package.json, and no installed tool named " + name)
+        return 1
+    node(args)
+    return 0
+
+fn settle(bins: [str]):              # what is started finds our `node`, then the project's tools
+    os.setenv("PATH", ":".join(bins) + ":" + os.env("PATH", "/usr/bin:/bin"))
+
+fn list_scripts(p: Package) int:
+    if len(p.scripts) == 0:
+        os.eprint("ternts run FILE, or the name of a script in package.json")
+        return 1
+    print("Scripts of " + (p.name if p.name != "" else "package.json") + ", for ternts run NAME:")
+    for name, s in p.scripts:
+        print("  " + name + "\n    " + s)
+    return 0
