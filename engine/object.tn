@@ -800,13 +800,17 @@ fn to_num(vm: mut Vm, v: int) float:
             p = to_prim(&vm, v, 2)
             return to_num(&vm, p) if not is_obj(p) else math.from_bits(NAN)
         G_BIG:
-            return big_float(big_of(vm, v))
+            type_error(&vm, "Cannot convert a BigInt value to a number")
+            return 0.0
         G_SYM:
             type_error(&vm, "Cannot convert a Symbol value to a number")
             return 0.0
         _:
             return math.from_bits(v)
     return 0.0
+
+fn as_num(vm: mut Vm, v: int) float:             # where a BigInt may be one
+    return big_float(big_of(vm, v)) if v >> 48 == G_BIG else to_num(&vm, v)
 
 fn text_num(s: str) float:
     t = s.trim()
@@ -1003,8 +1007,8 @@ fn loose(vm: mut Vm, a: int, b: int) bool:       # ==
         return not vm.throwing and not is_obj(p) and loose(&vm, a, p)
     if x == G_SYM or y == G_SYM:
         return false
-    m = to_num(&vm, a)
-    n = to_num(&vm, b)
+    m = as_num(&vm, a)
+    n = as_num(&vm, b)
     return m == n
 
 fn add(vm: mut Vm, a0: int, b0: int) int:
@@ -1128,8 +1132,8 @@ fn less(vm: mut Vm, op: int, a0: int, b0: int) bool:
     if a >> 48 == G_BIG and b >> 48 == G_BIG:
         d = big_cmp(big_of(vm, a), big_of(vm, b))
         return d < 0 if op == OP_LT else d <= 0 if op == OP_LE else d > 0 if op == OP_GT else d >= 0
-    x = to_num(&vm, a)
-    y = to_num(&vm, b)
+    x = as_num(&vm, a)
+    y = as_num(&vm, b)
     match op:
         OP_LT:
             return x < y
@@ -1147,15 +1151,25 @@ fn instance(vm: mut Vm, v: int, f: int) bool:
         return false
     k = vm.sym_inst
     h = get(&vm, f, k)
-    if is_callable(vm, h):
+    if is_callable(vm, h) and not (class_of(vm, h) == C_NATIVE and vm.heap[addr(h) + O_DATA] == N_ISOF):
         r = call_fn(&vm, h, f, [v])
         return truthy(vm, r)
-    if not is_obj(v):
+    if not vm.throwing and not is_callable(vm, f):
+        type_error(&vm, "Right-hand side of 'instanceof' is not callable")
+        return false
+    return is_of(&vm, v, f)
+
+fn is_of(vm: mut Vm, v: int, f: int) bool:       # what Function.prototype[Symbol.hasInstance] says
+    if not is_obj(v) or not is_obj(f):
         return false
     t = f
     if class_of(vm, f) == C_BOUND:
         t = vm.heap[vm.heap[addr(f) + O_DATA]]
     p = get(&vm, t, K_PROTOTYPE)
+    if not is_obj(p):
+        if not vm.throwing:
+            type_error(&vm, f"Function has non-object prototype '{to_text(&vm, p)}' in instanceof check")
+        return false
     x = get_proto(&vm, v)
     while is_obj(x):
         if x == p:

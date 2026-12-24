@@ -2673,7 +2673,7 @@ fn unary(vm: mut Vm, c: mut Cc, dst: int) int:
         x = unary(&vm, &c, -1)
         c.nreg = regs
         r = into(&c, dst)
-        emit(vm, &c, op, r, x, 0)
+        emit(vm, &c, op, r, x, 1 if op == OP_TONUM else 0)
         return r
     return postfix(&vm, &c, dst, false)
 

@@ -112,7 +112,7 @@ fn bytes_at(vm: mut Vm, v: int) (int, int):
         if all < 128:
             return a, n
     s = text(&vm, v)
-    if vm.ctop + len(s) > len(vm.chars) - 1048576:
+    if vm.ctop + len(s) > text_end(vm) - 1048576:
         vm.climit = 0                            # (all is collected as soon as that can be done)
         throw_error(&vm, "RangeError", "Array buffer allocation failed")
         return -1, 0

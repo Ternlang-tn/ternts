@@ -372,7 +372,7 @@ fn collect(vm: mut Vm):                          # all of it
 
 # When it's time: what is new, or everything once enough has become old to be worth it. `used`: see collect_from.
 fn tidy(vm: mut Vm, used: int):
-    full = vm.top > len(vm.heap) - BREATH or vm.ctop > len(vm.chars) - BREATH * 8
+    full = vm.top > len(vm.heap) - BREATH or vm.ctop > text_end(vm) - BREATH * 8
     if not full and vm.gen and vm.mark <= vm.major and vm.cold <= max(vm.loop.cmajor, OLD_BYTES) and not (vm.poison and vm.minors & 7 == 7):
         if vm.poison:
             prove(&vm, used)
@@ -382,7 +382,7 @@ fn tidy(vm: mut Vm, used: int):
         vm.minors += 1
     else:
         collect_from(&vm, used, FIRST, 0)
-        if vm.top > len(vm.heap) - BREATH or vm.ctop > len(vm.chars) - BREATH * 8:
+        if vm.top > len(vm.heap) - BREATH or vm.ctop > text_end(vm) - BREATH * 8:
             os.flush()
             os.eprint(f"FATAL ERROR: JavaScript heap out of memory ({(vm.top * 8 + vm.ctop) >> 20} MB in use)")
             os.exit(134)
@@ -411,7 +411,7 @@ fn grow_old(vm: mut Vm):
     old = vm.top - FIRST
     fresh = max(min(NURSERY_MOST, max(NURSERY, old / 2)), min(NURSERY_MOST * 4, old / 8))
     vm.limit = max(vm.top + NURSERY / 4, min(vm.top + fresh, len(vm.heap) - BREATH))
-    vm.climit = max(vm.ctop + NURSERY, min(vm.ctop + fresh * 8, len(vm.chars) - BREATH * 8))
+    vm.climit = max(vm.ctop + NURSERY, min(vm.ctop + fresh * 8, text_end(vm) - BREATH * 8))
     if vm.poison:                                # tests: far more often than it pays
         vm.limit = vm.top + max(1000, os.env("JS_POISON", "").to_int(0))
 
@@ -443,7 +443,7 @@ fn prove(vm: mut Vm, used: int):
             os.exit(70)
 
 fn text_end(vm: Vm) int:
-    return TEXT if vm.addon.on or vm.share.on else len(vm.chars)
+    return TEXT if vm.addon.on or vm.share.on or vm.wasm.on else len(vm.chars)
 
 # Finds all that lives: from what the engine and the running scripts hold, and what was written into old things.
 fn find_live(vm: mut Vm, g: mut Live, used: int):
@@ -477,6 +477,8 @@ fn find_live(vm: mut Vm, g: mut Live, used: int):
         see(vm, &g, vm.atom_val[i])
     if vm.addon.on:
         see_addon(vm, &g)
+    for i in 0..len(vm.wasm.refs):
+        see(vm, &g, vm.wasm.refs[i])
     none = vm.empty_table
     if see_table(&vm, &g, none):
         g.things.push(none << 3 | E_MAP)
@@ -565,6 +567,8 @@ fn look_from(vm: mut Vm, used: int, base: int, cbase: int):
     ctext = counts(g.cbits, &g.crank)
     if len(vm.crypt.of) > 0:
         sweep_crypt(&vm, g, base == FIRST)
+    if len(vm.wasm.of) > 0:
+        sweep_wasm(&vm, g, base == FIRST)
     # shapes by how they are reached, and the caches
     again: [int] = []
     if base > FIRST:

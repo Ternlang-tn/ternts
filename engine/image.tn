@@ -28,7 +28,7 @@ fn next_at(at: int, mod: int) int:               # the first place from `at` on 
     return at + ((mod - at) % PAGE + PAGE) % PAGE
 
 fn save_image(v: mut Vm, path: str) bool:
-    if v.addon.on or v.share.on:                 # (what an add-on has made is not only here)
+    if v.addon.on or v.share.on or len(v.wasm.of) > 0:                 # (what an add-on has made is not only here)
         return false
     cool(&v)
     r = v
@@ -119,6 +119,7 @@ fn save_image(v: mut Vm, path: str) bool:
     r.nums = []
     r.addon = no_addon()
     r.crypt = no_crypt(v.crypt.first + len(v.crypt.at))
+    r.wasm = no_wasm()
     r.out = ""
     r.seen = {}
     r.clock = []

@@ -273,13 +273,11 @@ fn addon_exit(vm: mut Vm):                       # the program ends: hooks and f
         run_c(&vm, AR_END, 0, 0, 0, 0, 0)
 
 fn start_addons(vm: mut Vm):
-    chars = [byte(0)] * (TEXT + SHARE + STILL + 65536)
-    for i in 0..vm.ctop:
-        chars[i] = vm.chars[i]
-    far = carry_share(&vm, &chars)
-    vm.chars = chars
-    chars = []
-    first = addon_memory(&vm.chars, TEXT + SHARE)
+    if memory_bytes(vm) > ZONE_ADDON - ZONE_ADDON / 8:
+        throw_error(&vm, "Error", "There is no room for an add-on: WebAssembly's memories have " + str(memory_bytes(vm) >> 20) + " MB")
+        return
+    far = widen(&vm, ZONE_ADDON, STILL + 65536)
+    first = addon_memory(&vm.chars, vm.wasm.stop)
     vm.addon.pieces = [[]] * 8
     vm.addon.major = ENOUGH * 2
     move_buffers(&vm, first, far)
@@ -840,7 +838,8 @@ fn move_buffers(vm: mut Vm, first: int, far: int):
         o = x >> 3
         if x & 7 == E_OBJ and vm.heap[o + O_META] & 0xFF == C_BYTES and vm.heap[o + O_EXTRA] > 0:
             if vm.heap[o + O_DATA] >= g.cend:    # (what is shared stays as it is: share.tn)
-                put_raw(&vm, o + O_DATA, vm.heap[o + O_DATA] + far)
+                if vm.heap[o + O_DATA] < TEXT + SHARE:
+                    put_raw(&vm, o + O_DATA, vm.heap[o + O_DATA] + far)
                 continue
             owners.push(o)
             spans.push((vm.heap[o + O_DATA] << 31) | (vm.heap[o + O_EXTRA] * elem_size(elem_kind(vm, o))))

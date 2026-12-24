@@ -1,0 +1,1808 @@
+# WebAssembly: a module's parts, and its functions checked and written for the interpreter (wasm_run.tn).
+#
+# A module's bytes are kept, as they are what it is made from again when a function is called for the first time. All
+# functions are checked when the module is made, as the standard asks; body() does both, checking and writing.
+#
+# The interpreter's code. Every value of a function has a register, 8 bytes in the frame: first the parameters and
+# locals, then one for each place of the operand stack ("its own"). An operation is a word (some take a second one):
+#   operation 0..9 | a 16..31 | b 32..47 | c 48..63       a: where the result goes; b, c: registers, or c a number
+#   branches: operation 0..9 | how far, signed 10..31 | b 32..47 | c 48..63
+# local.get and constants write nothing: whoever uses the value names the local's register, or has the number in c.
+# Numeric operations have WebAssembly's own numbers (0x45..0xC4).
+
+const W_I32 = 127
+const W_I64 = 126
+const W_F32 = 125
+const W_F64 = 124
+const W_V128 = 123
+const W_FUNC = 112
+const W_EXTERN = 111
+const W_ANY = 0                      # the type of what code that is never reached takes from its stack
+
+const X_FUNC = 0                     # kinds of imports and exports
+const X_TABLE = 1
+const X_MEM = 2
+const X_GLOBAL = 3
+const X_TAG = 4
+
+const I_TRAP = 0
+const I_MOV = 1
+const I_K32 = 2                      # a = the upper half
+const I_K64 = 3                      # a = the next word
+const I_BR = 4
+const I_BRNZ = 5
+const I_BRZ = 6
+const I_TABLE = 7                    # by b; as many (without the last) as the branch's distance says; then words with distances
+const I_CALL = 8                     # which: as a branch's distance; b: its first register
+const I_CALLX = 9                    # b, c: the index; then type | table << 32
+const I_RET = 10
+const I_RET1 = 11                    # b
+const I_RETN = 12                    # c registers from b on
+const I_GGET = 13                    # which: the upper half
+const I_GSET = 14
+const I_SELECT = 15                  # a = next word's register if c, else b
+const I_LD32 = 16                    # b + c
+const I_LD64 = 17
+const I_LD8S = 18
+const I_LD8U = 19
+const I_LD16S = 20
+const I_LD16U = 21
+const I_LD8L = 22                    # to 64 bits
+const I_LD16L = 23
+const I_LD32L = 24
+const I_ST8 = 25                     # a: what
+const I_ST16 = 26
+const I_ST32 = 27
+const I_ST64 = 28
+const I_FAR = 29                     # a = b + next word, an address
+const I_SIZE = 30
+const I_GROW = 31
+const I_SLOW = 32                    # next word: SL_, x << 8, y << 36
+const I_TAIL = 33                    # calls in place of this one
+const I_TAILX = 34
+const I_MOV2 = 35
+const I_K32S = 36                    # sign-extended
+const I_SELECT2 = 37
+const I_IMM32 = 40                   # with c a number: add and or xor shl shr_s shr_u mul
+const I_IMM64 = 48
+const I_CMPI32 = 56                  # eq ne lt_s lt_u gt_s gt_u le_s le_u ge_s ge_u
+const I_SAT = 197                    # 0xC5..0xCC: 0xFC 0..7
+const I_BR32 = 208                   # compare and branch
+const I_BRI32 = 218
+const I_BR64 = 228
+const I_CMPI64 = 238
+const I_BRI64 = 248
+
+const SL_COPY = 0
+const SL_FILL = 1
+const SL_INIT = 2                    # x: which data
+const SL_DROP = 3
+const SL_TCOPY = 4                   # x to, y from
+const SL_TINIT = 5                   # x: which elements, y: table
+const SL_EDROP = 6
+const SL_TGROW = 7
+const SL_TSIZE = 8
+const SL_TFILL = 9
+const SL_TGET = 10
+const SL_TSET = 11
+const SL_REF = 12                    # x: a function
+const SL_XGET = 13                   # a global that holds a reference
+const SL_XSET = 14
+
+const INVERSE = [1, 0, 8, 9, 6, 7, 4, 5, 2, 3]
+const SWAPPED = [0, 1, 4, 5, 2, 3, 8, 9, 6, 7]
+
+struct WFn:
+    ps, rs: [int]
+    id: int                          # the same for the same types, in all of this engine's modules
+
+struct WImport:
+    mod, name: str
+    kind, x: int                     # a function's type; else which of its kind
+
+struct WExport:
+    name: str
+    kind, x: int
+
+struct WTable:
+    type_, least, most: int          # most: -1: as many as there can be
+    start: int                       # where the first value is written, or -1
+
+struct WGlobal:
+    type_: int
+    can: bool                        # be changed
+    start: int                       # where its first value is written; -1: imported
+
+struct WElem:
+    way: int                         # 0 when made, 1 on demand, 2 only declared
+    table, at: int                   # at: where the place is written
+    type_: int
+    fns: [int]                       # functions, or -1 for null
+    exprs: [int]                     # or where each is written
+
+struct WData:
+    way, at, from_, n: int
+
+struct WMem:
+    least, most: int
+    shared: bool
+
+struct WCustom:
+    name: str
+    from_, end: int
+
+struct Mod:
+    bytes: str
+    types: [WFn]
+    imports: [WImport]
+    exports: [WExport]
+    fns: [int]                       # their types, imported ones first
+    fn_imports: int
+    tables: [WTable]
+    table_imports: int
+    mems: [WMem]         # pages at first, at most or -1, shared
+    mem_imports: int
+    globals: [WGlobal]
+    global_imports: int
+    tags: [int]
+    start: int
+    elems: [WElem]
+    datas: [WData]
+    data_count: int
+    bodies: [int]                    # where each begins and ends
+    customs: [WCustom]
+    told: [bool]                     # functions that ref.func may name
+    code: [int]                      # of each body: where its words are, or 0
+    frame: [int]                     # registers it needs
+    zero: [int]                      #   those that must be 0 at first
+    bad: str                         # it can't be a module: why, and where
+    bad_at: int
+
+struct Rd:
+    at, end: int
+    bad: str
+    bad_at: int
+
+fn wbad(r: mut Rd, at: int, why: str):
+    if r.bad == "":
+        r.bad = why
+        r.bad_at = at
+    r.at = r.end
+
+fn rd8(s: str, r: mut Rd, what: str) int:
+    if r.at >= r.end:
+        at_ = r.at
+        wbad(&r, at_, f"expected 1 byte ({what})")
+        return 0
+    c = s.byte(r.at)
+    r.at += 1
+    return c
+
+fn rdu(s: str, r: mut Rd, what: str) int:        # an unsigned number of 32 bits
+    if r.at < r.end:
+        c = s.byte(r.at)
+        if c < 128:
+            r.at += 1
+            return c
+    return rdn(s, &r, 32, false, what)
+
+fn rdn(s: str, r: mut Rd, bits: int, signed: bool, what: str) int:
+    x = 0
+    z = 0
+    from_ = r.at
+    while true:
+        if r.at >= r.end:
+            at_ = r.at
+            wbad(&r, at_, f"reached end while decoding {what}" if r.at == from_ else f"expected more bytes in LEB128 while decoding {what}")
+            return 0
+        c = s.byte(r.at)
+        r.at += 1
+        left = bits - z                          # bits that count, of this byte's seven
+        if left < 7:
+            if c >= 128:
+                wbad(&r, r.at - 1, f"length overflow while decoding {what}")
+                return 0
+            top = c >> left if not signed else ((c << 57) >> 57) >> (left - 1)
+            if top != 0 and not (signed and top == -1):
+                wbad(&r, r.at - 1, "extra bits in varint")
+                return 0
+        if z < 64:
+            x |= (c & 127) << z
+        z += 7
+        if c < 128:
+            break
+        if z >= bits:
+            wbad(&r, r.at - 1, f"length overflow while decoding {what}")
+            return 0
+    if signed and z < 64:
+        x = (x << (64 - z)) >> (64 - z)
+    return x
+
+fn rd_name(s: str, r: mut Rd, what: str) str:
+    at = r.at
+    n = rdu(s, &r, "string length")
+    if r.bad != "":
+        return ""
+    if n > r.end - r.at:
+        at_ = r.at
+        wbad(&r, at_, f"expected {n} bytes, fell off end")
+        return ""
+    t = s[r.at..r.at + n]
+    if not utf8_ok(t):
+        wbad(&r, at, f"{what}: no valid UTF-8 string")
+        return ""
+    r.at += n
+    return t
+
+fn utf8_ok(t: str) bool:
+    i = 0
+    n = len(t)
+    while i < n:
+        c = t.byte(i)
+        i += 1
+        if c < 128:
+            continue
+        k = 1 if c >= 0xC2 and c < 0xE0 else 2 if c >= 0xE0 and c < 0xF0 else 3 if c >= 0xF0 and c < 0xF5 else 0
+        if k == 0 or i + k > n:
+            return false
+        d = t.byte(i)
+        if d < 128 or d >= 192 or c == 0xE0 and d < 0xA0 or c == 0xED and d >= 0xA0 or c == 0xF0 and d < 0x90 or c == 0xF4 and d >= 0x90:
+            return false
+        for j in 1..k:
+            if t.byte(i + j) & 0xC0 != 0x80:
+                return false
+        i += k
+    return true
+
+fn wtype_name(t: int) str:
+    match t:
+        127:
+            return "i32"
+        126:
+            return "i64"
+        125:
+            return "f32"
+        124:
+            return "f64"
+        123:
+            return "v128"
+        112:
+            return "funcref"
+        111:
+            return "externref"
+        _:
+            return "<bot>"
+
+const NOT_GC = "garbage collection isn't supported yet"
+
+fn rd_type(s: str, r: mut Rd) int:
+    at = r.at
+    t = rd8(s, &r, "value type opcode")
+    if t >= 123 and t <= 127 or t == 112 or t == 111:
+        return t
+    if t == 99 or t == 100:
+        wbad(&r, at, "typed function references aren't supported yet")
+    elif t == 105 or t == 116:
+        wbad(&r, at, "exception references aren't supported yet")
+    elif t >= 104 and t <= 115:
+        wbad(&r, at, NOT_GC)
+    else:
+        wbad(&r, at, f"invalid value type 0x{hex2(t)}")
+    return W_I32
+
+fn rd_ref(s: str, r: mut Rd) int:
+    at = r.at
+    t = rd_type(s, &r)
+    if r.bad == "" and t != W_FUNC and t != W_EXTERN:
+        wbad(&r, at, f"Unexpected type {wtype_name(t)}")
+    return t
+
+fn hex2(x: int) str:
+    d = "0123456789abcdef"
+    return d[(x >> 4) & 15..((x >> 4) & 15) + 1] + d[x & 15..(x & 15) + 1]
+
+fn no_module() Mod:
+    return Mod("", [], [], [], [], 0, [], 0, [], 0, [], 0, [], -1, [], [], -1, [], [], [], [], [], [], "", 0)
+
+fn limits(s: str, r: mut Rd, most: int, what: str) (int, int, bool):
+    at = r.at
+    f = rd8(s, &r, "flags")
+    if f > 3 or what == "elements" and f > 1:
+        wbad(&r, at, "memory64 isn't supported yet" if f > 3 and f < 8 else f"invalid {"memory" if what == "pages" else "table"} limits flags 0x{hex2(f)}")
+    if f == 2:
+        wbad(&r, at, "shared memory must have a maximum defined")
+    at = r.at
+    a = rdu(s, &r, f"initial {what}")
+    if r.bad == "" and a > most:
+        wbad(&r, at, f"initial {"memory size" if what == "pages" else "table size"} ({a} {what}) is larger than implementation limit ({most} {what})")
+    b = -1
+    if f & 1 == 1:
+        at = r.at
+        b = rdu(s, &r, f"maximum {what}")
+        if r.bad == "" and b < a:
+            wbad(&r, at, f"maximum {"memory size" if what == "pages" else "table elements"} ({b} {what}) is lower than the initial ({a} {what})")
+        if r.bad == "" and what == "pages" and b > most:
+            wbad(&r, at, f"maximum memory size ({b} pages) is larger than implementation limit ({most} pages)")
+    return a, b, f & 2 != 0
+
+const SECTIONS = ["Custom", "Type", "Import", "Function", "Table", "Memory", "Global", "Export", "Start", "Element", "Code", "Data", "DataCount", "Tag"]
+const ORDER = [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13, 11, 6]
+const PAGES_MOST = 65536
+const TABLE_MOST = 10000000
+const FNS_MOST = 1000000
+
+fn count(s: str, r: mut Rd, what: str, most: int) int:
+    at = r.at
+    n = rdu(s, &r, what + " count")
+    if r.bad == "" and n > most:
+        wbad(&r, at, f"{what} count of {n} exceeds internal limit of {most}")
+        return 0
+    return n if r.bad == "" else 0
+
+fn read_module(vm: mut Vm, bytes: str) Mod:
+    m = no_module()
+    m.bytes = bytes
+    s = bytes
+    r = Rd(0, len(s), "", 0)
+    if len(s) == 0:
+        m.bad = "BufferSource argument is empty"
+        m.bad_at = -1
+        return m
+    for k in 0..2:
+        want = "\0asm" if k == 0 else "\x01\0\0\0"
+        got = s[min(len(s), k * 4)..min(len(s), k * 4 + 4)]
+        if got != want and r.bad == "":
+            if len(got) < 4:
+                wbad(&r, k * 4, f"expected 4 bytes, fell off end")
+                continue
+            t = ""
+            for i in 0..4:
+                t += (" " if i > 0 else "") + hex2(got.byte(i))
+            wbad(&r, k * 4, f"expected {"magic word 00 61 73 6d" if k == 0 else "version 01 00 00 00"}, found {t}")
+    r.at = min(8, r.end) if r.bad == "" else r.end
+    last = 0
+    bodies = 0
+    seen: [bool] = [false] * 14
+    while r.at < len(s) and r.bad == "":
+        at = r.at
+        id = rd8(s, &r, "section kind")
+        if id > 13:
+            wbad(&r, at, f"unknown section code #0x{hex2(id)}")
+            break
+        n = rdu(s, &r, "section length")
+        if r.bad != "":
+            break
+        if n > len(s) - r.at:
+            at_ = r.at
+            wbad(&r, at_, f"section (code {id}, \"{SECTIONS[id]}\") extends past end of the module (length {n}, remaining bytes {len(s) - r.at})")
+            break
+        q = Rd(r.at, r.at + n, "", 0)
+        if id != 0:
+            if ORDER[id] <= last:
+                wbad(&r, at, f"unexpected section <{SECTIONS[id]}>")
+                break
+            last = ORDER[id]
+            seen[id] = true
+        match id:
+            0:
+                name = rd_name(s, &q, "section name")
+                m.customs.push(WCustom(name, q.at, q.end))
+                q.at = q.end
+            1:
+                read_types(&vm, s, &q, &m)
+            2:
+                read_imports(s, &q, &m)
+            3:
+                bodies = count(s, &q, "functions", FNS_MOST)
+                for i in 0..bodies:
+                    x = type_at(s, &q, m)
+                    if q.bad != "":
+                        break
+                    m.fns.push(x)
+            4:
+                for i in 0..count(s, &q, "table", 100000):
+                    if q.bad != "":
+                        break
+                    more = q.at < q.end and s.byte(q.at) == 0x40         # what is in it at first comes along
+                    if more:
+                        q.at += 1
+                        if rd8(s, &q, "table") != 0:
+                            at_ = q.at - 1
+                            wbad(&q, at_, "expected 0x00 after a table's 0x40")
+                    t = rd_ref(s, &q)
+                    a, b, sh = limits(s, &q, TABLE_MOST, "elements")
+                    from_ = q.at
+                    if more:
+                        const_check(s, &q, &m, t, len(m.globals))
+                    m.tables.push(WTable(t, a, b, from_ if more else -1))
+            5:
+                for i in 0..count(s, &q, "memory", 100000):
+                    if q.bad != "":
+                        break
+                    l = limits(s, &q, PAGES_MOST, "pages")
+                    m.mems.push(WMem(l.0, l.1, l.2))
+                many_memories(&q, m)
+            6:
+                for i in 0..count(s, &q, "globals", 1000000):
+                    if q.bad != "":
+                        break
+                    t = rd_type(s, &q)
+                    can = mutability(s, &q)
+                    from_ = q.at
+                    const_check(s, &q, &m, t, len(m.globals))
+                    m.globals.push(WGlobal(t, can, from_))
+            7:
+                read_exports(s, &q, &m)
+            8:
+                at = q.at
+                m.start = rdu(s, &q, "start function index")
+                if q.bad == "" and m.start >= len(m.fns):
+                    wbad(&q, at, f"start function index {m.start} out of bounds ({len(m.fns)} entries)")
+                elif q.bad == "" and (len(m.types[m.fns[m.start]].ps) > 0 or len(m.types[m.fns[m.start]].rs) > 0):
+                    wbad(&q, at, "invalid start function: non-zero parameter or return count")
+            9:
+                read_elems(s, &q, &m)
+            10:
+                k = count(s, &q, "function body", FNS_MOST)
+                if q.bad == "" and k != bodies:
+                    at_ = q.at
+                    wbad(&q, at_, f"function body count {k} mismatch ({bodies} expected)")
+                for i in 0..k:
+                    if q.bad != "":
+                        break
+                    at = q.at
+                    size = rdu(s, &q, "body size")
+                    if q.bad == "" and size == 0:
+                        wbad(&q, at, "invalid function length 0, must be at least 1")
+                    if q.bad == "" and size > 7654321:
+                        wbad(&q, at, f"size {size} > maximum function size 7654321")
+                    if q.bad == "" and size > q.end - q.at:
+                        at_ = q.at
+                        wbad(&q, at_, f"expected {size} bytes, fell off end")
+                    if q.bad != "":
+                        break
+                    m.bodies.push(q.at)
+                    m.bodies.push(q.at + size)
+                    q.at += size
+            11:
+                k = count(s, &q, "data segments", 100000)
+                if q.bad == "" and m.data_count >= 0 and k != m.data_count:
+                    at_ = q.at
+                    wbad(&q, at_, f"number of data segments (={k}) does not match the number declared in the data count section (={m.data_count})")
+                for i in 0..k:
+                    if q.bad != "":
+                        break
+                    read_data(s, &q, &m)
+            12:
+                m.data_count = count(s, &q, "data segments", 100000)
+            _:
+                for i in 0..count(s, &q, "tag", 1000000):
+                    if q.bad != "":
+                        break
+                    at = q.at
+                    if rd8(s, &q, "exception attribute") != 0:
+                        wbad(&q, at, "exception attribute 1 not supported")
+                    at = q.at
+                    x = type_at(s, &q, m)
+                    if q.bad == "" and len(m.types[x].rs) > 0:
+                        wbad(&q, at, f"tag signature {x} has non-void return")
+                    m.tags.push(x)
+        if q.bad == "" and q.at != q.end:
+            at_ = q.at
+            wbad(&q, at_, f"section was shorter than expected size ({n} bytes expected, {q.at - r.at} decoded)")
+        if q.bad != "":
+            r.bad = q.bad
+            r.bad_at = q.bad_at
+            break
+        r.at = q.end
+    if r.bad == "" and len(m.bodies) / 2 != bodies:
+        wbad(&r, len(s), f"function count is {bodies}, but code section is absent")
+    if r.bad == "" and m.data_count > 0 and not seen[11]:
+        wbad(&r, len(s), "data segments count " + str(m.data_count) + " mismatch (0 expected)")
+    m.bad = r.bad
+    m.bad_at = r.bad_at
+    if m.bad == "":
+        for i in 0..bodies:
+            c = body(m, i, false)
+            if c.bad != "":
+                m.bad = f"Compiling function #{m.fn_imports + i}{fn_name(m, m.fn_imports + i)} failed: {c.bad}"
+                m.bad_at = c.bad_at
+                break
+    m.code = [0] * bodies
+    m.frame = [0] * bodies
+    m.zero = [0] * bodies
+    return m
+
+fn fn_name(m: Mod, i: int) str:                  # by an export, or by the names a toolchain left
+    for c in m.customs:
+        if c.name == "name":
+            q = Rd(c.from_, c.end, "", 0)
+            while q.at < q.end and q.bad == "":
+                id = rd8(m.bytes, &q, "")
+                n = rdu(m.bytes, &q, "")
+                e = min(q.at + n, q.end)
+                if id == 1:
+                    for k in 0..rdu(m.bytes, &q, ""):
+                        x = rdu(m.bytes, &q, "")
+                        t = rd_name(m.bytes, &q, "")
+                        if q.bad != "" or x > i:
+                            break
+                        if x == i:
+                            return f":\"{t}\""
+                q.at = e
+    for e in m.exports:
+        if e.kind == X_FUNC and e.x == i:
+            return f":\"{e.name}\""
+    return ""
+
+fn many_memories(q: mut Rd, m: Mod):
+    if q.bad == "" and len(m.mems) > 1:
+        at_ = q.at
+        wbad(&q, at_, "multiple memories aren't supported yet")
+
+fn type_at(s: str, q: mut Rd, m: Mod) int:
+    at = q.at
+    x = rdu(s, &q, "signature index")
+    if q.bad == "" and x >= len(m.types):
+        wbad(&q, at, f"no signature at index {x} ({len(m.types)} types)")
+        return 0
+    return x if q.bad == "" else 0
+
+fn mutability(s: str, q: mut Rd) bool:
+    at = q.at
+    x = rd8(s, &q, "mutability")
+    if q.bad == "" and x > 1:
+        wbad(&q, at, "invalid mutability bit bitmap" if x > 7 else "shared globals aren't supported yet" if x > 1 and x < 4 else "invalid mutability bit bitmap")
+    return x == 1
+
+fn read_types(vm: mut Vm, s: str, q: mut Rd, m: mut Mod):
+    for i in 0..count(s, &q, "types", 1000000):
+        if q.bad != "":
+            return
+        at = q.at
+        k = rd8(s, &q, "type kind")
+        if k != 0x60:
+            wbad(&q, at, NOT_GC if k in [0x4E, 0x4F, 0x50, 0x5E, 0x5F] else f"unknown type form: {k}, expected 0x60, 0x5f, or 0x5e")
+            return
+        ps: [int] = []
+        rs: [int] = []
+        for j in 0..count(s, &q, "param", 1000):
+            ps.push(rd_type(s, &q))
+        for j in 0..count(s, &q, "return", 1000):
+            rs.push(rd_type(s, &q))
+        m.types.push(WFn(ps, rs, sig_id(&vm, ps, rs)))
+
+fn sig_id(vm: mut Vm, ps: [int], rs: [int]) int:
+    k = ""
+    for x in ps:
+        k += str(x) + ","
+    k += ":"
+    for x in rs:
+        k += str(x) + ","
+    if not (k in vm.wasm.sigs):
+        vm.wasm.sigs[k] = len(vm.wasm.sigs)
+    return vm.wasm.sigs[k]
+
+fn read_imports(s: str, q: mut Rd, m: mut Mod):
+    for i in 0..count(s, &q, "imports", 1000000):
+        if q.bad != "":
+            return
+        a = rd_name(s, &q, "module name")
+        b = rd_name(s, &q, "field name")
+        at = q.at
+        k = rd8(s, &q, "kind")
+        x = 0
+        match k:
+            0:
+                x = type_at(s, &q, m)
+                m.fns.push(x)
+                m.fn_imports += 1
+            1:
+                t = rd_ref(s, &q)
+                n, most, sh = limits(s, &q, TABLE_MOST, "elements")
+                x = len(m.tables)
+                m.tables.push(WTable(t, n, most, -1))
+                m.table_imports += 1
+            2:
+                x = len(m.mems)
+                l = limits(s, &q, PAGES_MOST, "pages")
+                m.mems.push(WMem(l.0, l.1, l.2))
+                m.mem_imports += 1
+                many_memories(&q, m)
+            3:
+                t = rd_type(s, &q)
+                can = mutability(s, &q)
+                x = len(m.globals)
+                m.globals.push(WGlobal(t, can, -1))
+                m.global_imports += 1
+            4:
+                if rd8(s, &q, "exception attribute") != 0:
+                    wbad(&q, at + 1, "exception attribute 1 not supported")
+                x = len(m.tags)
+                m.tags.push(type_at(s, &q, m))
+            _:
+                wbad(&q, at, f"unknown import desc 0x{hex2(k)}")
+        if q.bad == "":
+            m.imports.push(WImport(a, b, k, x))
+
+fn tell_fn(m: mut Mod, i: int):
+    while len(m.told) <= i:
+        m.told.push(false)
+    m.told[i] = true
+
+fn read_exports(s: str, q: mut Rd, m: mut Mod):
+    names: {str: int} = {}
+    for i in 0..count(s, &q, "exports", 1000000):
+        if q.bad != "":
+            return
+        from_ = q.at
+        name = rd_name(s, &q, "field name")
+        at = q.at
+        k = rd8(s, &q, "kind")
+        px = q.at
+        x = rdu(s, &q, "item index")
+        if q.bad != "":
+            return
+        if k > 4:
+            wbad(&q, at, f"invalid export kind 0x{hex2(k)}")
+            return
+        n = [len(m.fns), len(m.tables), len(m.mems), len(m.globals), len(m.tags)][k]
+        if x >= n:
+            what = ["function", "table", "memory", "global", "tag"][k]
+            wbad(&q, px, f"{what} index {x} out of bounds ({n} entries)" if k != 2 else "invalid exported memory index!")
+            return
+        if name in names:
+            old = m.exports[names[name]]
+            kinds = ["function", "table", "memory", "global", "tag"]
+            wbad(&q, from_, f"Duplicate export name '{name}' for {kinds[k]} {x} and {kinds[old.kind]} {old.x}")
+            return
+        names[name] = i
+        if k == X_FUNC:
+            tell_fn(&m, x)
+        m.exports.push(WExport(name, k, x))
+
+fn read_elems(s: str, q: mut Rd, m: mut Mod):
+    for i in 0..count(s, &q, "segment", 10000000):
+        if q.bad != "":
+            return
+        at = q.at
+        f = rdu(s, &q, "flag")
+        if q.bad == "" and f > 7:
+            wbad(&q, at, f"illegal flag value {f}")
+        way = 0 if f & 1 == 0 else 1 if f & 2 == 0 else 2
+        table = 0
+        where = 0
+        if way == 0:
+            at = q.at
+            table = rdu(s, &q, "table index") if f & 2 != 0 else 0
+            if q.bad == "" and table >= len(m.tables):
+                wbad(&q, at, f"out of bounds{"" if f & 2 != 0 else " implicit"} table index {table}")
+                return
+            where = q.at
+            const_check(s, &q, &m, W_I32, len(m.globals))
+        t = W_FUNC
+        exprs = f & 4 != 0
+        if f & 3 != 0:
+            at = q.at
+            if exprs:
+                t = rd_ref(s, &q)
+            elif rd8(s, &q, "element kind") != 0:
+                wbad(&q, at, "illegal element kind 0x" + hex2(s.byte(at)) + ". Must be 0x00")
+        if q.bad == "" and way == 0 and m.tables[table].type_ != t:
+            wbad(&q, at, f"Element segment of type {wtype_name(t)} is not a subtype of referenced table {table} (type {wtype_name(m.tables[table].type_)})")
+        e = WElem(way, table, where, t, [], [])
+        for j in 0..count(s, &q, "elements", TABLE_MOST):
+            if q.bad != "":
+                return
+            if exprs:
+                e.exprs.push(q.at)
+                const_check(s, &q, &m, t, len(m.globals))
+                continue
+            at = q.at
+            x = rdu(s, &q, "function index")
+            if q.bad == "" and x >= len(m.fns):
+                wbad(&q, at, f"function index {x} out of bounds ({len(m.fns)} entries)")
+                return
+            tell_fn(&m, x)
+            e.fns.push(x)
+        m.elems.push(e)
+
+fn read_data(s: str, q: mut Rd, m: mut Mod):
+    at = q.at
+    f = rdu(s, &q, "flag")
+    if q.bad == "" and f > 2:
+        wbad(&q, at, f"illegal flag value {f}")
+    where = 0
+    if f != 1:
+        at = q.at
+        x = rdu(s, &q, "memory index") if f == 2 else 0
+        if q.bad == "" and x >= len(m.mems):
+            wbad(&q, at, f"invalid memory index: {x} (having {len(m.mems)} memories)" if len(m.mems) > 0 else f"invalid memory index: {x} (having 0 memories)")
+            return
+        where = q.at
+        const_check(s, &q, &m, W_I32, len(m.globals))
+    n = rdu(s, &q, "source size")
+    if q.bad == "" and n > q.end - q.at:
+        at_ = q.at
+        wbad(&q, at_, f"expected {n} bytes, fell off end")
+        return
+    m.datas.push(WData(1 if f == 1 else 0, where, q.at, n))
+    q.at += n
+
+# An expression that is worth the same each time: checks it, and goes past its end. It may use the first `known` globals.
+fn const_check(s: str, q: mut Rd, m: mut Mod, want: int, known: int):
+    st: [int] = []
+    while q.bad == "":
+        at = q.at
+        op = rd8(s, &q, "opcode")
+        match op:
+            0x0B:
+                if len(st) != 1:
+                    wbad(&q, at, f"expected 1 elements on the stack for constant expression, found {len(st)}")
+                elif st[0] != want:
+                    wbad(&q, at, f"type error in constant expression[0] (expected {wtype_name(want)}, got {wtype_name(st[0])})")
+                return
+            0x41:
+                rdn(s, &q, 32, true, "immi32")
+                st.push(W_I32)
+            0x42:
+                rdn(s, &q, 64, true, "immi64")
+                st.push(W_I64)
+            0x43:
+                skip(&q, 4, "immf32")
+                st.push(W_F32)
+            0x44:
+                skip(&q, 8, "immf64")
+                st.push(W_F64)
+            0x23:
+                at = q.at
+                x = rdu(s, &q, "global index")
+                if q.bad == "" and x >= known:
+                    wbad(&q, at, f"Invalid global index: {x}")
+                elif q.bad == "" and m.globals[x].can:
+                    wbad(&q, at, "mutable globals cannot be used in constant expressions")
+                elif q.bad == "":
+                    st.push(m.globals[x].type_)
+            0xD0:
+                st.push(heap_type(s, &q))
+            0xD2:
+                at = q.at
+                x = rdu(s, &q, "function index")
+                if q.bad == "" and x >= len(m.fns):
+                    wbad(&q, at, f"function index #{x} is out of bounds")
+                elif q.bad == "":
+                    tell_fn(&m, x)
+                st.push(W_FUNC)
+            0x6A | 0x6B | 0x6C | 0x7C | 0x7D | 0x7E:
+                t = W_I32 if op < 0x70 else W_I64
+                if len(st) < 2 or st[len(st) - 1] != t or st[len(st) - 2] != t:
+                    wbad(&q, at, "type error in constant expression")
+                else:
+                    st.pop()
+            0xFD:
+                if rdu(s, &q, "SIMD opcode") != 12:
+                    wbad(&q, at, "opcode 0xfd is not allowed in constant expressions")
+                skip(&q, 16, "immv128")
+                st.push(W_V128)
+            _:
+                wbad(&q, at, f"opcode 0x{hex2(op)} is not allowed in constant expressions")
+
+fn skip(q: mut Rd, n: int, what: str):
+    if q.end - q.at < n:
+        at_ = q.at
+        wbad(&q, at_, f"expected {n} bytes, fell off end")
+    else:
+        q.at += n
+
+fn heap_type(s: str, q: mut Rd) int:
+    at = q.at
+    x = rdn(s, &q, 33, true, "heap type")
+    if x == -16:
+        return W_FUNC
+    if x == -17:
+        return W_EXTERN
+    if q.bad == "":
+        wbad(&q, at, "typed function references aren't supported yet" if x >= 0 else NOT_GC if x >= -21 and x <= -13 else f"Unknown heap type {x}")
+    return W_FUNC
+
+# ---------------------------------------------------------------- functions
+
+struct WBlock:
+    kind: int                        # the opcode it began with; 5 after an else; -1: the function
+    ps, rs: [int]
+    h, slot: int                     # what is on the stack below it, and its first register
+    start: int                       # where a loop begins
+    fixes: [int]                     # branches to its end
+    never: bool                      # the rest of it isn't reached: its stack has whatever one asks for
+    live: bool                       # it was reached
+    other: int                       # an if's branch to what comes when it isn't so
+
+struct Fun:
+    write: bool
+    live: bool                       # write, and the code can be reached
+    out: [int]
+    last: int                        # the last operation, if it gave a value and nothing jumps to right behind it; or -1
+    ty, own, at, num: [int]          # the stack: types; the registers they have; where they are: that one, a local, or -1: a number
+    top, most: int                   # the next register, the most there were
+    ctl: [WBlock]
+    locals, slots: [int]             # types, registers
+    used: [int]                      # by a local's register: how often it is on the stack
+    pc: int                          # of the operation in the module
+
+struct Ent:
+    ty, own, at, num: int
+
+struct Code:
+    bad: str
+    bad_at: int
+    out: [int]
+    frame, zero: int
+
+fn wide(t: int) int:                             # registers a value takes
+    return 2 if t == W_V128 else 1
+
+fn wput_word(f: mut Fun, w: int):
+    if f.live:
+        f.out.push(w)
+
+fn ins(f: mut Fun, op: int, a: int, b: int, c: int):     # one that gives a value in a
+    if f.live:
+        f.last = len(f.out)
+        f.out.push(op | ((a & 0xFFFF) << 16) | ((b & 0xFFFF) << 32) | ((c & 0xFFFF) << 48))
+
+fn act(f: mut Fun, op: int, a: int, b: int, c: int):     # one that doesn't
+    ins(&f, op, a, b, c)
+    f.last = -1
+
+fn number(f: mut Fun, to: int, x: int):
+    if x == x & LOW32:
+        ins(&f, I_K32, to, x & 0xFFFF, x >>> 16)
+    elif x == (x << 32) >> 32:
+        ins(&f, I_K32S, to, x & 0xFFFF, (x >> 16) & 0xFFFF)
+    else:
+        ins(&f, I_K64, to, 0, 0)
+        wput_word(&f, x)
+
+fn push_ty(f: mut Fun, t: int):                  # in its own register
+    f.ty.push(t)
+    f.own.push(f.top)
+    f.at.push(f.top)
+    f.num.push(0)
+    f.top += wide(t)
+    f.most = max(f.most, f.top)
+
+fn push_local(f: mut Fun, x: int):
+    v_ = f.locals[x]
+    push_ty(&f, v_)
+    s = f.slots[x]
+    f.at[len(f.at) - 1] = s
+    f.used[s] += 1
+
+fn push_num(f: mut Fun, t: int, x: int):
+    push_ty(&f, t)
+    f.at[len(f.at) - 1] = -1
+    f.num[len(f.num) - 1] = x
+
+fn def(f: mut Fun, t: int, op: int, b: int, c: int):
+    v_ = f.top
+    ins(&f, op, v_, b, c)
+    push_ty(&f, t)
+
+fn pull(f: mut Fun) Ent:                         # there is one
+    k = len(f.ty) - 1
+    e = Ent(f.ty[k], f.own[k], f.at[k], f.num[k])
+    if e.at >= 0 and e.at != e.own:
+        f.used[e.at] -= 1
+    f.ty.pop()
+    f.own.pop()
+    f.at.pop()
+    f.num.pop()
+    f.top = e.own
+    return e
+
+fn move_to(f: mut Fun, e: Ent, to: int):
+    if e.at < 0:
+        number(&f, to, e.num)
+    elif e.at != to:
+        ins(&f, I_MOV if e.ty != W_V128 else I_MOV2, to, e.at, 0)
+
+fn reg(f: mut Fun, e: Ent) int:                  # where it is, in a register
+    if e.at >= 0:
+        return e.at
+    number(&f, e.own, e.num)
+    return e.own
+
+fn wsettle(f: mut Fun, i: int):                   # value i goes to its own register
+    if f.at[i] == f.own[i]:
+        return
+    own_ = f.own[i]
+    own_ = f.own[i]
+    move_to(&f, Ent(f.ty[i], own_, f.at[i], f.num[i]), own_)
+    if f.at[i] >= 0:
+        f.used[f.at[i]] -= 1
+    f.at[i] = f.own[i]
+
+fn settle_all(f: mut Fun):
+    for i in f.ctl[len(f.ctl) - 1].h..len(f.ty):
+        wsettle(&f, i)
+    f.last = -1
+
+fn mark_here(f: mut Fun, fixes: [int]):          # branches that lead here
+    for p in fixes:
+        aim(&f, p, len(f.out))
+    f.last = -1
+
+fn aim(f: mut Fun, p: int, to: int):
+    far = to - p - 1
+    if f.out[p] & 1023 == 1023:                  # a word in a table
+        f.out[p] = far
+    else:
+        f.out[p] = f.out[p] & ~(0x3FFFFF << 10) | ((far & 0x3FFFFF) << 10)
+
+fn wbranch(f: mut Fun, op: int, b: int, c: int, to: int):     # to: which of f.ctl
+    if not f.live:
+        return
+    f.last = -1
+    p = len(f.out)
+    f.out.push(op | ((b & 0xFFFF) << 32) | ((c & 0xFFFF) << 48))
+    if f.ctl[to].kind == 3:
+        v_ = f.ctl[to].start
+        aim(&f, p, v_)
+    else:
+        f.ctl[to].fixes.push(p)
+
+# How to branch when it isn't 0: operation, b, c. A comparison that was just written becomes part of the branch.
+fn test(f: mut Fun, e: Ent) (int, int, int):
+    if f.live and f.last >= 0 and e.at == e.own and e.at >= 0 and f.last == len(f.out) - 1:
+        w = f.out[f.last]
+        op = w & 1023
+        b = (w >> 32) & 0xFFFF
+        c = w >>> 48
+        if (w >> 16) & 0xFFFF == e.own:
+            to = I_BRZ if op == 0x45 else I_BR32 + op - 0x46 if op >= 0x46 and op <= 0x4F else I_BR64 + op - 0x51 if op >= 0x51 and op <= 0x5A else I_BRI32 + op - I_CMPI32 if op >= I_CMPI32 and op < I_CMPI32 + 10 else I_BRI64 + op - I_CMPI64 if op >= I_CMPI64 and op < I_CMPI64 + 10 else -1
+            if to >= 0:
+                f.out.pop()
+                f.last = -1
+                return to, b, c
+    return I_BRNZ, reg(&f, e), 0
+
+fn opposite(op: int) int:
+    if op == I_BRNZ or op == I_BRZ:
+        return I_BRNZ + I_BRZ - op
+    at = I_BR32 if op < I_BRI32 else I_BRI32 if op < I_BR64 else I_BR64 if op < I_CMPI64 else I_BRI64
+    return at + INVERSE[op - at]
+
+fn wlabel(c: WBlock) [int]:
+    return c.ps if c.kind == 3 else c.rs
+
+# What a jump to f.ctl[to] takes along goes where it is expected there. Is there anything to do?
+fn must_move(f: Fun, to: int) bool:
+    if to == 0:
+        return true
+    want = len(wlabel(f.ctl[to]))
+    s = f.ctl[to].slot
+    for i in len(f.ty) - want..len(f.ty):
+        if i < 0 or f.at[i] != s:
+            return true
+        s += wide(f.ty[i])
+    return false
+
+fn wjump(f: mut Fun, to: int):                    # with what is on the stack; that stays as it was
+    if not f.live:
+        return
+    n = len(wlabel(f.ctl[to]))
+    k = len(f.ty) - n
+    if to == 0:
+        if n == 0:
+            act(&f, I_RET, 0, 0, 0)
+        elif n == 1 and f.ty[k] != W_V128:
+            e = Ent(f.ty[k], f.own[k], f.at[k], f.num[k])
+            b = reg(&f, e)
+            act(&f, I_RET1, 0, b, 0)
+        else:
+            regs = 0
+            for i in k..k + n:
+                e = Ent(f.ty[i], f.own[i], f.at[i], f.num[i])
+                move_to(&f, e, e.own)
+                regs += wide(e.ty)
+            own_ = f.own[k]
+            act(&f, I_RETN, 0, own_, regs)
+        return
+    s = f.ctl[to].slot
+    for i in k..k + n:
+        e = Ent(f.ty[i], f.own[i], f.at[i], f.num[i])
+        move_to(&f, e, s)
+        s += wide(e.ty)
+    wbranch(&f, I_BR, 0, 0, to)
+
+fn numeric(op: int) (int, int, bool):            # operands' type, the result's, two operands?
+    if op == 0x45:
+        return W_I32, W_I32, false
+    if op <= 0x4F:
+        return W_I32, W_I32, true
+    if op == 0x50:
+        return W_I64, W_I32, false
+    if op <= 0x5A:
+        return W_I64, W_I32, true
+    if op <= 0x60:
+        return W_F32, W_I32, true
+    if op <= 0x66:
+        return W_F64, W_I32, true
+    if op <= 0x69:
+        return W_I32, W_I32, false
+    if op <= 0x78:
+        return W_I32, W_I32, true
+    if op <= 0x7B:
+        return W_I64, W_I64, false
+    if op <= 0x8A:
+        return W_I64, W_I64, true
+    if op <= 0x91:
+        return W_F32, W_F32, false
+    if op <= 0x98:
+        return W_F32, W_F32, true
+    if op <= 0x9F:
+        return W_F64, W_F64, false
+    if op <= 0xA6:
+        return W_F64, W_F64, true
+    a = 0
+    b = 0
+    match op:
+        0xA7:
+            a = W_I64
+            b = W_I32
+        0xA8 | 0xA9 | 0xBC:
+            a = W_F32
+            b = W_I32
+        0xAA | 0xAB:
+            a = W_F64
+            b = W_I32
+        0xAC | 0xAD:
+            a = W_I32
+            b = W_I64
+        0xAE | 0xAF:
+            a = W_F32
+            b = W_I64
+        0xB0 | 0xB1 | 0xBD:
+            a = W_F64
+            b = W_I64
+        0xB2 | 0xB3 | 0xBE:
+            a = W_I32
+            b = W_F32
+        0xB4 | 0xB5:
+            a = W_I64
+            b = W_F32
+        0xB6:
+            a = W_F64
+            b = W_F32
+        0xB7 | 0xB8:
+            a = W_I32
+            b = W_F64
+        0xB9 | 0xBA | 0xBF:
+            a = W_I64
+            b = W_F64
+        0xBB:
+            a = W_F32
+            b = W_F64
+        0xC0 | 0xC1:
+            a = W_I32
+            b = W_I32
+        _:
+            a = W_I64
+            b = W_I64
+    return a, b, false
+
+fn two(f: mut Fun, op: int, t: int, x0: Ent, y0: Ent):   # x op y: with a small number in the operation if there is one
+    x = x0
+    y = y0
+    o = op
+    is32 = o <= 0x4F or o >= 0x67 and o <= 0x78
+    compares = o <= 0x5A
+    whole = compares or is32 or o >= 0x79 and o <= 0x8A
+    if whole and x.at < 0 and y.at >= 0:         # the number second
+        base = 0x46 if is32 else 0x51
+        if compares:
+            o = base + SWAPPED[o - base]
+        if compares or o == 0x6A or o == 0x6C or o >= 0x71 and o <= 0x73 or o == 0x7C or o == 0x7E or o >= 0x83 and o <= 0x85:
+            y = x0
+            x = y0
+    if whole and y.at < 0:
+        n = (y.num << 32) >> 32 if is32 else y.num
+        i = o - 0x6A if is32 else o - 0x7C       # add sub mul div_s div_u rem_s rem_u and or xor shl shr_s shr_u
+        k = o - 0x46 + I_CMPI32 if is32 else o - 0x51 + I_CMPI64
+        if not compares:
+            k = 0 if i == 0 or i == 1 else 7 if i == 2 else i - 6 if i >= 7 and i <= 12 else -1
+            k = k if k < 0 else k + (I_IMM32 if is32 else I_IMM64)
+            n = -n if i == 1 else n
+        if k >= 0 and n >= -32768 and n <= 32767:
+            b = reg(&f, x)
+            def(&f, t, k, b, n)
+            return
+    b = reg(&f, x)
+    c = reg(&f, y)
+    def(&f, t, o, b, c)
+
+fn block_type(s: str, q: mut Rd, m: Mod) ([int], [int]):
+    none: [int] = []
+    if q.at < q.end and s.byte(q.at) == 0x40:
+        q.at += 1
+        return none, none
+    if q.at < q.end and s.byte(q.at) & 0xC0 == 0x40:
+        return none, [rd_type(s, &q)]
+    at = q.at
+    x = rdn(s, &q, 33, true, "block type index")
+    if q.bad != "":
+        return none, none
+    if x < 0 or x >= len(m.types):
+        wbad(&q, at, f"block type index {x} is not a signature definition")
+        return none, none
+    return m.types[x].ps, m.types[x].rs
+
+const NAMES_LOAD = [W_I32, W_I64, W_F32, W_F64, W_I32, W_I32, W_I32, W_I32, W_I64, W_I64, W_I64, W_I64, W_I64, W_I64]
+const OPS_LOAD = [I_LD32, I_LD64, I_LD32, I_LD64, I_LD8S, I_LD8U, I_LD16S, I_LD16U, I_LD8L, I_LD8U, I_LD16L, I_LD16U, I_LD32L, I_LD32]
+const ALIGN_LOAD = [2, 3, 2, 3, 0, 0, 1, 1, 0, 0, 1, 1, 2, 2]
+const TYPES_STORE = [W_I32, W_I64, W_F32, W_F64, W_I32, W_I32, W_I64, W_I64, W_I64]
+const OPS_STORE = [I_ST32, I_ST64, I_ST32, I_ST64, I_ST8, I_ST16, I_ST8, I_ST16, I_ST32]
+const ALIGN_STORE = [2, 3, 2, 3, 0, 1, 0, 1, 2]
+
+fn pop(f: mut Fun, q: mut Rd, want: int, k: int, op: str) Ent:       # W_ANY: of any type
+    c = len(f.ctl) - 1
+    if len(f.ty) <= f.ctl[c].h:
+        if not f.ctl[c].never:
+            wbad(&q, f.pc, f"not enough arguments on the stack for {op} (need {k + 1}, got {k})")
+        return Ent(want, f.top, f.top, 0)
+    e = pull(&f)
+    if want != W_ANY and e.ty != want and e.ty != W_ANY:
+        wbad(&q, f.pc, f"{op}[{k}] expected type {wtype_name(want)}, found value of type {wtype_name(e.ty)}")
+    return e
+
+# The top of the stack must have these types. Values that aren't there, in code that is never reached, are put there.
+fn expect(f: mut Fun, q: mut Rd, types: [int], what: str):
+    c = len(f.ctl) - 1
+    n = len(types)
+    have = len(f.ty) - f.ctl[c].h
+    if have < n:
+        if not f.ctl[c].never:
+            wbad(&q, f.pc, f"expected {n} elements on the stack for {what}, found {have}")
+            return
+        kept: [int] = []
+        while len(f.ty) > f.ctl[c].h:
+            kept.push(pull(&f).ty)
+        for i in 0..n - have:
+            push_ty(&f, types[i])
+        for t in kept.reversed():
+            push_ty(&f, t)
+    for i in 0..n:
+        t = f.ty[len(f.ty) - n + i]
+        if t != types[i]:
+            if t != W_ANY:
+                wbad(&q, f.pc, f"type error in {what}[{i}] (expected {wtype_name(types[i])}, got {wtype_name(t)})")
+                return
+            f.ty[len(f.ty) - n + i] = types[i]
+
+fn never(f: mut Fun):                            # what follows isn't reached
+    c = len(f.ctl) - 1
+    while len(f.ty) > f.ctl[c].h:
+        pull(&f)
+    f.top = f.ctl[c].slot
+    f.ctl[c].never = true
+    f.live = false
+    f.last = -1
+
+fn wenter(f: mut Fun, q: mut Rd, kind: int, ps: [int], rs: [int]):
+    expect(&f, &q, ps, "block")
+    if q.bad != "":
+        return
+    settle_all(&f)
+    h = len(f.ty) - len(ps)
+    f.ctl.push(WBlock(kind, ps, rs, h, f.own[h] if len(ps) > 0 else f.top, len(f.out), [], false, f.live, -1))
+
+fn address(s: str, f: mut Fun, q: mut Rd, m: Mod, most: int) int:     # a memory operand's offset
+    if len(m.mems) == 0:
+        at_ = q.at
+        wbad(&q, at_, "memory index 0 exceeds number of declared memories (0)")
+        return 0
+    at = q.at
+    a = rdu(s, &q, "alignment")
+    if q.bad == "" and a & 64 != 0 and a < 128:
+        wbad(&q, at, "multiple memories aren't supported yet")
+    if q.bad == "" and a > most:
+        wbad(&q, at, f"invalid alignment; expected maximum alignment is {most}, actual alignment is {a}")
+    return rdu(s, &q, "offset")
+
+fn near(f: mut Fun, e: Ent, far: int) (int, int):        # register, offset
+    b = reg(&f, e)
+    if far <= 0xFFFF:
+        return b, far
+    ins(&f, I_FAR, e.own, b, 0)
+    wput_word(&f, far)
+    f.last = -1
+    return e.own, 0
+
+fn set_local(f: mut Fun, x: int, e: Ent):
+    s = f.slots[x]
+    if f.used[s] > 0:                            # its old value is still on the stack
+        for i in 0..len(f.at):
+            if f.at[i] == s:
+                wsettle(&f, i)
+        f.last = -1
+    elif f.live and f.last >= 0 and e.at == e.own and e.ty != W_V128 and (f.out[f.last] >> 16) & 0xFFFF == e.own:
+        f.out[f.last] = f.out[f.last] & ~(0xFFFF << 16) | (s << 16)
+        f.last = -1
+        return
+    move_to(&f, e, s)
+    f.last = -1
+
+fn call_args(f: mut Fun, q: mut Rd, t: WFn, name: str) int:         # the arguments, in their own registers: the first
+    c = len(f.ctl) - 1
+    have = len(f.ty) - f.ctl[c].h
+    if have < len(t.ps) and not f.ctl[c].never:
+        wbad(&q, f.pc, f"not enough arguments on the stack for {name} (need {len(t.ps)}, got {have})")
+        return 0
+    if have >= len(t.ps):
+        for i in 0..len(t.ps):
+            x = f.ty[len(f.ty) - len(t.ps) + i]
+            if x != t.ps[i] and x != W_ANY:
+                wbad(&q, f.pc, f"{name}[{i}] expected type {wtype_name(t.ps[i])}, found value of type {wtype_name(x)}")
+                return 0
+    expect(&f, &q, t.ps, name)
+    if q.bad != "":
+        return 0
+    for i in len(f.ty) - len(t.ps)..len(f.ty):
+        wsettle(&f, i)
+    for i in 0..len(t.ps):
+        pull(&f)
+    return f.top
+
+fn results(f: mut Fun, rs: [int]):
+    f.last = -1
+    for t in rs:
+        push_ty(&f, t)
+
+fn depth(s: str, f: Fun, q: mut Rd) int:         # a label, as a place in f.ctl
+    at = q.at
+    n = rdu(s, &q, "branch depth")
+    if q.bad == "" and n >= len(f.ctl):
+        wbad(&q, at, f"invalid branch depth: {n}")
+        return 0
+    return len(f.ctl) - 1 - n if q.bad == "" else 0
+
+fn wslow(f: mut Fun, what: int, a: int, b: int, c: int, x: int, y: int):
+    act(&f, I_SLOW, a, b, c)
+    wput_word(&f, what | (x << 8) | (y << 36))
+
+fn index(s: str, q: mut Rd, n: int, what: str) int:
+    at = q.at
+    x = rdu(s, &q, what + " index")
+    if q.bad == "" and x >= n:
+        wbad(&q, at, f"{what} index {x} exceeds number of declared {what}s ({n})" if what == "table" else f"Invalid {what} index: {x}")
+        return 0
+    return x if q.bad == "" else 0
+
+fn body(m: Mod, k: int, write: bool) Code:
+    s = m.bytes
+    q = Rd(m.bodies[k * 2], m.bodies[k * 2 + 1], "", 0)
+    t = m.types[m.fns[m.fn_imports + k]]
+    none: [int] = []
+    f = Fun(write, write, [], -1, [], [], [], [], 0, 0, [], t.ps, [], [], q.at)
+    at = q.at
+    groups = rdu(s, &q, "local decls count")
+    for i in 0..groups:
+        at = q.at
+        n = rdu(s, &q, "local count")
+        if q.bad == "" and n + len(f.locals) > 50000:
+            wbad(&q, at, "local count too large")
+        if q.bad != "":
+            break
+        x = rd_type(s, &q)
+        for j in 0..n:
+            f.locals.push(x)
+    params = 0
+    for i in 0..len(f.locals):
+        x = f.locals[i]
+        f.slots.push(f.top)
+        f.top += wide(x)
+        if i < len(t.ps):
+            params = f.top
+    f.used = [0] * f.top
+    f.most = f.top
+    regs = f.top
+    f.ctl.push(WBlock(-1, none, t.rs, 0, f.top, 0, [], false, true, -1))
+    while q.bad == "" and len(f.ctl) > 0:
+        f.pc = q.at
+        if q.at >= q.end:
+            v_ = q.end
+            wbad(&q, v_, "function body must end with \"end\" opcode")
+            break
+        op = s.byte(q.at)
+        q.at += 1
+        if op >= 0x45 and op <= 0xC4:
+            a, b, both = numeric(op)
+            if both:
+                y = pop(&f, &q, a, 1, op_name(op))
+                x = pop(&f, &q, a, 0, op_name(op))
+                if q.bad == "" and f.live:
+                    two(&f, op, b, x, y)
+                else:
+                    push_ty(&f, b)
+                continue
+            x = pop(&f, &q, a, 0, op_name(op))
+            if not f.live or q.bad != "":
+                push_ty(&f, b)
+                continue
+            r = reg(&f, x)
+            if op == 0xAD or op >= 0xBC and op <= 0xBF:      # the bits stay as they are
+                if r != x.own:
+                    push_ty(&f, b)
+                    i = len(f.at) - 1
+                    f.at[i] = r
+                    f.used[r] += 1
+                else:
+                    push_ty(&f, b)
+                continue
+            if op == 0x45 and f.last == len(f.out) - 1 and f.last >= 0 and r == x.own:       # not (x < y)
+                w = f.out[f.last]
+                o = w & 1023
+                base = 0x46 if o >= 0x46 and o <= 0x4F else 0x51 if o >= 0x51 and o <= 0x5A else I_CMPI32 if o >= I_CMPI32 and o < I_CMPI32 + 10 else I_CMPI64 if o >= I_CMPI64 and o < I_CMPI64 + 10 else 0
+                if base > 0 and (w >> 16) & 0xFFFF == r:
+                    f.out[f.last] = w - o + base + INVERSE[o - base]
+                    push_ty(&f, b)
+                    continue
+            def(&f, b, op, r, 0)
+            continue
+        match op:
+            0x00:
+                act(&f, I_TRAP, 0, 0, 0)
+                never(&f)
+            0x01:
+                pass
+            0x02 | 0x03:
+                ps, rs = block_type(s, &q, m)
+                wenter(&f, &q, op, ps, rs)
+            0x04:
+                ps, rs = block_type(s, &q, m)
+                e = pop(&f, &q, W_I32, 0, "if")
+                if q.bad == "":
+                    o, b, c = test(&f, e) if f.live else (0, 0, 0)
+                    wenter(&f, &q, 4, ps, rs)
+                    if f.live and q.bad == "":
+                        f.ctl[len(f.ctl) - 1].other = len(f.out)
+                        f.out.push(opposite(o) | (b << 32) | (c << 48))
+            0x05:
+                i = len(f.ctl) - 1
+                if f.ctl[i].kind != 4:
+                    wbad(&q, f.pc, "else does not match an if")
+                    break
+                close(&f, &q)
+                if q.bad != "":
+                    break
+                if f.live:
+                    wbranch(&f, I_BR, 0, 0, i)
+                while len(f.ty) > f.ctl[i].h:
+                    pull(&f)
+                f.live = f.ctl[i].live
+                if f.live:
+                    mark_here(&f, [f.ctl[i].other])
+                f.last = -1
+                f.ctl[i].kind = 5
+                f.ctl[i].never = false
+                f.ctl[i].other = -1
+                v_ = f.ctl[i].ps
+                results(&f, v_)
+            0x0B:
+                close(&f, &q)
+                if q.bad != "":
+                    break
+                i = len(f.ctl) - 1
+                c = f.ctl[i]
+                if c.kind == 4 and c.ps != c.rs:
+                    wbad(&q, f.pc, f"type error in branch[0] (expected {wtype_name(c.rs[0]) if len(c.rs) > 0 else "<end>"}, got {wtype_name(c.ps[0]) if len(c.ps) > 0 else "<end>"})")
+                    break
+                if i == 0:
+                    if f.live:
+                        wjump(&f, 0)
+                    f.ctl.pop()
+                    if q.at != q.end:
+                        wbad(&q, f.pc, "operators remaining after end of function")
+                    break
+                if c.other >= 0:
+                    f.live = true
+                    mark_here(&f, [c.other])
+                if len(c.fixes) > 0:
+                    f.live = true
+                    mark_here(&f, c.fixes)
+                f.last = -1
+                while len(f.ty) > c.h:
+                    pull(&f)
+                f.ctl.pop()
+                results(&f, c.rs)
+            0x0C:
+                to = depth(s, f, &q)
+                if q.bad == "":
+                    expect(&f, &q, wlabel(f.ctl[to]), "branch")
+                if q.bad == "":
+                    wjump(&f, to)
+                    never(&f)
+            0x0D:
+                to = depth(s, f, &q)
+                e = pop(&f, &q, W_I32, 0, "br_if")
+                if q.bad == "":
+                    expect(&f, &q, wlabel(f.ctl[to]), "branch")
+                if q.bad == "" and f.live:
+                    o, b, c = test(&f, e)
+                    if must_move(f, to):
+                        p = len(f.out)
+                        f.out.push(opposite(o) | (b << 32) | (c << 48))
+                        wjump(&f, to)
+                        mark_here(&f, [p])
+                    else:
+                        wbranch(&f, o, b, c, to)
+            0x0E:
+                n = rdu(s, &q, "table count")
+                if q.bad == "" and n > 65520:
+                    wbad(&q, f.pc + 1, f"invalid table count (> max br_table size): {n}")
+                e = pop(&f, &q, W_I32, 0, "br_table")
+                tos: [int] = []
+                for i in 0..n + 1:
+                    to = depth(s, f, &q)
+                    if q.bad != "":
+                        break
+                    if len(tos) > 0 and len(wlabel(f.ctl[to])) != len(wlabel(f.ctl[tos[0]])):
+                        wbad(&q, f.pc, f"br_table: label arity inconsistent with previous {len(wlabel(f.ctl[tos[0]]))}")
+                    if i == 0 or to != tos[i - 1]:
+                        was = [f.ty, f.own, f.at, f.num]      # (each looks at the stack as it was)
+                        top = f.top
+                        expect(&f, &q, wlabel(f.ctl[to]), "branch")
+                        f.ty = was[0]
+                        f.own = was[1]
+                        f.at = was[2]
+                        f.num = was[3]
+                        f.top = top
+                    tos.push(to)
+                if q.bad == "" and f.live:
+                    b = reg(&f, e)
+                    act(&f, I_TABLE, 0, b, 0)
+                    i = len(f.out) - 1
+                    f.out[i] = f.out[i] | (n << 10)
+                    away: {int: int} = {}
+                    table = len(f.out)
+                    for to in tos:
+                        f.out.push(1023)
+                    for i, to in tos:
+                        if not must_move(f, to):
+                            if f.ctl[to].kind == 3:
+                                v_ = f.ctl[to].start
+                                aim(&f, table + i, v_)
+                            else:
+                                f.ctl[to].fixes.push(table + i)
+                            continue
+                        if not (to in away):
+                            away[to] = len(f.out)
+                            wjump(&f, to)
+                        aim(&f, table + i, away[to])
+                if q.bad == "":
+                    never(&f)
+            0x0F:
+                expect(&f, &q, t.rs, "return")
+                if q.bad == "":
+                    wjump(&f, 0)
+                    never(&f)
+            0x10 | 0x12:
+                x = index(s, &q, len(m.fns), "function")
+                if q.bad != "":
+                    break
+                w = m.types[m.fns[x]]
+                b = call_args(&f, &q, w, "call" if op == 0x10 else "return_call")
+                if op == 0x12 and q.bad == "" and w.rs != t.rs:
+                    wbad(&q, f.pc, "return_call: tail call type error")
+                if q.bad != "":
+                    break
+                act(&f, I_CALL if op == 0x10 else I_TAIL, 0, b, 0)
+                if f.live:
+                    f.out[len(f.out) - 1] = f.out[len(f.out) - 1] | (x << 10)
+                if op == 0x10:
+                    results(&f, w.rs)
+                else:
+                    never(&f)
+            0x11 | 0x13:
+                x = type_at(s, &q, m)
+                tab = index(s, &q, len(m.tables), "table")
+                if q.bad == "" and m.tables[tab].type_ != W_FUNC:
+                    wbad(&q, f.pc, f"call_indirect: immediate table #{tab} is not of function type")
+                if q.bad != "":
+                    break
+                name = "call_indirect" if op == 0x11 else "return_call_indirect"
+                e = pop(&f, &q, W_I32, len(m.types[x].ps), name)
+                i = reg(&f, e) if f.live else 0
+                w = m.types[x]
+                b = call_args(&f, &q, w, name)
+                if op == 0x13 and q.bad == "" and w.rs != t.rs:
+                    wbad(&q, f.pc, "return_call_indirect: tail call return type mismatch")
+                if q.bad != "":
+                    break
+                act(&f, I_CALLX if op == 0x11 else I_TAILX, 0, b, i)
+                wput_word(&f, w.id | (tab << 32))
+                if op == 0x11:
+                    results(&f, w.rs)
+                else:
+                    never(&f)
+            0x1A:
+                pop(&f, &q, W_ANY, 0, "drop")
+            0x1B | 0x1C:
+                want = W_ANY
+                if op == 0x1C:
+                    at = q.at
+                    if rdu(s, &q, "number of select types") != 1 and q.bad == "":
+                        wbad(&q, at, "Invalid number of types. Select accepts exactly one type")
+                    want = rd_type(s, &q)
+                c = pop(&f, &q, W_I32, 2, "select")
+                y = pop(&f, &q, want, 1, "select")
+                x = pop(&f, &q, want, 0, "select")
+                if want == W_ANY:
+                    want = x.ty if x.ty != W_ANY else y.ty
+                    if q.bad == "" and (want == W_FUNC or want == W_EXTERN):
+                        wbad(&q, f.pc, "select without type is restricted to number and simd types")
+                    if q.bad == "" and y.ty != want and y.ty != W_ANY:
+                        wbad(&q, f.pc, f"select[1] expected type {wtype_name(want)}, found value of type {wtype_name(y.ty)}")
+                if q.bad == "" and f.live:
+                    a = reg(&f, x)
+                    b = reg(&f, y)
+                    r = reg(&f, c)
+                    v_ = f.top
+                    ins(&f, I_SELECT if want != W_V128 else I_SELECT2, v_, b, r)
+                    f.out.push(a)
+                push_ty(&f, want)
+            0x20:
+                x = index(s, &q, len(f.locals), "local")
+                if q.bad == "":
+                    push_local(&f, x)
+            0x21 | 0x22:
+                x = index(s, &q, len(f.locals), "local")
+                if q.bad != "":
+                    break
+                v_ = f.locals[x]
+                e = pop(&f, &q, v_, 0, "local.set" if op == 0x21 else "local.tee")
+                if q.bad == "" and f.live:
+                    set_local(&f, x, e)
+                if op == 0x22:
+                    push_local(&f, x)
+            0x23 | 0x24:
+                x = index(s, &q, len(m.globals), "global")
+                if q.bad != "":
+                    break
+                g = m.globals[x].type_
+                if op == 0x24:
+                    if not m.globals[x].can:
+                        wbad(&q, f.pc, f"immutable global #{x} cannot be assigned")
+                    e = pop(&f, &q, g, 0, "global.set")
+                    a = reg(&f, e) if f.live else 0
+                    if g == W_EXTERN or g == W_FUNC:
+                        wslow(&f, SL_XSET, a, 0, 0, x, 0)
+                    else:
+                        act(&f, I_GSET, a, x & 0xFFFF, x >> 16)
+                    continue
+                if g == W_EXTERN:
+                    v_ = f.top
+                    wslow(&f, SL_XGET, v_, 0, 0, x, 0)
+                else:
+                    v_ = f.top
+                    ins(&f, I_GGET, v_, x & 0xFFFF, x >> 16)
+                push_ty(&f, g)
+            0x25:
+                x = index(s, &q, len(m.tables), "table")
+                e = pop(&f, &q, W_I32, 0, "table.get")
+                if q.bad != "":
+                    break
+                b = reg(&f, e) if f.live else 0
+                v_ = f.top
+                wslow(&f, SL_TGET, v_, b, 0, x, 0)
+                push_ty(&f, m.tables[x].type_)
+            0x26:
+                x = index(s, &q, len(m.tables), "table")
+                if q.bad != "":
+                    break
+                e = pop(&f, &q, m.tables[x].type_, 1, "table.set")
+                i = pop(&f, &q, W_I32, 0, "table.set")
+                if f.live:
+                    a = reg(&f, i)
+                    b = reg(&f, e)
+                    wslow(&f, SL_TSET, a, b, 0, x, 0)
+            0x3F | 0x40:
+                at = q.at
+                x = rd8(s, &q, "memory index")
+                if q.bad == "" and len(m.mems) == 0:
+                    wbad(&q, at, "memory index 0 exceeds number of declared memories (0)")
+                if q.bad == "" and x != 0:
+                    wbad(&q, at, f"memory index {x} exceeds number of declared memories (1)")
+                if op == 0x3F:
+                    def(&f, W_I32, I_SIZE, 0, 0)
+                else:
+                    e = pop(&f, &q, W_I32, 0, "memory.grow")
+                    b = reg(&f, e) if f.live else 0
+                    def(&f, W_I32, I_GROW, b, 0)
+                    f.last = -1
+            0x41:
+                push_num(&f, W_I32, rdn(s, &q, 32, true, "immi32") & LOW32)
+            0x42:
+                push_num(&f, W_I64, rdn(s, &q, 64, true, "immi64"))
+            0x43 | 0x44:
+                n = 4 if op == 0x43 else 8
+                p = q.at
+                skip(&q, n, "immf32")
+                x = 0
+                if q.bad == "":
+                    for i in 0..n:
+                        x |= s.byte(p + i) << (i * 8)
+                push_num(&f, W_F32 if n == 4 else W_F64, x)
+            0xD0:
+                x = heap_type(s, &q)
+                push_num(&f, x, 0)
+            0xD1:
+                e = pop(&f, &q, W_ANY, 0, "ref.is_null")
+                if q.bad == "" and e.ty != W_FUNC and e.ty != W_EXTERN and e.ty != W_ANY:
+                    wbad(&q, f.pc, f"ref.is_null[0] expected reference type, found value of type {wtype_name(e.ty)}")
+                b = reg(&f, e) if f.live else 0
+                def(&f, W_I32, 0x50, b, 0)
+            0xD2:
+                x = index(s, &q, len(m.fns), "function")
+                if q.bad == "" and not (x < len(m.told) and m.told[x]):
+                    wbad(&q, f.pc, f"undeclared reference to function #{x}")
+                v_ = f.top
+                wslow(&f, SL_REF, v_, 0, 0, x, 0)
+                push_ty(&f, W_FUNC)
+            0xFC:
+                more_ops(s, &f, &q, m)
+            0xFD:
+                wbad(&q, f.pc, "SIMD isn't supported yet")
+            0xFE:
+                wbad(&q, f.pc, "threads (atomic operations) aren't supported yet")
+            0xFB:
+                wbad(&q, f.pc, NOT_GC)
+            0x06 | 0x07 | 0x08 | 0x09 | 0x0A | 0x18 | 0x19 | 0x1F:
+                wbad(&q, f.pc, "exception handling isn't supported yet")
+            0x14 | 0x15 | 0xD3 | 0xD4 | 0xD5 | 0xD6:
+                wbad(&q, f.pc, "typed function references aren't supported yet")
+            _:
+                if op >= 0x28 and op <= 0x35:
+                    i = op - 0x28
+                    far = address(s, &f, &q, m, ALIGN_LOAD[i])
+                    e = pop(&f, &q, W_I32, 0, op_name(op))
+                    if f.live and q.bad == "":
+                        b, c = near(&f, e, far)
+                        v_ = f.top
+                        ins(&f, OPS_LOAD[i], v_, b, c)
+                    push_ty(&f, NAMES_LOAD[i])
+                elif op >= 0x36 and op <= 0x3E:
+                    i = op - 0x36
+                    far = address(s, &f, &q, m, ALIGN_STORE[i])
+                    y = pop(&f, &q, TYPES_STORE[i], 1, op_name(op))
+                    e = pop(&f, &q, W_I32, 0, op_name(op))
+                    if f.live and q.bad == "":
+                        a = reg(&f, y)
+                        b, c = near(&f, e, far)
+                        act(&f, OPS_STORE[i], a, b, c)
+                else:
+                    wbad(&q, f.pc, f"invalid opcode 0x{hex2(op)}")
+    if q.bad == "" and f.most > 65000:
+        wbad(&q, f.pc, "the function has too many locals and values")
+    if q.bad == "" and len(f.out) > 2000000:
+        wbad(&q, f.pc, "the function is too large")
+    return Code(q.bad, q.bad_at, f.out, f.most, regs - params)
+
+# The end of a block, or of an if's first half: its results are where they should be.
+fn close(f: mut Fun, q: mut Rd):
+    i = len(f.ctl) - 1
+    n = len(f.ctl[i].rs)
+    have = len(f.ty) - f.ctl[i].h
+    if have > n:
+        wbad(&q, f.pc, f"expected {n} elements on the stack for fallthru, found {have}")
+        return
+    v_ = f.ctl[i].rs
+    expect(&f, &q, v_, "fallthru")
+    if q.bad == "" and i > 0:
+        settle_all(&f)
+
+fn more_ops(s: str, f: mut Fun, q: mut Rd, m: Mod):
+    op = rdu(s, &q, "prefixed opcode index")
+    if q.bad != "":
+        return
+    if op < 8:
+        name = ["i32.trunc_sat_f32_s", "i32.trunc_sat_f32_u", "i32.trunc_sat_f64_s", "i32.trunc_sat_f64_u", "i64.trunc_sat_f32_s", "i64.trunc_sat_f32_u", "i64.trunc_sat_f64_s", "i64.trunc_sat_f64_u"][op]
+        e = pop(&f, &q, W_F32 if op & 2 == 0 else W_F64, 0, name)
+        b = reg(&f, e) if f.live else 0
+        def(&f, W_I32 if op < 4 else W_I64, I_SAT + op, b, 0)
+        return
+    if op > 17:
+        wbad(&q, f.pc, f"invalid numeric opcode 0xfc{hex2(op)}")
+        return
+    x = 0
+    y = 0
+    if op >= 8 and op <= 11:
+        if op == 8 or op == 9:
+            at = q.at
+            if m.data_count < 0:
+                wbad(&q, at, "data count section required")
+                return
+            x = rdu(s, &q, "data segment index")
+            if q.bad == "" and x >= m.data_count:
+                wbad(&q, at, f"invalid data segment index: {x}")
+        if op != 9:
+            for i in 0..2 if op == 10 else 1:
+                at = q.at
+                if rdu(s, &q, "memory index") != 0 or len(m.mems) == 0:
+                    wbad(&q, at, f"memory index 0 exceeds number of declared memories ({len(m.mems)})")
+    elif op == 12 or op == 13:
+        at = q.at
+        x = rdu(s, &q, "element segment index")
+        if q.bad == "" and x >= len(m.elems):
+            wbad(&q, at, f"invalid element segment index: {x}")
+        if op == 12:
+            y = index(s, &q, len(m.tables), "table")
+            if q.bad == "" and m.elems[x].type_ != m.tables[y].type_:
+                wbad(&q, at, f"table {y} is not a super-type of elem segment {x}")
+    else:
+        at = q.at
+        x = index(s, &q, len(m.tables), "table")
+        if op == 14:
+            y = index(s, &q, len(m.tables), "table")
+            if q.bad == "" and m.tables[x].type_ != m.tables[y].type_:
+                wbad(&q, at, f"table {x} is not a super-type of table {y}")
+    if q.bad != "":
+        return
+    what = 0
+    name = ""
+    types = [W_I32, W_I32, W_I32]
+    gives = false
+    match op:
+        8:
+            what = SL_INIT
+            name = "memory.init"
+        9:
+            what = SL_DROP
+            types = []
+        10:
+            what = SL_COPY
+            name = "memory.copy"
+        11:
+            what = SL_FILL
+            name = "memory.fill"
+        12:
+            what = SL_TINIT
+            name = "table.init"
+        13:
+            what = SL_EDROP
+            types = []
+        14:
+            what = SL_TCOPY
+            name = "table.copy"
+        15:
+            what = SL_TGROW
+            name = "table.grow"
+            types = [m.tables[x].type_, W_I32]
+            gives = true
+        16:
+            what = SL_TSIZE
+            types = []
+            gives = true
+        _:
+            what = SL_TFILL
+            name = "table.fill"
+            types = [W_I32, m.tables[x].type_, W_I32]
+    es: [Ent] = []
+    for i in 0..len(types):
+        k = len(types) - 1 - i
+        es.push(pop(&f, &q, types[k], k, name))
+    if q.bad != "":
+        return
+    r = [0, 0, 0]
+    if f.live:
+        for i in 0..len(es):
+            r[i] = reg(&f, es[len(es) - 1 - i])
+    if gives:                                    # its result goes to a; what it takes is in b and c
+        v_ = f.top
+        wslow(&f, what, v_, r[0], r[1], x, y)
+        push_ty(&f, W_I32)
+    else:
+        wslow(&f, what, r[0], r[1], r[2], x, y)
+
+fn op_name(op: int) str:                         # 0x28..0xC4
+    return "i32.load i64.load f32.load f64.load i32.load8_s i32.load8_u i32.load16_s i32.load16_u i64.load8_s i64.load8_u i64.load16_s i64.load16_u i64.load32_s i64.load32_u i32.store i64.store f32.store f64.store i32.store8 i32.store16 i64.store8 i64.store16 i64.store32 memory.size memory.grow i32.const i64.const f32.const f64.const i32.eqz i32.eq i32.ne i32.lt_s i32.lt_u i32.gt_s i32.gt_u i32.le_s i32.le_u i32.ge_s i32.ge_u i64.eqz i64.eq i64.ne i64.lt_s i64.lt_u i64.gt_s i64.gt_u i64.le_s i64.le_u i64.ge_s i64.ge_u f32.eq f32.ne f32.lt f32.gt f32.le f32.ge f64.eq f64.ne f64.lt f64.gt f64.le f64.ge i32.clz i32.ctz i32.popcnt i32.add i32.sub i32.mul i32.div_s i32.div_u i32.rem_s i32.rem_u i32.and i32.or i32.xor i32.shl i32.shr_s i32.shr_u i32.rotl i32.rotr i64.clz i64.ctz i64.popcnt i64.add i64.sub i64.mul i64.div_s i64.div_u i64.rem_s i64.rem_u i64.and i64.or i64.xor i64.shl i64.shr_s i64.shr_u i64.rotl i64.rotr f32.abs f32.neg f32.ceil f32.floor f32.trunc f32.nearest f32.sqrt f32.add f32.sub f32.mul f32.div f32.min f32.max f32.copysign f64.abs f64.neg f64.ceil f64.floor f64.trunc f64.nearest f64.sqrt f64.add f64.sub f64.mul f64.div f64.min f64.max f64.copysign i32.wrap_i64 i32.trunc_f32_s i32.trunc_f32_u i32.trunc_f64_s i32.trunc_f64_u i64.extend_i32_s i64.extend_i32_u i64.trunc_f32_s i64.trunc_f32_u i64.trunc_f64_s i64.trunc_f64_u f32.convert_i32_s f32.convert_i32_u f32.convert_i64_s f32.convert_i64_u f32.demote_f64 f64.convert_i32_s f64.convert_i32_u f64.convert_i64_s f64.convert_i64_u f64.promote_f32 i32.reinterpret_f32 i64.reinterpret_f64 f32.reinterpret_i32 f64.reinterpret_i64 i32.extend8_s i32.extend16_s i64.extend8_s i64.extend16_s i64.extend32_s".split(" ")[op - 0x28]

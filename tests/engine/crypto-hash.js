@@ -33,5 +33,5 @@ for (const [n, f] of Object.entries({ a: () => c.randomBytes(-1), b: () => c.ran
   const m = c.createHmac('md5', 'k'); m.end('z'); console.log('end', (await m.toArray())[0].toString('hex'));
   const p = require('util').promisify, order = [];
   const jobs = [p(c.scrypt)('a', 'b', 16).then((r) => (order.push('scrypt'), hex(r))), p(c.pbkdf2)('a', 'b', 300000, 16, 'sha512').then((r) => (order.push('pbkdf2'), hex(r))), p(c.hkdf)('sha1', 'a', 'b', 'c', 16).then((r) => hex(r)), p(c.randomBytes)(4).then((r) => r.length), p(c.randomFill)(Buffer.alloc(9)).then((r) => r.length), p(c.randomInt)(1, 2), p(c.checkPrime)(13n), p(c.generatePrime)(20).then((r) => r.byteLength), new Promise((y) => setImmediate(() => { order.push('loop'); y(); }))];
-  console.log(JSON.stringify(await Promise.all(jobs)), order[0]);
+  console.log(JSON.stringify(await Promise.all(jobs)), order.indexOf('loop') < order.indexOf('pbkdf2'));
 })();

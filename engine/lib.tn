@@ -926,7 +926,7 @@ fn is_name(c: int) bool:
 fn new_bytes(vm: mut Vm, n: int) int:
     p = vm.p_bytes
     o = new_of(&vm, p, C_BYTES)
-    if not vm.addon.on and vm.ctop + n > len(vm.chars) - 1048576:
+    if not vm.addon.on and vm.ctop + n > text_end(vm) - 1048576:
         vm.climit = 0                            # (all is collected as soon as that can be done)
         vm.loop.cmajor = 0
         throw_error(&vm, "RangeError", "Array buffer allocation failed")
@@ -1680,6 +1680,8 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
         N_YES | N_NO:  # $.yes 1, $.no 1
             settler(&vm, f, a0, id)
             return UNDEF
+        N_ISOF:  # $.is_of 1
+            return bool_v(is_callable(vm, this) and is_of(&vm, a0, this))
         N_SPECIES:  # $.species 0
             return this
         N_PROMISE:  # $.promise 0
@@ -1910,7 +1912,8 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             return UNDEF
         # ------------------------------------------------ Number, Math
         N_NUMBER:  # Number 1
-            x = num_v(to_num(&vm, a0)) if n > 0 else small(0)
+            p = to_prim(&vm, a0, 2) if n > 0 else small(0)
+            x = num_v(as_num(&vm, p)) if not vm.throwing else UNDEF
             return boxed(&vm, x) if target != UNDEF else x
         N_BOOLEAN:  # Boolean 1
             x = bool_v(truthy(vm, a0))
@@ -2317,13 +2320,45 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             put_raw(&vm, addr(o) + O_META, m)
             d = 0
             if is_obj(a2):
+                if class_of(vm, a2) != C_BYTES or from_ < 0 or k < 0 or k > 0xFFFFFFFFFF or from_ + k * elem_size(kind) > vm.heap[addr(a2) + O_EXTRA] * elem_size(elem_kind(vm, addr(a2))):
+                    throw_error(&vm, "RangeError", "Invalid typed array length: " + str(k))
+                    k = 0
                 d = vm.heap[addr(a2) + O_DATA] + from_
             else:
                 x = new_bytes(&vm, k * elem_size(kind))
                 d = vm.heap[addr(x) + O_DATA]
             put_raw(&vm, addr(o) + O_DATA, d)
             put_raw(&vm, addr(o) + O_EXTRA, k)
+            note_view(&vm, o)
             return o
+        N_VIEWGET:  # $.view_get 4
+            # A number in a buffer: where, kind, the lowest byte first? Undefined: it isn't inside.
+            d = as_int(arg(vm, at, n, 2))
+            k = elem_size(d)
+            i = iarg(&vm, at, n, 1, 0)
+            if not is_obj(a0) or class_of(vm, a0) != C_BYTES or i < 0 or i + k > vm.heap[addr(a0) + O_EXTRA]:
+                return UNDEF
+            i += vm.heap[addr(a0) + O_DATA]
+            x = js_load(vm.chars, i, k)
+            if arg(vm, at, n, 3) != TRUE:
+                x = turned(x, k)
+            return elem_from(&vm, d, x)
+        N_VIEWSET:  # $.view_set 5
+            # Writes one: where, kind, the lowest byte first?, what. False: it isn't inside.
+            d = as_int(arg(vm, at, n, 2))
+            k = elem_size(d)
+            i = iarg(&vm, at, n, 1, 0)
+            x = elem_bits(&vm, d, arg(vm, at, n, 4))
+            if vm.throwing:
+                return UNDEF
+            if not is_obj(a0) or class_of(vm, a0) != C_BYTES or i < 0 or i + k > vm.heap[addr(a0) + O_EXTRA]:
+                return FALSE
+            i += vm.heap[addr(a0) + O_DATA]
+            if arg(vm, at, n, 3) != TRUE:
+                x = turned(x, k)
+            for j in 0..k:
+                poke(&vm, i + j, x >> (j * 8))
+            return UNDEF
         N_COPYIN:  # $.copy_in 3
             if not is_bytes(&vm, a0):
                 return UNDEF
@@ -2391,6 +2426,7 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             put_raw(&vm, addr(o) + O_META, m)
             put_raw(&vm, addr(o) + O_DATA, d)
             put_raw(&vm, addr(o) + O_EXTRA, max(b - a, 0))
+            note_view(&vm, o)
             return o
         # ------------------------------------------------ the system
         N_PRINT:  # $.print 2
@@ -2641,6 +2677,12 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
         N_SECURE:  # $.random 1
             vm.diced = true
             return bytes_of(&vm, crypto.random_bytes(whole_of(&vm, a0)))
+        N_WASM:  # $.wasm 4
+            return wasm_op(&vm, at, n, direct)
+        N_WASMFN:  # $.wasmfn 0
+            if not (is_obj(f) and class_of(vm, f) == C_NATIVE):
+                return UNDEF
+            return call_wasm(&vm, fn_of(vm, f), at, n, direct)
         N_CRYPT:  # $.crypt 2
             return crypt(&vm, at, n)
         N_CRYPTED:  # $.crypted 1

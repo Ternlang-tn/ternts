@@ -1,0 +1,1352 @@
+# WebAssembly: the interpreter for the code wasm.tn writes, and what it asks of the engine.
+#
+# Registers, frames, functions, instances and tables are memory of the system's own, that nothing moves, and their
+# addresses plain numbers. Only what wasm.tn has checked runs here; every address in a memory is compared with its size,
+# calls look for the end of the registers, and what a table holds was put there by the engine.
+#
+#   function (FN_)  code, or 0 | host? | type | instance | index | bytes to clear | bytes of registers | of parameters | of results
+#   instance (IN_)  functions | globals' cells | tables | memory | thing | module | its functions' block | sizes of data, of elements
+#   memory (ME_)    address | bytes | place in vm.chars | bytes there is room for | most pages | thing
+#   table (TB_)     elements | how many | room | at most | type | thing
+#
+# A reference to a function is the function's address, null 0. One to anything else is a place in vm.wasm.refs, with
+# a mark no address has, null 0; tables and globals keep such values with the objects they belong to (wasm.js).
+
+extern "wasm.h":
+    fn w_get(p: int) int
+    fn w_put(p: int, v: int)
+    fn w_dbl(p: int) float
+    fn w_dput(p: int, v: float)
+    fn w_s32(x: int) int
+    fn w_l8u(p: int) int
+    fn w_l8s(p: int) int
+    fn w_l16u(p: int) int
+    fn w_l16s(p: int) int
+    fn w_l32u(p: int) int
+    fn w_l32s(p: int) int
+    fn w_l64(p: int) int
+    fn w_s8(p: int, x: int)
+    fn w_s16(p: int, x: int)
+    fn w_st32(p: int, x: int)
+    fn w_s64(p: int, x: int)
+    fn w_clz32(x: int) int
+    fn w_ctz32(x: int) int
+    fn w_clz64(x: int) int
+    fn w_ctz64(x: int) int
+    fn w_pop(x: int) int
+    fn w_rotl32(x: int, n: int) int
+    fn w_rotl64(x: int, n: int) int
+    fn w_divu64(a: int, b: int) int
+    fn w_remu64(a: int, b: int) int
+    fn w_ltu(a: int, b: int) bool
+    fn w_fadd(a: int, b: int) int
+    fn w_fsub(a: int, b: int) int
+    fn w_fmul(a: int, b: int) int
+    fn w_fdiv(a: int, b: int) int
+    fn w_feq(a: int, b: int) int
+    fn w_flt(a: int, b: int) int
+    fn w_fle(a: int, b: int) int
+    fn w_fmin(a: int, b: int) int
+    fn w_fmax(a: int, b: int) int
+    fn w_dmin(a: int, b: int) int
+    fn w_dmax(a: int, b: int) int
+    fn w_ddiv(a: float, b: float) float
+    fn w_fun32(op: int, x: int) int
+    fn w_fun64(op: int, x: int) int
+    fn w_demote(x: int) int
+    fn w_promote(x: int) int
+    fn w_f32(x: int) float
+    fn w_to_f32(x: float) int
+    fn w_f32_of(x: int) int
+    fn w_f32_ofu(x: int) int
+    fn w_f64_ofu(x: int) int
+    fn w_fits(kind: int, x: float) int
+    fn w_whole(kind: int, x: float) int
+    fn w_sat(kind: int, x: float) int
+    fn w_new(n: int) int
+    fn w_more(p: int, n: int, to: int) int
+    fn w_free(p: int)
+    fn w_zero(p: int, n: int)
+    fn w_fill(p: int, v: int, n: int)
+    fn w_move(to: int, from_: int, n: int)
+    fn w_words(to: int, xs: [int], n: int)
+    fn w_text(to: int, s: str, from_: int, n: int)
+    fn w_address(chars: mut [byte], at: int) int
+    fn w_ptr(p: int) ptr
+    fn w_release(chars: mut [byte], at: int, n: int)
+
+const FN_CODE = 0
+const FN_HOST = 8
+const FN_TYPE = 16
+const FN_INST = 24
+const FN_INDEX = 32
+const FN_ZERO = 40
+const FN_FRAME = 48
+const FN_PARAMS = 56
+const FN_RESULTS = 64
+const FN_BYTES = 72
+
+const IN_FNS = 0
+const IN_GLOBALS = 8
+const IN_TABLES = 16
+const IN_MEM = 24
+const IN_THING = 32
+const IN_MOD = 40
+const IN_OWN = 48
+const IN_DATAS = 56
+const IN_ELEMS = 64
+const IN_BYTES = 72
+
+const ME_AT = 0
+const ME_SIZE = 8
+const ME_PLACE = 16
+const ME_ROOM = 24
+const ME_MOST = 32
+const ME_THING = 40
+const ME_TURN = 48
+const ME_BYTES = 56
+
+const TB_AT = 0
+const TB_SIZE = 8
+const TB_ROOM = 16
+const TB_MOST = 24
+const TB_TYPE = 32
+const TB_THING = 40
+const TB_BYTES = 48
+
+const TR_UNREACHABLE = 1
+const TR_MEMORY = 2
+const TR_DIV = 3
+const TR_BIG = 4
+const TR_REM = 5
+const TR_FLOAT = 6
+const TR_TABLE = 7
+const TR_CALLEE = 8
+const TR_DEEP = 9
+const TR_DATA = 10
+const TR_ELEM = 11
+const TRAPS = ["", "unreachable", "memory access out of bounds", "divide by zero", "divide result unrepresentable", "remainder by zero", "float unrepresentable in integer range", "table index is out of bounds", "null function or function signature mismatch", "", "data segment out of bounds", "element segment out of bounds"]
+
+const MIN64 = 0x8000000000000000
+const FUEL = 100000                  # backward jumps and calls between two looks whether the program is to stop
+const REGS = 8388608                 # bytes for registers
+const CALLS_MOST = 40000             # calls inside one another, 24 bytes each
+const REF = 0x7EF5000000000000
+
+fn hop(pc: int, w: int, fuel: mut int) int:      # a branch that is taken
+    far = (w << 32) >> 42
+    fuel += far >> 63
+    return pc + far * 8
+
+fn wants_end(vm: mut Vm) bool:                       # to stop?
+    stopped(&vm)
+    return vm.dying
+
+# Runs function f, whose arguments are at fp, where its results will be. 0, or why it was stopped: a trap, or -1: an exception.
+fn wasm_run(vm: mut Vm, f0: int, fp0: int) int:
+    fp = fp0
+    cs0 = vm.wasm.cs
+    cs = cs0
+    pc = 0
+    inst = 0
+    fns = 0
+    me = 0
+    mem = 0
+    memn = 0
+    fuel = FUEL
+    trap = 0
+    f = f0
+    base = fp0
+    tail = true                                  # (the first call has nobody to come back to)
+    first = true
+    while true:
+        if not first:
+            while true:
+                w = w_get(pc)
+                pc += 8
+                a = fp + ((w >>> 16) & 0xFFFF) * 8
+                b = fp + ((w >>> 32) & 0xFFFF) * 8
+                match w & 1023:
+                    I_TRAP:
+                        trap = TR_UNREACHABLE
+                        break
+                    I_MOV:
+                        w_put(a, w_get(b))
+                        continue
+                    I_K32:
+                        w_put(a, w >>> 32)
+                        continue
+                    I_K32S:
+                        w_put(a, w >> 32)
+                        continue
+                    I_K64:
+                        w_put(a, w_get(pc))
+                        pc += 8
+                        continue
+                    I_BR:
+                        pc = hop(pc, w, &fuel)
+                        if fuel < 0:
+                            fuel = FUEL
+                            if wants_end(&vm):
+                                return -1
+                        continue
+                    I_BRNZ:
+                        if w_get(b) != 0:
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    I_BRZ:
+                        if w_get(b) == 0:
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    I_TABLE:
+                        i = min(w_get(b), (w & 0xFFFFFFFF) >> 10)
+                        i = pc + i * 8
+                        x = w_get(i)
+                        pc = i + 8 + x * 8
+                        fuel += x >> 63
+                        if fuel < 0:
+                            fuel = FUEL
+                            if wants_end(&vm):
+                                return -1
+                        continue
+                    I_CALL | I_TAIL:
+                        f = w_get(fns + ((w & 0xFFFFFFFF) >> 10) * 8)
+                        base = b
+                        tail = w & 1023 == I_TAIL
+                        break
+                    I_CALLX | I_TAILX:
+                        x = w_get(pc)
+                        pc += 8
+                        t = w_get(w_get(inst + IN_TABLES) + (x >> 32) * 8)
+                        i = w_get(fp + (w >>> 48) * 8)
+                        if i >= w_get(t + TB_SIZE):
+                            trap = TR_TABLE
+                            break
+                        f = w_get(w_get(t + TB_AT) + i * 8)
+                        if f == 0 or w_get(f + FN_TYPE) != x & 0xFFFFFFFF:
+                            trap = TR_CALLEE
+                            break
+                        base = b
+                        tail = w & 1023 == I_TAILX
+                        break
+                    I_RET | I_RET1 | I_RETN:
+                        if w & 1023 == I_RET1:
+                            w_put(fp, w_get(b))
+                        elif w & 1023 == I_RETN:
+                            w_move(fp, b, (w >>> 48) * 8)
+                        if cs == cs0:
+                            vm.wasm.cs = cs0
+                            return 0
+                        cs -= 24
+                        pc = w_get(cs)
+                        fp = w_get(cs + 8)
+                        x = w_get(cs + 16)
+                        if x != inst:
+                            inst = x
+                            fns = w_get(inst + IN_FNS)
+                            me = w_get(inst + IN_MEM)
+                            mem = w_get(me)
+                            memn = w_get(me + ME_SIZE)
+                        continue
+                    I_GGET:
+                        w_put(a, w_get(w_get(w_get(inst + IN_GLOBALS) + (w >>> 32) * 8)))
+                        continue
+                    I_GSET:
+                        w_put(w_get(w_get(inst + IN_GLOBALS) + (w >>> 32) * 8), w_get(a))
+                        continue
+                    I_SELECT:
+                        x = w_get(fp + w_get(pc) * 8)
+                        pc += 8
+                        y = w_get(b)
+                        w_put(a, x if w_get(fp + (w >>> 48) * 8) != 0 else y)
+                        continue
+                    I_FAR:
+                        x = w_get(b) + w_get(pc)
+                        pc += 8
+                        if x > 0xFFFFFFFF:
+                            trap = TR_MEMORY
+                            break
+                        w_put(a, x)
+                        continue
+                    I_SIZE:
+                        w_put(a, memn >> 16)
+                        continue
+                    I_GROW:
+                        x = w_get(b)
+                        w_put(a, grow_memory(&vm, me, x) & 0xFFFFFFFF)
+                        mem = w_get(me)
+                        memn = w_get(me + ME_SIZE)
+                        continue
+                    I_SLOW:
+                        x = w_get(pc)
+                        pc += 8
+                        trap = slow_op(&vm, inst, x, a, b, fp + (w >>> 48) * 8)
+                        if trap != 0:
+                            break
+                        continue
+                    0x45:  # i32.eqz
+                        w_put(a, 1 if w_get(b) == 0 else 0)
+                        continue
+                    0x46:
+                        w_put(a, 1 if w_get(b) == w_get(fp + (w >>> 48) * 8) else 0)
+                        continue
+                    0x47:
+                        w_put(a, 1 if w_get(b) != w_get(fp + (w >>> 48) * 8) else 0)
+                        continue
+                    0x48:
+                        w_put(a, 1 if w_s32(w_get(b)) < w_s32(w_get(fp + (w >>> 48) * 8)) else 0)
+                        continue
+                    0x49:
+                        w_put(a, 1 if w_get(b) < w_get(fp + (w >>> 48) * 8) else 0)
+                        continue
+                    0x4A:
+                        w_put(a, 1 if w_s32(w_get(b)) > w_s32(w_get(fp + (w >>> 48) * 8)) else 0)
+                        continue
+                    0x4B:
+                        w_put(a, 1 if w_get(b) > w_get(fp + (w >>> 48) * 8) else 0)
+                        continue
+                    0x4C:
+                        w_put(a, 1 if w_s32(w_get(b)) <= w_s32(w_get(fp + (w >>> 48) * 8)) else 0)
+                        continue
+                    0x4D:
+                        w_put(a, 1 if w_get(b) <= w_get(fp + (w >>> 48) * 8) else 0)
+                        continue
+                    0x4E:
+                        w_put(a, 1 if w_s32(w_get(b)) >= w_s32(w_get(fp + (w >>> 48) * 8)) else 0)
+                        continue
+                    0x4F:
+                        w_put(a, 1 if w_get(b) >= w_get(fp + (w >>> 48) * 8) else 0)
+                        continue
+                    0x50:  # i64.eqz
+                        w_put(a, 1 if w_get(b) == 0 else 0)
+                        continue
+                    0x51:
+                        w_put(a, 1 if w_get(b) == w_get(fp + (w >>> 48) * 8) else 0)
+                        continue
+                    0x52:
+                        w_put(a, 1 if w_get(b) != w_get(fp + (w >>> 48) * 8) else 0)
+                        continue
+                    0x53:
+                        w_put(a, 1 if w_get(b) < w_get(fp + (w >>> 48) * 8) else 0)
+                        continue
+                    0x54:
+                        w_put(a, 1 if w_ltu(w_get(b), w_get(fp + (w >>> 48) * 8)) else 0)
+                        continue
+                    0x55:
+                        w_put(a, 1 if w_get(b) > w_get(fp + (w >>> 48) * 8) else 0)
+                        continue
+                    0x56:
+                        w_put(a, 1 if w_ltu(w_get(fp + (w >>> 48) * 8), w_get(b)) else 0)
+                        continue
+                    0x57:
+                        w_put(a, 1 if w_get(b) <= w_get(fp + (w >>> 48) * 8) else 0)
+                        continue
+                    0x58:
+                        w_put(a, 1 if not w_ltu(w_get(fp + (w >>> 48) * 8), w_get(b)) else 0)
+                        continue
+                    0x59:
+                        w_put(a, 1 if w_get(b) >= w_get(fp + (w >>> 48) * 8) else 0)
+                        continue
+                    0x5A:
+                        w_put(a, 1 if not w_ltu(w_get(b), w_get(fp + (w >>> 48) * 8)) else 0)
+                        continue
+                    0x5B:  # f32
+                        w_put(a, w_feq(w_get(b), w_get(fp + (w >>> 48) * 8)))
+                        continue
+                    0x5C:
+                        w_put(a, 1 - w_feq(w_get(b), w_get(fp + (w >>> 48) * 8)))
+                        continue
+                    0x5D:
+                        w_put(a, w_flt(w_get(b), w_get(fp + (w >>> 48) * 8)))
+                        continue
+                    0x5E:
+                        w_put(a, w_flt(w_get(fp + (w >>> 48) * 8), w_get(b)))
+                        continue
+                    0x5F:
+                        w_put(a, w_fle(w_get(b), w_get(fp + (w >>> 48) * 8)))
+                        continue
+                    0x60:
+                        w_put(a, w_fle(w_get(fp + (w >>> 48) * 8), w_get(b)))
+                        continue
+                    0x61:  # f64
+                        w_put(a, 1 if w_dbl(b) == w_dbl(fp + (w >>> 48) * 8) else 0)
+                        continue
+                    0x62:
+                        w_put(a, 1 if w_dbl(b) != w_dbl(fp + (w >>> 48) * 8) else 0)
+                        continue
+                    0x63:
+                        w_put(a, 1 if w_dbl(b) < w_dbl(fp + (w >>> 48) * 8) else 0)
+                        continue
+                    0x64:
+                        w_put(a, 1 if w_dbl(b) > w_dbl(fp + (w >>> 48) * 8) else 0)
+                        continue
+                    0x65:
+                        w_put(a, 1 if w_dbl(b) <= w_dbl(fp + (w >>> 48) * 8) else 0)
+                        continue
+                    0x66:
+                        w_put(a, 1 if w_dbl(b) >= w_dbl(fp + (w >>> 48) * 8) else 0)
+                        continue
+                    0x67:  # i32
+                        w_put(a, w_clz32(w_get(b)))
+                        continue
+                    0x68:
+                        w_put(a, w_ctz32(w_get(b)))
+                        continue
+                    0x69:
+                        w_put(a, w_pop(w_get(b)))
+                        continue
+                    0x6A:
+                        w_put(a, (w_get(b) + w_get(fp + (w >>> 48) * 8)) & 0xFFFFFFFF)
+                        continue
+                    0x6B:
+                        w_put(a, (w_get(b) - w_get(fp + (w >>> 48) * 8)) & 0xFFFFFFFF)
+                        continue
+                    0x6C:
+                        w_put(a, (w_get(b) * w_get(fp + (w >>> 48) * 8)) & 0xFFFFFFFF)
+                        continue
+                    0x6D:
+                        x = w_s32(w_get(b))
+                        y = w_s32(w_get(fp + (w >>> 48) * 8))
+                        if y == 0:
+                            trap = TR_DIV
+                            break
+                        if y == -1 and x == -2147483648:
+                            trap = TR_BIG
+                            break
+                        w_put(a, (x / y) & 0xFFFFFFFF)
+                        continue
+                    0x6E:
+                        x = w_get(b)
+                        y = w_get(fp + (w >>> 48) * 8)
+                        if y == 0:
+                            trap = TR_DIV
+                            break
+                        w_put(a, (x / y) & 0xFFFFFFFF)
+                        continue
+                    0x6F:
+                        x = w_s32(w_get(b))
+                        y = w_s32(w_get(fp + (w >>> 48) * 8))
+                        if y == 0:
+                            trap = TR_REM
+                            break
+                        w_put(a, (0 if y == -1 else x % y) & 0xFFFFFFFF)
+                        continue
+                    0x70:
+                        x = w_get(b)
+                        y = w_get(fp + (w >>> 48) * 8)
+                        if y == 0:
+                            trap = TR_REM
+                            break
+                        w_put(a, (x % y) & 0xFFFFFFFF)
+                        continue
+                    0x71:
+                        w_put(a, w_get(b) & w_get(fp + (w >>> 48) * 8))
+                        continue
+                    0x72:
+                        w_put(a, w_get(b) | w_get(fp + (w >>> 48) * 8))
+                        continue
+                    0x73:
+                        w_put(a, w_get(b) ^ w_get(fp + (w >>> 48) * 8))
+                        continue
+                    0x74:
+                        w_put(a, (w_get(b) << (w_get(fp + (w >>> 48) * 8) & 31)) & 0xFFFFFFFF)
+                        continue
+                    0x75:
+                        w_put(a, (w_s32(w_get(b)) >> (w_get(fp + (w >>> 48) * 8) & 31)) & 0xFFFFFFFF)
+                        continue
+                    0x76:
+                        w_put(a, w_get(b) >>> (w_get(fp + (w >>> 48) * 8) & 31))
+                        continue
+                    0x77:
+                        w_put(a, w_rotl32(w_get(b), w_get(fp + (w >>> 48) * 8)))
+                        continue
+                    0x78:
+                        w_put(a, w_rotl32(w_get(b), 0 - w_get(fp + (w >>> 48) * 8)))
+                        continue
+                    0x79:  # i64
+                        w_put(a, w_clz64(w_get(b)))
+                        continue
+                    0x7A:
+                        w_put(a, w_ctz64(w_get(b)))
+                        continue
+                    0x7B:
+                        w_put(a, w_pop(w_get(b)))
+                        continue
+                    0x7C:
+                        w_put(a, w_get(b) + w_get(fp + (w >>> 48) * 8))
+                        continue
+                    0x7D:
+                        w_put(a, w_get(b) - w_get(fp + (w >>> 48) * 8))
+                        continue
+                    0x7E:
+                        w_put(a, w_get(b) * w_get(fp + (w >>> 48) * 8))
+                        continue
+                    0x7F:
+                        x = w_get(b)
+                        y = w_get(fp + (w >>> 48) * 8)
+                        if y == 0:
+                            trap = TR_DIV
+                            break
+                        if y == -1 and x == MIN64:
+                            trap = TR_BIG
+                            break
+                        w_put(a, x / y)
+                        continue
+                    0x80:
+                        x = w_get(b)
+                        y = w_get(fp + (w >>> 48) * 8)
+                        if y == 0:
+                            trap = TR_DIV
+                            break
+                        w_put(a, w_divu64(x, y))
+                        continue
+                    0x81:
+                        x = w_get(b)
+                        y = w_get(fp + (w >>> 48) * 8)
+                        if y == 0:
+                            trap = TR_REM
+                            break
+                        w_put(a, 0 if y == -1 else x % y)
+                        continue
+                    0x82:
+                        x = w_get(b)
+                        y = w_get(fp + (w >>> 48) * 8)
+                        if y == 0:
+                            trap = TR_REM
+                            break
+                        w_put(a, w_remu64(x, y))
+                        continue
+                    0x83:
+                        w_put(a, w_get(b) & w_get(fp + (w >>> 48) * 8))
+                        continue
+                    0x84:
+                        w_put(a, w_get(b) | w_get(fp + (w >>> 48) * 8))
+                        continue
+                    0x85:
+                        w_put(a, w_get(b) ^ w_get(fp + (w >>> 48) * 8))
+                        continue
+                    0x86:
+                        w_put(a, w_get(b) << (w_get(fp + (w >>> 48) * 8) & 63))
+                        continue
+                    0x87:
+                        w_put(a, w_get(b) >> (w_get(fp + (w >>> 48) * 8) & 63))
+                        continue
+                    0x88:
+                        w_put(a, w_get(b) >>> (w_get(fp + (w >>> 48) * 8) & 63))
+                        continue
+                    0x89:
+                        w_put(a, w_rotl64(w_get(b), w_get(fp + (w >>> 48) * 8)))
+                        continue
+                    0x8A:
+                        w_put(a, w_rotl64(w_get(b), 0 - w_get(fp + (w >>> 48) * 8)))
+                        continue
+                    0x8B:  # f32
+                        w_put(a, w_get(b) & 0x7FFFFFFF)
+                        continue
+                    0x8C:
+                        w_put(a, w_get(b) ^ 0x80000000)
+                        continue
+                    0x8D:
+                        w_put(a, w_fun32(0, w_get(b)))
+                        continue
+                    0x8E:
+                        w_put(a, w_fun32(1, w_get(b)))
+                        continue
+                    0x8F:
+                        w_put(a, w_fun32(2, w_get(b)))
+                        continue
+                    0x90:
+                        w_put(a, w_fun32(3, w_get(b)))
+                        continue
+                    0x91:
+                        w_put(a, w_fun32(4, w_get(b)))
+                        continue
+                    0x92:
+                        w_put(a, w_fadd(w_get(b), w_get(fp + (w >>> 48) * 8)))
+                        continue
+                    0x93:
+                        w_put(a, w_fsub(w_get(b), w_get(fp + (w >>> 48) * 8)))
+                        continue
+                    0x94:
+                        w_put(a, w_fmul(w_get(b), w_get(fp + (w >>> 48) * 8)))
+                        continue
+                    0x95:
+                        w_put(a, w_fdiv(w_get(b), w_get(fp + (w >>> 48) * 8)))
+                        continue
+                    0x96:
+                        w_put(a, w_fmin(w_get(b), w_get(fp + (w >>> 48) * 8)))
+                        continue
+                    0x97:
+                        w_put(a, w_fmax(w_get(b), w_get(fp + (w >>> 48) * 8)))
+                        continue
+                    0x98:
+                        w_put(a, (w_get(b) & 0x7FFFFFFF) | (w_get(fp + (w >>> 48) * 8) & 0x80000000))
+                        continue
+                    0x99:  # f64
+                        w_put(a, w_get(b) & 0x7FFFFFFFFFFFFFFF)
+                        continue
+                    0x9A:
+                        w_put(a, w_get(b) ^ MIN64)
+                        continue
+                    0x9B:
+                        w_put(a, w_fun64(0, w_get(b)))
+                        continue
+                    0x9C:
+                        w_put(a, w_fun64(1, w_get(b)))
+                        continue
+                    0x9D:
+                        w_put(a, w_fun64(2, w_get(b)))
+                        continue
+                    0x9E:
+                        w_put(a, w_fun64(3, w_get(b)))
+                        continue
+                    0x9F:
+                        w_put(a, w_fun64(4, w_get(b)))
+                        continue
+                    0xA0:
+                        w_dput(a, w_dbl(b) + w_dbl(fp + (w >>> 48) * 8))
+                        continue
+                    0xA1:
+                        w_dput(a, w_dbl(b) - w_dbl(fp + (w >>> 48) * 8))
+                        continue
+                    0xA2:
+                        w_dput(a, w_dbl(b) * w_dbl(fp + (w >>> 48) * 8))
+                        continue
+                    0xA3:
+                        w_dput(a, w_ddiv(w_dbl(b), w_dbl(fp + (w >>> 48) * 8)))
+                        continue
+                    0xA4:
+                        w_put(a, w_dmin(w_get(b), w_get(fp + (w >>> 48) * 8)))
+                        continue
+                    0xA5:
+                        w_put(a, w_dmax(w_get(b), w_get(fp + (w >>> 48) * 8)))
+                        continue
+                    0xA6:
+                        w_put(a, (w_get(b) & 0x7FFFFFFFFFFFFFFF) | (w_get(fp + (w >>> 48) * 8) & MIN64))
+                        continue
+                    0xA7:  # between them
+                        w_put(a, w_get(b) & 0xFFFFFFFF)
+                        continue
+                    0xA8:
+                        d = w_f32(w_get(b))
+                        if w_fits(0, d) != 0:
+                            trap = TR_FLOAT
+                            break
+                        w_put(a, w_whole(0, d))
+                        continue
+                    0xA9:
+                        d = w_f32(w_get(b))
+                        if w_fits(1, d) != 0:
+                            trap = TR_FLOAT
+                            break
+                        w_put(a, w_whole(1, d))
+                        continue
+                    0xAA:
+                        d = w_dbl(b)
+                        if w_fits(0, d) != 0:
+                            trap = TR_FLOAT
+                            break
+                        w_put(a, w_whole(0, d))
+                        continue
+                    0xAB:
+                        d = w_dbl(b)
+                        if w_fits(1, d) != 0:
+                            trap = TR_FLOAT
+                            break
+                        w_put(a, w_whole(1, d))
+                        continue
+                    0xAC:
+                        w_put(a, w_s32(w_get(b)))
+                        continue
+                    0xAD:
+                        w_put(a, w_get(b))
+                        continue
+                    0xAE:
+                        d = w_f32(w_get(b))
+                        if w_fits(2, d) != 0:
+                            trap = TR_FLOAT
+                            break
+                        w_put(a, w_whole(2, d))
+                        continue
+                    0xAF:
+                        d = w_f32(w_get(b))
+                        if w_fits(3, d) != 0:
+                            trap = TR_FLOAT
+                            break
+                        w_put(a, w_whole(3, d))
+                        continue
+                    0xB0:
+                        d = w_dbl(b)
+                        if w_fits(2, d) != 0:
+                            trap = TR_FLOAT
+                            break
+                        w_put(a, w_whole(2, d))
+                        continue
+                    0xB1:
+                        d = w_dbl(b)
+                        if w_fits(3, d) != 0:
+                            trap = TR_FLOAT
+                            break
+                        w_put(a, w_whole(3, d))
+                        continue
+                    0xB2:
+                        w_put(a, w_f32_of(w_s32(w_get(b))))
+                        continue
+                    0xB3:
+                        w_put(a, w_f32_of(w_get(b)))
+                        continue
+                    0xB4:
+                        w_put(a, w_f32_of(w_get(b)))
+                        continue
+                    0xB5:
+                        w_put(a, w_f32_ofu(w_get(b)))
+                        continue
+                    0xB6:
+                        w_put(a, w_demote(w_get(b)))
+                        continue
+                    0xB7:
+                        w_dput(a, float(w_s32(w_get(b))))
+                        continue
+                    0xB8 | 0xB9:
+                        w_dput(a, float(w_get(b)))
+                        continue
+                    0xBA:
+                        w_put(a, w_f64_ofu(w_get(b)))
+                        continue
+                    0xBB:
+                        w_put(a, w_promote(w_get(b)))
+                        continue
+                    0xC0:
+                        w_put(a, (((w_get(b)) << 56) >> 56) & 0xFFFFFFFF)
+                        continue
+                    0xC1:
+                        w_put(a, (((w_get(b)) << 48) >> 48) & 0xFFFFFFFF)
+                        continue
+                    0xC2:
+                        w_put(a, (w_get(b) << 56) >> 56)
+                        continue
+                    0xC3:
+                        w_put(a, (w_get(b) << 48) >> 48)
+                        continue
+                    0xC4:
+                        w_put(a, w_s32(w_get(b)))
+                        continue
+                    0xC5:  # saturating
+                        w_put(a, w_sat(0, w_f32(w_get(b))))
+                        continue
+                    0xC6:
+                        w_put(a, w_sat(1, w_f32(w_get(b))))
+                        continue
+                    0xC7:
+                        w_put(a, w_sat(0, w_dbl(b)))
+                        continue
+                    0xC8:
+                        w_put(a, w_sat(1, w_dbl(b)))
+                        continue
+                    0xC9:
+                        w_put(a, w_sat(2, w_f32(w_get(b))))
+                        continue
+                    0xCA:
+                        w_put(a, w_sat(3, w_f32(w_get(b))))
+                        continue
+                    0xCB:
+                        w_put(a, w_sat(2, w_dbl(b)))
+                        continue
+                    0xCC:
+                        w_put(a, w_sat(3, w_dbl(b)))
+                        continue
+                    40:  # i32 with a number
+                        w_put(a, (w_get(b) + (w >> 48)) & 0xFFFFFFFF)
+                        continue
+                    41:
+                        w_put(a, (w_get(b) & (w >> 48)) & 0xFFFFFFFF)
+                        continue
+                    42:
+                        w_put(a, (w_get(b) | (w >> 48)) & 0xFFFFFFFF)
+                        continue
+                    43:
+                        w_put(a, (w_get(b) ^ (w >> 48)) & 0xFFFFFFFF)
+                        continue
+                    44:
+                        w_put(a, (w_get(b) << ((w >> 48) & 31)) & 0xFFFFFFFF)
+                        continue
+                    45:
+                        w_put(a, (w_s32(w_get(b)) >> ((w >> 48) & 31)) & 0xFFFFFFFF)
+                        continue
+                    46:
+                        w_put(a, (w_get(b) >>> ((w >> 48) & 31)) & 0xFFFFFFFF)
+                        continue
+                    47:
+                        w_put(a, (w_get(b) * (w >> 48)) & 0xFFFFFFFF)
+                        continue
+                    48:  # i64
+                        w_put(a, w_get(b) + (w >> 48))
+                        continue
+                    49:
+                        w_put(a, w_get(b) & (w >> 48))
+                        continue
+                    50:
+                        w_put(a, w_get(b) | (w >> 48))
+                        continue
+                    51:
+                        w_put(a, w_get(b) ^ (w >> 48))
+                        continue
+                    52:
+                        w_put(a, w_get(b) << ((w >> 48) & 63))
+                        continue
+                    53:
+                        w_put(a, w_get(b) >> ((w >> 48) & 63))
+                        continue
+                    54:
+                        w_put(a, w_get(b) >>> ((w >> 48) & 63))
+                        continue
+                    55:
+                        w_put(a, w_get(b) * (w >> 48))
+                        continue
+                    56:  # i32 compared
+                        w_put(a, 1 if w_get(b) == ((w >> 48) & 0xFFFFFFFF) else 0)
+                        continue
+                    57:
+                        w_put(a, 1 if w_get(b) != ((w >> 48) & 0xFFFFFFFF) else 0)
+                        continue
+                    58:
+                        w_put(a, 1 if w_s32(w_get(b)) < w_s32((w >> 48)) else 0)
+                        continue
+                    59:
+                        w_put(a, 1 if w_get(b) < ((w >> 48) & 0xFFFFFFFF) else 0)
+                        continue
+                    60:
+                        w_put(a, 1 if w_s32(w_get(b)) > w_s32((w >> 48)) else 0)
+                        continue
+                    61:
+                        w_put(a, 1 if w_get(b) > ((w >> 48) & 0xFFFFFFFF) else 0)
+                        continue
+                    62:
+                        w_put(a, 1 if w_s32(w_get(b)) <= w_s32((w >> 48)) else 0)
+                        continue
+                    63:
+                        w_put(a, 1 if w_get(b) <= ((w >> 48) & 0xFFFFFFFF) else 0)
+                        continue
+                    64:
+                        w_put(a, 1 if w_s32(w_get(b)) >= w_s32((w >> 48)) else 0)
+                        continue
+                    65:
+                        w_put(a, 1 if w_get(b) >= ((w >> 48) & 0xFFFFFFFF) else 0)
+                        continue
+                    238:  # i64 compared
+                        w_put(a, 1 if w_get(b) == (w >> 48) else 0)
+                        continue
+                    239:
+                        w_put(a, 1 if w_get(b) != (w >> 48) else 0)
+                        continue
+                    240:
+                        w_put(a, 1 if w_get(b) < (w >> 48) else 0)
+                        continue
+                    241:
+                        w_put(a, 1 if w_ltu(w_get(b), (w >> 48)) else 0)
+                        continue
+                    242:
+                        w_put(a, 1 if w_get(b) > (w >> 48) else 0)
+                        continue
+                    243:
+                        w_put(a, 1 if w_ltu((w >> 48), w_get(b)) else 0)
+                        continue
+                    244:
+                        w_put(a, 1 if w_get(b) <= (w >> 48) else 0)
+                        continue
+                    245:
+                        w_put(a, 1 if not w_ltu((w >> 48), w_get(b)) else 0)
+                        continue
+                    246:
+                        w_put(a, 1 if w_get(b) >= (w >> 48) else 0)
+                        continue
+                    247:
+                        w_put(a, 1 if not w_ltu(w_get(b), (w >> 48)) else 0)
+                        continue
+                    208:  # branches that compare
+                        if w_get(b) == w_get(fp + (w >>> 48) * 8):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    209:
+                        if w_get(b) != w_get(fp + (w >>> 48) * 8):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    210:
+                        if w_s32(w_get(b)) < w_s32(w_get(fp + (w >>> 48) * 8)):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    211:
+                        if w_get(b) < w_get(fp + (w >>> 48) * 8):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    212:
+                        if w_s32(w_get(b)) > w_s32(w_get(fp + (w >>> 48) * 8)):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    213:
+                        if w_get(b) > w_get(fp + (w >>> 48) * 8):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    214:
+                        if w_s32(w_get(b)) <= w_s32(w_get(fp + (w >>> 48) * 8)):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    215:
+                        if w_get(b) <= w_get(fp + (w >>> 48) * 8):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    216:
+                        if w_s32(w_get(b)) >= w_s32(w_get(fp + (w >>> 48) * 8)):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    217:
+                        if w_get(b) >= w_get(fp + (w >>> 48) * 8):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    218:
+                        if w_get(b) == ((w >> 48) & 0xFFFFFFFF):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    219:
+                        if w_get(b) != ((w >> 48) & 0xFFFFFFFF):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    220:
+                        if w_s32(w_get(b)) < w_s32((w >> 48)):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    221:
+                        if w_get(b) < ((w >> 48) & 0xFFFFFFFF):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    222:
+                        if w_s32(w_get(b)) > w_s32((w >> 48)):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    223:
+                        if w_get(b) > ((w >> 48) & 0xFFFFFFFF):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    224:
+                        if w_s32(w_get(b)) <= w_s32((w >> 48)):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    225:
+                        if w_get(b) <= ((w >> 48) & 0xFFFFFFFF):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    226:
+                        if w_s32(w_get(b)) >= w_s32((w >> 48)):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    227:
+                        if w_get(b) >= ((w >> 48) & 0xFFFFFFFF):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    228:
+                        if w_get(b) == w_get(fp + (w >>> 48) * 8):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    229:
+                        if w_get(b) != w_get(fp + (w >>> 48) * 8):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    230:
+                        if w_get(b) < w_get(fp + (w >>> 48) * 8):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    231:
+                        if w_ltu(w_get(b), w_get(fp + (w >>> 48) * 8)):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    232:
+                        if w_get(b) > w_get(fp + (w >>> 48) * 8):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    233:
+                        if w_ltu(w_get(fp + (w >>> 48) * 8), w_get(b)):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    234:
+                        if w_get(b) <= w_get(fp + (w >>> 48) * 8):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    235:
+                        if not w_ltu(w_get(fp + (w >>> 48) * 8), w_get(b)):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    236:
+                        if w_get(b) >= w_get(fp + (w >>> 48) * 8):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    237:
+                        if not w_ltu(w_get(b), w_get(fp + (w >>> 48) * 8)):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    248:
+                        if w_get(b) == (w >> 48):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    249:
+                        if w_get(b) != (w >> 48):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    250:
+                        if w_get(b) < (w >> 48):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    251:
+                        if w_ltu(w_get(b), (w >> 48)):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    252:
+                        if w_get(b) > (w >> 48):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    253:
+                        if w_ltu((w >> 48), w_get(b)):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    254:
+                        if w_get(b) <= (w >> 48):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    255:
+                        if not w_ltu((w >> 48), w_get(b)):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    256:
+                        if w_get(b) >= (w >> 48):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    257:
+                        if not w_ltu(w_get(b), (w >> 48)):
+                            pc = hop(pc, w, &fuel)
+                            if fuel < 0:
+                                fuel = FUEL
+                                if wants_end(&vm):
+                                    return -1
+                        continue
+                    I_LD32:
+                        e = w_get(b) + (w >>> 48)
+                        if e + 4 > memn:
+                            trap = TR_MEMORY
+                            break
+                        w_put(a, w_l32u(mem + e))
+                        continue
+                    I_LD64:
+                        e = w_get(b) + (w >>> 48)
+                        if e + 8 > memn:
+                            trap = TR_MEMORY
+                            break
+                        w_put(a, w_l64(mem + e))
+                        continue
+                    I_LD8S:
+                        e = w_get(b) + (w >>> 48)
+                        if e + 1 > memn:
+                            trap = TR_MEMORY
+                            break
+                        w_put(a, w_l8s(mem + e) & 0xFFFFFFFF)
+                        continue
+                    I_LD8U:
+                        e = w_get(b) + (w >>> 48)
+                        if e + 1 > memn:
+                            trap = TR_MEMORY
+                            break
+                        w_put(a, w_l8u(mem + e))
+                        continue
+                    I_LD16S:
+                        e = w_get(b) + (w >>> 48)
+                        if e + 2 > memn:
+                            trap = TR_MEMORY
+                            break
+                        w_put(a, w_l16s(mem + e) & 0xFFFFFFFF)
+                        continue
+                    I_LD16U:
+                        e = w_get(b) + (w >>> 48)
+                        if e + 2 > memn:
+                            trap = TR_MEMORY
+                            break
+                        w_put(a, w_l16u(mem + e))
+                        continue
+                    I_LD8L:
+                        e = w_get(b) + (w >>> 48)
+                        if e + 1 > memn:
+                            trap = TR_MEMORY
+                            break
+                        w_put(a, w_l8s(mem + e))
+                        continue
+                    I_LD16L:
+                        e = w_get(b) + (w >>> 48)
+                        if e + 2 > memn:
+                            trap = TR_MEMORY
+                            break
+                        w_put(a, w_l16s(mem + e))
+                        continue
+                    I_LD32L:
+                        e = w_get(b) + (w >>> 48)
+                        if e + 4 > memn:
+                            trap = TR_MEMORY
+                            break
+                        w_put(a, w_l32s(mem + e))
+                        continue
+                    I_ST8:
+                        e = w_get(b) + (w >>> 48)
+                        if e + 1 > memn:
+                            trap = TR_MEMORY
+                            break
+                        w_s8(mem + e, w_get(a))
+                        continue
+                    I_ST16:
+                        e = w_get(b) + (w >>> 48)
+                        if e + 2 > memn:
+                            trap = TR_MEMORY
+                            break
+                        w_s16(mem + e, w_get(a))
+                        continue
+                    I_ST32:
+                        e = w_get(b) + (w >>> 48)
+                        if e + 4 > memn:
+                            trap = TR_MEMORY
+                            break
+                        w_st32(mem + e, w_get(a))
+                        continue
+                    I_ST64:
+                        e = w_get(b) + (w >>> 48)
+                        if e + 8 > memn:
+                            trap = TR_MEMORY
+                            break
+                        w_s64(mem + e, w_get(a))
+                        continue
+                    _:
+                        trap = TR_UNREACHABLE
+                        break
+            if trap != 0:
+                break
+        first = false
+        fuel -= 1
+        if fuel < 0:
+            fuel = FUEL
+            if wants_end(&vm):
+                return -1
+        # a call of f, with its arguments at base
+        if tail and f != 0 and base != fp:
+            w_move(fp, base, w_get(f + FN_PARAMS))
+            base = fp
+        code = w_get(f + FN_CODE)
+        if code == 0:
+            vm.wasm.cs = cs
+            trap = call_other(&vm, f, base)
+            if trap != 0:
+                break
+            code = w_get(f + FN_CODE)
+            if code == 0:                        # a script's function has run
+                if not tail:
+                    if inst != 0:                # (the memory may have grown)
+                        mem = w_get(me)
+                        memn = w_get(me + ME_SIZE)
+                    continue
+                if cs == cs0:
+                    vm.wasm.cs = cs0
+                    return 0
+                cs -= 24
+                pc = w_get(cs)
+                fp = w_get(cs + 8)
+                inst = w_get(cs + 16)
+                fns = w_get(inst + IN_FNS)
+                me = w_get(inst + IN_MEM)
+                mem = w_get(me)
+                memn = w_get(me + ME_SIZE)
+                continue
+        if not tail:
+            if cs >= vm.wasm.cs_end:
+                trap = TR_DEEP
+                break
+            w_put(cs, pc)
+            w_put(cs + 8, fp)
+            w_put(cs + 16, inst)
+            cs += 24
+        fp = base
+        if fp + w_get(f + FN_FRAME) > vm.wasm.end:
+            trap = TR_DEEP
+            break
+        n = w_get(f + FN_ZERO)
+        p = fp + w_get(f + FN_PARAMS)
+        while n > 0:
+            w_put(p, 0)
+            p += 8
+            n -= 8
+        pc = code
+        x = w_get(f + FN_INST)
+        if x != inst:
+            inst = x
+            fns = w_get(inst + IN_FNS)
+            me = w_get(inst + IN_MEM)
+            mem = w_get(me)
+            memn = w_get(me + ME_SIZE)
+    vm.wasm.cs = cs0
+    return trap

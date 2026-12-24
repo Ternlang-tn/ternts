@@ -373,6 +373,9 @@ fn elem_get(vm: mut Vm, o: int, i: int) int:     # (i is inside)
     else:
         for j in 0..n:
             x |= int(vm.chars[p + i * n + j]) << (j * 8)
+    return elem_from(&vm, k, x)
+
+fn elem_from(vm: mut Vm, k: int, x: int) int:   # of an element of kind k with these bits
     match k:
         E_I8:
             return small((x << 56) >> 56)
@@ -395,15 +398,19 @@ fn elem_get(vm: mut Vm, o: int, i: int) int:     # (i is inside)
         _:
             return small(x)
 
-fn elem_set(vm: mut Vm, o: int, i: int, v: int):
-    k = elem_kind(vm, o)
-    n = elem_size(k)
+fn turned(x: int, n: int) int:                   # n bytes, the other way around
+    r = 0
+    for j in 0..n:
+        r |= ((x >> (j * 8)) & 255) << ((n - 1 - j) * 8)
+    return r
+
+fn elem_bits(vm: mut Vm, k: int, v: int) int:
     x = 0
     match k:
         E_I64 | E_U64:
             if v >> 48 != G_BIG:
-                type_error(&vm, "Cannot convert a number to a BigInt")
-                return
+                x = to_big(&vm, v)
+                return elem_bits(&vm, k, x) if not vm.throwing else 0
             d = big_twos(big_of(vm, v), 3)
             x = d[0] | (d[1] << 30) | (d[2] << 60)
         E_F64:
@@ -418,8 +425,14 @@ fn elem_set(vm: mut Vm, o: int, i: int, v: int):
                 x += 1
         _:
             x = to_i32(&vm, v)
+    return x
+
+fn elem_set(vm: mut Vm, o: int, i: int, v: int):
+    k = elem_kind(vm, o)
+    n = elem_size(k)
+    x = elem_bits(&vm, k, v)
     p = vm.heap[o + O_DATA] + i * n
-    if i < 0 or i >= vm.heap[o + O_EXTRA]:
+    if vm.throwing or i < 0 or i >= vm.heap[o + O_EXTRA]:
         return
     if p >= TEXT:
         js_store(&vm.chars, p, n, x)

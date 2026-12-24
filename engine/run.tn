@@ -1394,7 +1394,7 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                 vm.stack[a] = x
             OP_TONUM:
                 v = vm.stack[b]
-                if v >> 48 == G_INT or v >> 48 == G_BIG:
+                if v >> 48 == G_INT or v >> 48 == G_BIG and c == 0:      # (c: a plus sign, which a BigInt can't have)
                     vm.stack[a] = v
                     continue
                 vm.pc = pc

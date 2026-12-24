@@ -360,8 +360,11 @@ fn run_worker(id: int, thread: int, h: Hand) int:
     js_thread_ends()
     let_go(&vm)
     end_crypt(&vm)
+    end_wasm(&vm)
     close_inbox(vm.loop.bell)
     drop_share(&vm)
+    if len(vm.chars) > TEXT + SHARE:
+        vm.chars = [byte(0)] * (TEXT + SHARE)
     s = Spare(vm.heap, vm.chars, vm.stack, vm.frames)
     vm.heap = []
     vm.chars = []

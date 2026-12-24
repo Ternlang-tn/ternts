@@ -1,0 +1,1106 @@
+# WebAssembly: what scripts have of it. wasm.js makes the classes; here are modules, instances, memories, tables and
+# globals themselves. Each is a thing with a number, and an array of wasm.js's that holds it: when the collector finds
+# that array gone, the thing goes too (as in crypt.tn). What a thing leads to is in its array, so that the collector
+# finds its way:
+#   instance  [its module's array, the scripts' functions among its imports, the arrays of the other things it uses]
+#   table     [its values (when they are any values), or the instances whose functions were put into it]
+#   global    [its value, or the instance whose function it is]
+#
+# Memories are part of vm.chars, like everything a buffer has, but in a place of their own past the text (after shared
+# memory), where nothing moves. One that grows out of its room moves to another; buffers and views of it, which are
+# listed in `views`, lose their bytes then, as the standard has it.
+
+struct Wasm:
+    sigs: {str: int}
+    mods: [Mod]
+    of: [int]                        # whose each thing is; 0: nobody's any more
+    kind: [int]
+    at: [int]                        # where it is; a module's: which of mods
+    spare: [int]
+    base, end, cs, cs_end, sp: int   # registers for calls; sp: where the next call from a script has them
+    deep: int                        # calls from scripts inside one another
+    refs: [int]                      # values that code has in registers
+    fns: {int: int}                  # functions that scripts have -> the objects for them
+    on: bool                         # there have been memories
+    turns: int                       # how often any has grown
+    start, stop: int                 # their part of vm.chars
+    places, rooms: [int]             # what is taken of it, in order
+    views: [int]                     # objects with bytes there
+    fresh: int                       # bytes of memories since the last look at everything
+
+const WT_MODULE = 1
+const WT_INSTANCE = 2
+const WT_MEMORY = 3
+const WT_TABLE = 4
+const WT_GLOBAL = 5
+
+const REG_BYTES = 8388608
+const ZONE = 1073741824              # bytes for memories at first,
+const ZONE_ADDON = 671088640        #   and with an add-on, when they can't be moved any more
+const ZONE_MOST = 2684354560         # (an array has at most 4 G elements)
+const ROOM_LEAST = 67108864          # a memory that may grow has so much room at least
+const WPAGE = 65536
+const MOVED = 1 << 40                # marks a view that was dealt with
+
+fn no_wasm() Wasm:
+    return Wasm({}, [], [], [], [], [], 0, 0, 0, 0, 0, 0, [], {}, false, 0, 0, 0, [], [], [], 0)
+
+fn wasm_part(vm: mut Vm):                        # room for registers, at the first instance
+    if vm.wasm.base != 0:
+        return
+    vm.wasm.base = w_new(REG_BYTES)
+    vm.wasm.end = vm.wasm.base + REG_BYTES - 1024
+    vm.wasm.sp = vm.wasm.base
+    vm.wasm.cs = w_new(CALLS_MOST * 24 + 1024)
+    vm.wasm.cs_end = vm.wasm.cs + CALLS_MOST * 24
+
+fn wasm_thing(vm: mut Vm, of: int, kind: int, at: int) int:
+    if len(vm.wasm.spare) > 0:
+        i = vm.wasm.spare.pop()
+        vm.wasm.of[i] = of
+        vm.wasm.kind[i] = kind
+        vm.wasm.at[i] = at
+        return i
+    vm.wasm.of.push(of)
+    vm.wasm.kind.push(kind)
+    vm.wasm.at.push(at)
+    return len(vm.wasm.of) - 1
+
+fn thing_no(vm: mut Vm, v: int, kind: int) int:      # where thing v of this kind is, or 0 (a module's place + 1)
+    i = as_int(v)
+    if v >> 48 != G_INT or i < 0 or i >= len(vm.wasm.of) or vm.wasm.of[i] == 0 or vm.wasm.kind[i] != kind:
+        type_error(&vm, "this isn't a part of WebAssembly")
+        return 0
+    return vm.wasm.at[i] + (1 if kind == WT_MODULE else 0)
+
+fn held_by(vm: Vm, thing: int, i: int) int:      # element i of a thing's array
+    return vm.heap[vm.heap[addr(vm.wasm.of[thing]) + O_DATA] + i]
+
+fn drop_wasm(vm: mut Vm, i: int):
+    p = vm.wasm.at[i]
+    kind = vm.wasm.kind[i]
+    match kind:
+        WT_MODULE:
+            for c in vm.wasm.mods[p].code:
+                if c != 0:
+                    w_free(c)
+            vm.wasm.mods[p] = no_module()
+        WT_INSTANCE:
+            for x in [IN_FNS, IN_GLOBALS, IN_TABLES, IN_OWN, IN_DATAS, IN_ELEMS]:
+                w_free(w_get(p + x))
+            w_free(p)
+        WT_MEMORY:
+            leave_place(&vm, w_get(p + ME_PLACE))
+            w_free(p)
+        WT_TABLE:
+            w_free(w_get(p))
+            w_free(p)
+        _:
+            w_free(p)
+    vm.wasm.of[i] = 0
+    vm.wasm.spare.push(i)
+
+# ---------------------------------------------------------------- the collector's part (collect.tn), and others'
+
+fn sweep_wasm(vm: mut Vm, g: Live, all: bool):
+    for i in 0..len(vm.wasm.of):
+        o = vm.wasm.of[i]
+        if o != 0 and not lives(g, addr(o)):
+            drop_wasm(&vm, i)
+        elif o != 0:
+            vm.wasm.of[i] = shifted_thing(g, o)
+    gone: [int] = []
+    for f, o in vm.wasm.fns:
+        if not lives(g, addr(o)):
+            gone.push(f)
+    for f in gone:
+        vm.wasm.fns.remove(f)
+    fns: {int: int} = {}
+    for f, o in vm.wasm.fns:
+        fns[f] = shifted_thing(g, o)
+    vm.wasm.fns = fns
+    left: [int] = []
+    for v in vm.wasm.views:
+        if lives(g, addr(v)):
+            left.push(shifted_thing(g, v))
+    vm.wasm.views = left
+    for i in 0..len(vm.wasm.refs):
+        vm.wasm.refs[i] = shifted(vm, g, vm.wasm.refs[i])
+    if all:
+        vm.wasm.fresh = 0
+
+fn undo_wasm(vm: mut Vm, top: int):              # undo.tn: what was made since the mark goes
+    for i in 0..len(vm.wasm.of):
+        if vm.wasm.of[i] != 0 and addr(vm.wasm.of[i]) >= top:
+            drop_wasm(&vm, i)
+    gone: [int] = []
+    for f, o in vm.wasm.fns:
+        if addr(o) >= top:
+            gone.push(f)
+    for f in gone:
+        vm.wasm.fns.remove(f)
+    left: [int] = []
+    for v in vm.wasm.views:
+        if addr(v) < top:
+            left.push(v)
+    vm.wasm.views = left
+
+fn end_wasm(vm: mut Vm):                         # the engine ends
+    for i in 0..len(vm.wasm.of):
+        if vm.wasm.of[i] != 0:
+            drop_wasm(&vm, i)
+    if vm.wasm.base != 0:
+        w_free(vm.wasm.base)
+        w_free(vm.wasm.cs_end - CALLS_MOST * 24)
+    vm.wasm = no_wasm()
+
+# ---------------------------------------------------------------- memories
+
+# vm.chars becomes one with a part for memories; how far what is shared, and they, are from where they were.
+fn widen(vm: mut Vm, zone: int, more: int) int:
+    was = vm.wasm.start
+    chars = [byte(0)] * (TEXT + SHARE + zone + more + SHARE_PAGE * 2)
+    for i in 0..vm.ctop:
+        chars[i] = vm.chars[i]
+    far = carry_share(&vm, &chars)
+    first = js_share_first(&chars, TEXT + SHARE)
+    if vm.wasm.on:
+        packed = zone < vm.wasm.stop - was       # (then each gets just what it has: they're looked at in order)
+        next_ = first
+        all: [int] = []
+        for at in vm.wasm.places:
+            all.push(memory_at(vm, at))
+        for i in 0..len(vm.wasm.places):
+            at = vm.wasm.places[i]
+            m = all[i]
+            size = w_get(m + ME_SIZE)
+            to = next_ if packed else at - was + first
+            next_ += max(size, WPAGE)
+            w_move(w_address(&chars, to), w_address(&vm.chars, at), size)
+            for k in 0..len(vm.wasm.views):
+                d = vm.heap[addr(vm.wasm.views[k]) + O_DATA]
+                if d >= at and d <= at + size:
+                    put_raw(&vm, addr(vm.wasm.views[k]) + O_DATA, d - at + to + MOVED)
+            vm.wasm.places[i] = to
+            if packed:
+                vm.wasm.rooms[i] = max(size, WPAGE)
+                w_put(m + ME_ROOM, max(size, WPAGE))
+            w_put(m + ME_PLACE, to)
+            w_put(m, w_address(&chars, to))
+        for i in 0..len(vm.wasm.views):
+            v = addr(vm.wasm.views[i])
+            put_raw(&vm, v + O_DATA, vm.heap[v + O_DATA] & (MOVED - 1))
+        js_share_unmap(&vm.chars, was - SHARE_PAGE, SHARE_PAGE)      # (that array is given back)
+    vm.chars = chars
+    vm.wasm.on = true
+    vm.wasm.start = first
+    vm.wasm.stop = first + zone
+    return far
+
+fn memory_at(vm: Vm, place: int) int:
+    for i in 0..len(vm.wasm.of):
+        if vm.wasm.of[i] != 0 and vm.wasm.kind[i] == WT_MEMORY and w_get(vm.wasm.at[i] + ME_PLACE) == place:
+            return vm.wasm.at[i]
+    return 0
+
+fn memory_bytes(vm: Vm) int:                     # what all memories have
+    n = 0
+    for at in vm.wasm.places:
+        n += max(w_get(memory_at(vm, at) + ME_SIZE), WPAGE)
+    return n
+
+fn shift_shared(vm: mut Vm, far: int):           # buffers of shared memory follow it
+    if far == 0:
+        return
+    words = (vm.top - FIRST) / 64 + 1
+    pieces = vm.ctop / 512 + 1
+    g = Live(FIRST, 0, text_end(vm), [0] * words, [0] * words, [0] * pieces, [0] * pieces, [], [], [], [])
+    used = vm.free
+    find_live(&vm, &g, used)
+    for x in g.things:
+        o = x >> 3
+        if x & 7 == E_OBJ and vm.heap[o + O_META] & 0xFF == C_BYTES and vm.heap[o + O_DATA] >= TEXT and vm.heap[o + O_DATA] < TEXT + SHARE:
+            put_raw(&vm, o + O_DATA, vm.heap[o + O_DATA] + far)
+
+# A place for a memory: `room` bytes that nobody uses, all 0. -1: there is none.
+fn take_place(vm: mut Vm, room: int) int:
+    for time_ in 0..3:
+        if vm.wasm.start > 0:
+            at = vm.wasm.start
+            i = 0
+            while i < len(vm.wasm.places) and vm.wasm.places[i] - at < room:
+                at = vm.wasm.places[i] + vm.wasm.rooms[i]
+                i += 1
+            if at + room <= vm.wasm.stop:
+                put_in(&vm.wasm.places, i, at)
+                put_in(&vm.wasm.rooms, i, room)
+                return at
+        if vm.addon.on or vm.ctop > TEXT:
+            return -1
+        was = vm.wasm.stop - vm.wasm.start
+        zone = min(max(max(ZONE, was * 2), was + room), ZONE_MOST)
+        if zone == was or room > ZONE_MOST:
+            return -1
+        far = widen(&vm, zone, 0)
+        shift_shared(&vm, far)
+    return -1
+
+fn leave_place(vm: mut Vm, at: int):
+    places: [int] = []
+    rooms: [int] = []
+    for i in 0..len(vm.wasm.places):
+        if vm.wasm.places[i] == at:
+            w_release(&vm.chars, at, vm.wasm.rooms[i])
+        else:
+            places.push(vm.wasm.places[i])
+            rooms.push(vm.wasm.rooms[i])
+    vm.wasm.places = places
+    vm.wasm.rooms = rooms
+
+fn new_memory(vm: mut Vm, of: int, pages: int, most: int) int:       # its number; -1: there is no room
+    last = most if most >= 0 else 65536
+    room = min(max(pages * WPAGE * 2, ROOM_LEAST), last * WPAGE)
+    at = take_place(&vm, max(room, WPAGE))
+    if at < 0 and room > pages * WPAGE:
+        room = pages * WPAGE
+        at = take_place(&vm, max(room, WPAGE))
+    if at < 0:
+        vm.limit = 0
+        vm.major = 0
+        return -1
+    p = w_new(ME_BYTES)
+    w_put(p, w_address(&vm.chars, at))
+    w_put(p + ME_SIZE, pages * WPAGE)
+    w_put(p + ME_PLACE, at)
+    w_put(p + ME_ROOM, room)
+    w_put(p + ME_MOST, last)
+    n = wasm_thing(&vm, of, WT_MEMORY, p)
+    w_put(p + ME_THING, n)
+    took_bytes(&vm, room)
+    return n
+
+fn took_bytes(vm: mut Vm, n: int):                    # enough of it, and what nobody has any more goes as soon as can be
+    vm.wasm.fresh += n
+    if vm.wasm.fresh > ZONE / 2:
+        vm.limit = 0
+        vm.major = 0
+
+fn spread(vm: mut Vm, p: int, to: int):          # more room for a memory where it is, if nothing is behind it
+    for i in 0..len(vm.wasm.places):
+        if vm.wasm.places[i] == w_get(p + ME_PLACE):
+            end = vm.wasm.places[i + 1] if i + 1 < len(vm.wasm.places) else vm.wasm.stop
+            most = min(end - vm.wasm.places[i], w_get(p + ME_MOST) * WPAGE)
+            if most >= to:
+                vm.wasm.rooms[i] = min(most, max(to * 3 / 2 / WPAGE * WPAGE, ROOM_LEAST))
+                w_put(p + ME_ROOM, vm.wasm.rooms[i])
+            return
+
+fn grow_memory(vm: mut Vm, p: int, more: int) int:       # the pages it had, or -1
+    size = w_get(p + ME_SIZE)
+    old = size / WPAGE
+    if w_get(p + ME_THING) < 0 or old + more > w_get(p + ME_MOST):
+        return -1
+    to = (old + more) * WPAGE
+    if to > w_get(p + ME_ROOM):
+        spread(&vm, p, to)
+    at = w_get(p + ME_PLACE)
+    if to > w_get(p + ME_ROOM):
+        room = min(max(to * 3 / 2 / WPAGE * WPAGE, ROOM_LEAST), w_get(p + ME_MOST) * WPAGE)
+        new_ = take_place(&vm, room)
+        if new_ < 0 and room > to:
+            room = to
+            new_ = take_place(&vm, room)
+        if new_ < 0:
+            took_bytes(&vm, ZONE)
+            return -1
+        at = w_get(p + ME_PLACE)                 # (all of them may have moved)
+        w_move(w_address(&vm.chars, new_), w_get(p), size)
+        lose_views(&vm, at, max(size, 1))
+        leave_place(&vm, at)
+        w_put(p, w_address(&vm.chars, new_))
+        w_put(p + ME_PLACE, new_)
+        w_put(p + ME_ROOM, room)
+    else:
+        lose_views(&vm, at, max(size, 1))
+    took_bytes(&vm, to - size)
+    w_put(p + ME_SIZE, to)
+    vm.wasm.turns += 1
+    w_put(p + ME_TURN, vm.wasm.turns)
+    return old
+
+fn lose_views(vm: mut Vm, at: int, n: int):
+    left: [int] = []
+    for i in 0..len(vm.wasm.views):
+        v = vm.wasm.views[i]
+        d = vm.heap[addr(v) + O_DATA]
+        if d >= at and d <= at + n:
+            put_raw(&vm, addr(v) + O_EXTRA, 0)
+            put_raw(&vm, addr(v) + O_DATA, 0)
+            if elem_kind(vm, addr(v)) == E_BUFFER:
+                k = atom(&vm, "%gone")
+                define(&vm, addr(v), k, TRUE, A_HIDDEN)
+        else:
+            left.push(v)
+    vm.wasm.views = left
+
+fn note_view(vm: mut Vm, o: int):                # a buffer or a view was made: does it look at a memory?
+    if vm.wasm.on and vm.heap[addr(o) + O_DATA] >= vm.wasm.start and vm.heap[addr(o) + O_DATA] <= vm.wasm.stop:
+        vm.wasm.views.push(o)
+
+# ---------------------------------------------------------------- values
+
+fn from_wasm(vm: mut Vm, x: int, t: int) int:    # a register's, for scripts
+    match t:
+        127:
+            return small(x)
+        126:
+            return big_v(&vm, big_int(x))
+        125:
+            return num_v(w_f32(x))
+        124:
+            return num_v(math.from_bits(x))
+        112:
+            return fn_object(&vm, x)
+        111:
+            return NULL if x == 0 else vm.wasm.refs[x & LOW32]
+        _:
+            type_error(&vm, "type incompatibility when transforming from/to JS")
+            return UNDEF
+
+fn new_ref(vm: mut Vm, v: int) int:
+    if v == NULL:
+        return 0
+    vm.wasm.refs.push(v)
+    return REF | (len(vm.wasm.refs) - 1)
+
+fn to_wasm(vm: mut Vm, v: int, t: int) int:      # vm.throwing: it can't be
+    match t:
+        127:
+            if v >> 48 == G_INT:
+                return v & LOW32
+            return to_i32(&vm, v) & LOW32
+        126:
+            b = to_big(&vm, v)
+            if vm.throwing:
+                return 0
+            d = big_twos(big_of(vm, b), 3)
+            return d[0] | (d[1] << 30) | (d[2] << 60)
+        125:
+            return w_to_f32(to_num(&vm, v))
+        124:
+            return math.bits(to_num(&vm, v))
+        112:
+            if v == NULL:
+                return 0
+            f = fn_of(vm, v)
+            if f == 0:
+                type_error(&vm, "type incompatibility when transforming from/to JS")
+            return f
+        111:
+            return new_ref(&vm, v)
+        _:
+            type_error(&vm, "type incompatibility when transforming from/to JS")
+            return 0
+
+fn fn_of(vm: Vm, v: int) int:                    # a module's function that a script has as v, or 0
+    if not is_obj(v) or class_of(vm, v) != C_NATIVE or vm.heap[addr(v) + O_DATA] != N_WASMFN:
+        return 0
+    return int(num_of(vm.heap[vm.heap[addr(vm.heap[addr(v) + O_EXTRA]) + O_DATA]]))
+
+fn fn_object(vm: mut Vm, f: int) int:            # the one object scripts have for a function
+    if f == 0:
+        return NULL
+    if f in vm.wasm.fns:
+        return vm.wasm.fns[f]
+    inst = w_get(f + FN_INST)
+    t = fn_type(vm, f)
+    o = new_native(&vm, N_WASMFN, str(w_get(f + FN_INDEX)), len(t.ps))
+    e = array_v(&vm, [num_v(float(f)), vm.wasm.of[w_get(inst + IN_THING)]])
+    put(&vm, addr(o) + O_EXTRA, e)
+    vm.wasm.fns[f] = o
+    return o
+
+fn import_fn(vm: Vm, f: int) int:                # what an import that is a script's function calls
+    l = held_by(vm, w_get(w_get(f + FN_INST) + IN_THING), 1)
+    return vm.heap[vm.heap[addr(l) + O_DATA] + w_get(f + FN_INDEX)]
+
+fn fn_type(vm: Vm, f: int) WFn:
+    m = w_get(w_get(f + FN_INST) + IN_MOD)
+    return vm.wasm.mods[m].types[vm.wasm.mods[m].fns[w_get(f + FN_INDEX)]]
+
+# ---------------------------------------------------------------- calls
+
+fn trapped(vm: mut Vm, trap: int):               # what run gave, as an exception
+    if trap <= 0:
+        return
+    if trap == TR_DEEP:
+        throw_error(&vm, "RangeError", "Maximum call stack size exceeded")
+        return
+    d = vm.dollar
+    k = atom(&vm, "trapped")
+    f = get(&vm, d, k)
+    s = str_v(&vm, TRAPS[trap])
+    e = call_fn(&vm, f, UNDEF, [s])
+    if not vm.throwing:
+        vm.error = e
+        vm.throwing = true
+
+# A script calls function f with the n values at `at` on the stack.
+fn call_wasm(vm: mut Vm, f: int, at: int, n: int, direct: bool) int:
+    t = fn_type(vm, f)
+    xs: [int] = []
+    refs = len(vm.wasm.refs)
+    for i in 0..len(t.ps):
+        v = vm.stack[at + i] if i < n else UNDEF
+        x = to_wasm(&vm, v, t.ps[i])
+        if vm.throwing:
+            return UNDEF
+        xs.push(x)
+    if vm.wasm.deep > 2500:
+        throw_error(&vm, "RangeError", "Maximum call stack size exceeded")
+        return UNDEF
+    base = vm.wasm.sp
+    if base + max(w_get(f + FN_PARAMS), w_get(f + FN_RESULTS)) > vm.wasm.end:
+        throw_error(&vm, "RangeError", "Maximum call stack size exceeded")
+        return UNDEF
+    p = base
+    for i, x in xs:
+        w_put(p, x)
+        p += 8 * wide(t.ps[i])
+    vm.wasm.deep += 1
+    held = 0 if direct else 1                    # (another built-in called this one, and may have an address in hand)
+    vm.busy += held
+    trap = wasm_run(&vm, f, base)
+    vm.busy -= held
+    vm.wasm.deep -= 1
+    vm.wasm.sp = base
+    if trap != 0:
+        trapped(&vm, trap)
+    if vm.throwing:
+        if vm.wasm.deep == 0:
+            vm.wasm.refs = []
+        return UNDEF
+    r = UNDEF
+    if len(t.rs) == 1:
+        x = w_get(base)
+        r = from_wasm(&vm, x, t.rs[0])
+    elif len(t.rs) > 1:
+        out: [int] = []
+        p = base
+        for y in t.rs:
+            x = w_get(p)
+            out.push(from_wasm(&vm, x, y))
+            p += 8 * wide(y)
+        r = array_v(&vm, out)
+    if vm.wasm.deep == 0 and len(vm.wasm.refs) > 0:
+        vm.wasm.refs = []
+    return r
+
+# Code calls a function that has no code yet: it is made; or a script's: that is called. 0, or a trap, or -1.
+fn call_other(vm: mut Vm, f: int, base: int) int:
+    if w_get(f + FN_HOST) == 0:
+        return make_code(&vm, f)
+    t = fn_type(vm, f)
+    args: [int] = []
+    p = base
+    for y in t.ps:
+        x = w_get(p)
+        args.push(from_wasm(&vm, x, y))
+        p += 8 * wide(y)
+    if vm.throwing:
+        return -1
+    was = vm.wasm.sp
+    vm.wasm.sp = base + max(w_get(f + FN_PARAMS), w_get(f + FN_RESULTS))
+    vm.clean = true                              # (nothing here has an address in hand)
+    g = import_fn(vm, f)
+    r = call_fn(&vm, g, UNDEF, args)
+    vm.wasm.sp = was
+    if vm.throwing:
+        return -1
+    if len(t.rs) == 1:
+        x = to_wasm(&vm, r, t.rs[0])
+        w_put(base, x)
+    elif len(t.rs) > 1:
+        d = vm.dollar
+        k = atom(&vm, "listed")
+        g = get(&vm, d, k)
+        l = call_fn(&vm, g, UNDEF, [r, small(len(t.rs))])
+        if vm.throwing:
+            return -1
+        p = base
+        for i, y in t.rs:
+            v = vm.heap[vm.heap[addr(l) + O_DATA] + i]
+            x = to_wasm(&vm, v, y)
+            if vm.throwing:
+                return -1
+            w_put(p, x)
+            p += 8 * wide(y)
+    return -1 if vm.throwing else 0
+
+fn make_code(vm: mut Vm, f: int) int:
+    m = w_get(w_get(f + FN_INST) + IN_MOD)
+    i = w_get(f + FN_INDEX) - vm.wasm.mods[m].fn_imports
+    if vm.wasm.mods[m].code[i] == 0:
+        c = body(vm.wasm.mods[m], i, true)
+        p = w_new(len(c.out) * 8)
+        w_words(p, c.out, len(c.out))
+        vm.wasm.mods[m].code[i] = p
+        vm.wasm.mods[m].frame[i] = c.frame * 8
+        vm.wasm.mods[m].zero[i] = c.zero * 8
+    w_put(f + FN_ZERO, vm.wasm.mods[m].zero[i])
+    w_put(f + FN_FRAME, vm.wasm.mods[m].frame[i])
+    w_put(f + FN_CODE, vm.wasm.mods[m].code[i])
+    return 0
+
+# ---------------------------------------------------------------- tables
+
+fn table_value(vm: mut Vm, t: int, i: int) int:  # element i, as registers have it
+    if w_get(t + TB_TYPE) == W_FUNC:
+        return w_get(w_get(t) + i * 8)
+    v = vm.heap[vm.heap[addr(held_by(vm, w_get(t + TB_THING), 0)) + O_DATA] + i]
+    return new_ref(&vm, v)
+
+fn hold_instance(vm: mut Vm, l: int, f: int):    # the list of instances a table's functions are of
+    inst = vm.wasm.of[w_get(w_get(f + FN_INST) + IN_THING)]
+    e = vm.heap[addr(l) + O_DATA]
+    n = vm.heap[addr(l) + O_EXTRA]
+    for i in 0..n:
+        if vm.heap[e + n - 1 - i] == inst:
+            return
+    array_push(&vm, addr(l), inst)
+
+fn elem_put(vm: mut Vm, t: int, i: int, x: int):
+    l = held_by(vm, w_get(t + TB_THING), 0)
+    if w_get(t + TB_TYPE) == W_FUNC:
+        if x != 0:
+            hold_instance(&vm, l, x)
+        w_put(w_get(t) + i * 8, x)
+        return
+    v = NULL if x == 0 else vm.wasm.refs[x & LOW32]
+    slot = vm.heap[addr(l) + O_DATA] + i
+    put(&vm, slot, v)
+
+fn grow_table(vm: mut Vm, t: int, more: int, x: int) int:
+    n = w_get(t + TB_SIZE)
+    if n + more > w_get(t + TB_MOST):
+        return -1
+    if w_get(t + TB_TYPE) == W_FUNC:
+        if n + more > w_get(t + TB_ROOM):
+            room = max(n + more, n * 3 / 2 + 8)
+            p = w_more(w_get(t), n * 8, room * 8)
+            if p == 0:
+                return -1
+            w_put(t, p)
+            w_put(t + TB_ROOM, room)
+        w_put(t + TB_SIZE, n + more)
+        for i in n..n + more:
+            if i == n and x != 0:
+                elem_put(&vm, t, i, x)
+            w_put(w_get(t) + i * 8, x)
+        return n
+    l = held_by(vm, w_get(t + TB_THING), 0)
+    v = NULL if x == 0 else vm.wasm.refs[x & LOW32]
+    for i in 0..more:
+        array_push(&vm, addr(l), v)
+    w_put(t + TB_SIZE, n + more)
+    return n
+
+fn past(a: int, n: int, size: int) bool:
+    return a + n > size
+
+fn elem_value(vm: mut Vm, inst: int, e: int, i: int) int:
+    m = w_get(inst + IN_MOD)
+    if len(vm.wasm.mods[m].elems[e].exprs) > 0:
+        at = vm.wasm.mods[m].elems[e].exprs[i]
+        return const_of(&vm, inst, at)
+    return w_get(w_get(inst + IN_FNS) + vm.wasm.mods[m].elems[e].fns[i] * 8)
+
+fn table_init(vm: mut Vm, inst: int, e: int, t: int, to: int, from_: int, n: int) int:
+    if past(to, n, w_get(t + TB_SIZE)):
+        return TR_TABLE
+    if past(from_, n, w_get(w_get(inst + IN_ELEMS) + e * 8)):
+        return TR_ELEM
+    for i in 0..n:
+        x = elem_value(&vm, inst, e, from_ + i)
+        elem_put(&vm, t, to + i, x)
+    return 0
+
+fn memory_init(vm: mut Vm, inst: int, d: int, to: int, from_: int, n: int) int:
+    me = w_get(inst + IN_MEM)
+    if past(to, n, w_get(me + ME_SIZE)) or past(from_, n, w_get(w_get(inst + IN_DATAS) + d * 8)):
+        return TR_MEMORY
+    m = w_get(inst + IN_MOD)
+    w_text(w_get(me) + to, vm.wasm.mods[m].bytes, vm.wasm.mods[m].datas[d].from_ + from_, n)
+    return 0
+
+# The rarer operations: x: what the code has with it; a, b, c: where the registers are.
+fn slow_op(vm: mut Vm, inst: int, w: int, a: int, b: int, c: int) int:
+    x = (w >> 8) & 0xFFFFFFF
+    y = w >>> 36
+    tables = w_get(inst + IN_TABLES)
+    me = w_get(inst + IN_MEM)
+    match w & 255:
+        SL_COPY:
+            n = w_get(c)
+            if past(w_get(a), n, w_get(me + ME_SIZE)) or past(w_get(b), n, w_get(me + ME_SIZE)):
+                return TR_MEMORY
+            w_move(w_get(me) + w_get(a), w_get(me) + w_get(b), n)
+        SL_FILL:
+            n = w_get(c)
+            if past(w_get(a), n, w_get(me + ME_SIZE)):
+                return TR_MEMORY
+            w_fill(w_get(me) + w_get(a), w_get(b), n)
+        SL_INIT:
+            return memory_init(&vm, inst, x, w_get(a), w_get(b), w_get(c))
+        SL_DROP:
+            w_put(w_get(inst + IN_DATAS) + x * 8, 0)
+        SL_TCOPY:
+            t = w_get(tables + x * 8)
+            u = w_get(tables + y * 8)
+            n = w_get(c)
+            to = w_get(a)
+            from_ = w_get(b)
+            if past(to, n, w_get(t + TB_SIZE)) or past(from_, n, w_get(u + TB_SIZE)):
+                return TR_TABLE
+            for i in 0..n:
+                k = i if to <= from_ else n - 1 - i
+                if w_get(t + TB_TYPE) == W_FUNC:
+                    v = w_get(w_get(u) + (from_ + k) * 8)
+                    if t == u:
+                        w_put(w_get(t) + (to + k) * 8, v)
+                    else:
+                        elem_put(&vm, t, to + k, v)
+                else:
+                    v = vm.heap[vm.heap[addr(held_by(vm, w_get(u + TB_THING), 0)) + O_DATA] + from_ + k]
+                    slot = vm.heap[addr(held_by(vm, w_get(t + TB_THING), 0)) + O_DATA] + to + k
+                    put(&vm, slot, v)
+        SL_TINIT:
+            t = w_get(tables + y * 8)
+            return table_init(&vm, inst, x, t, w_get(a), w_get(b), w_get(c))
+        SL_EDROP:
+            w_put(w_get(inst + IN_ELEMS) + x * 8, 0)
+        SL_TGROW:
+            r = grow_table(&vm, w_get(tables + x * 8), w_get(c), w_get(b))
+            w_put(a, r & LOW32)
+        SL_TSIZE:
+            w_put(a, w_get(w_get(tables + x * 8) + TB_SIZE))
+        SL_TFILL:
+            t = w_get(tables + x * 8)
+            n = w_get(c)
+            if past(w_get(a), n, w_get(t + TB_SIZE)):
+                return TR_TABLE
+            for i in 0..n:
+                elem_put(&vm, t, w_get(a) + i, w_get(b))
+        SL_TGET:
+            t = w_get(tables + x * 8)
+            if w_get(b) >= w_get(t + TB_SIZE):
+                return TR_TABLE
+            v = table_value(&vm, t, w_get(b))
+            w_put(a, v)
+        SL_TSET:
+            t = w_get(tables + x * 8)
+            if w_get(a) >= w_get(t + TB_SIZE):
+                return TR_TABLE
+            elem_put(&vm, t, w_get(a), w_get(b))
+        SL_REF:
+            w_put(a, w_get(w_get(inst + IN_FNS) + x * 8))
+        SL_XGET:
+            v = held_by(vm, w_get(w_get(w_get(inst + IN_GLOBALS) + x * 8) + 8), 0)
+            w_put(a, new_ref(&vm, v))
+        _:
+            set_ref_global(&vm, w_get(w_get(inst + IN_GLOBALS) + x * 8), w_get(a))
+    return 0
+
+# A global is 24 bytes: its value, its thing's number or -1, its type.
+fn set_ref_global(vm: mut Vm, p: int, x: int):
+    l = vm.wasm.of[w_get(p + 8)]
+    if w_get(p + 16) == W_FUNC:
+        inst = NULL if x == 0 else vm.wasm.of[w_get(w_get(x + FN_INST) + IN_THING)]
+        slot = vm.heap[addr(l) + O_DATA]
+        put(&vm, slot, inst)
+        w_put(p, x)
+    else:
+        v = NULL if x == 0 else vm.wasm.refs[x & LOW32]
+        slot = vm.heap[addr(l) + O_DATA]
+        put(&vm, slot, v)
+
+fn get_global(vm: mut Vm, p: int) int:           # as registers have it
+    return new_ref(&vm, held_by(vm, w_get(p + 8), 0)) if w_get(p + 16) == W_EXTERN else w_get(p)
+
+# ---------------------------------------------------------------- instances
+
+fn const_of(vm: mut Vm, inst: int, from_: int) int:
+    m = w_get(inst + IN_MOD)
+    q = Rd(from_, len(vm.wasm.mods[m].bytes), "", 0)
+    st: [int] = []
+    while q.bad == "":
+        op = rd8(vm.wasm.mods[m].bytes, &q, "")
+        match op:
+            0x41:
+                st.push(rdn(vm.wasm.mods[m].bytes, &q, 32, true, "") & LOW32)
+            0x42:
+                st.push(rdn(vm.wasm.mods[m].bytes, &q, 64, true, ""))
+            0x43 | 0x44:
+                x = 0
+                for i in 0..4 if op == 0x43 else 8:
+                    x |= rd8(vm.wasm.mods[m].bytes, &q, "") << (i * 8)
+                st.push(x)
+            0x23:
+                x = rdu(vm.wasm.mods[m].bytes, &q, "")
+                p = w_get(w_get(inst + IN_GLOBALS) + x * 8)
+                st.push(get_global(&vm, p))
+            0xD0:
+                rdn(vm.wasm.mods[m].bytes, &q, 33, true, "")
+                st.push(0)
+            0xD2:
+                x = rdu(vm.wasm.mods[m].bytes, &q, "")
+                st.push(w_get(w_get(inst + IN_FNS) + x * 8))
+            0x6A | 0x6B | 0x6C | 0x7C | 0x7D | 0x7E:
+                y = st.pop()
+                x = st.pop()
+                k = (op - 0x6A) % 0x12
+                r = x + y if k == 0 else x - y if k == 1 else x * y
+                st.push(r & LOW32 if op < 0x70 else r)
+            _:
+                break
+    return st[len(st) - 1] if len(st) > 0 else 0
+
+# The instance: `list` has, for each import, a function or a thing's number; then the numbers of the module's own
+# tables, memories and globals (undefined: a global that only the instance sees). What is wrong, or undefined.
+fn new_instance(vm: mut Vm, of: int, m: int, list: int) int:
+    wasm_part(&vm)
+    p = w_new(IN_BYTES)
+    n = wasm_thing(&vm, of, WT_INSTANCE, p)
+    w_put(p + IN_THING, n)
+    w_put(p + IN_MOD, m)
+    fns = len(vm.wasm.mods[m].fns)
+    w_put(p + IN_FNS, w_new(fns * 8))
+    w_put(p + IN_OWN, w_new(fns * FN_BYTES))
+    w_put(p + IN_GLOBALS, w_new(len(vm.wasm.mods[m].globals) * 32))      # (cells of its own behind their list)
+    w_put(p + IN_TABLES, w_new(len(vm.wasm.mods[m].tables) * 8))
+    w_put(p + IN_DATAS, w_new(len(vm.wasm.mods[m].datas) * 8))
+    w_put(p + IN_ELEMS, w_new(len(vm.wasm.mods[m].elems) * 8))
+    w_put(p + IN_MEM, vm.wasm.cs_end + 24)       # (none: its size is 0)
+    w_put(vm.wasm.cs_end + 24 + ME_THING, -1)
+    for i in 0..fns:
+        f = w_get(p + IN_OWN) + i * FN_BYTES
+        t = vm.wasm.mods[m].types[vm.wasm.mods[m].fns[i]]
+        w_put(w_get(p + IN_FNS) + i * 8, f)
+        w_put(f + FN_HOST, 1 if i < vm.wasm.mods[m].fn_imports else 0)
+        w_put(f + FN_TYPE, t.id)
+        w_put(f + FN_INST, p)
+        w_put(f + FN_INDEX, i)
+        k = 0
+        for x in t.ps:
+            k += wide(x) * 8
+        w_put(f + FN_PARAMS, k)
+        k = 0
+        for x in t.rs:
+            k += wide(x) * 8
+        w_put(f + FN_RESULTS, k)
+    at = [0, 0, 0, 0, 0]
+    k = 0
+    for i in 0..len(vm.wasm.mods[m].imports):
+        kind = vm.wasm.mods[m].imports[i].kind
+        v = vm.heap[vm.heap[addr(list) + O_DATA] + k]
+        k += 1
+        if kind == X_FUNC:
+            f = fn_of(vm, v)
+            if f != 0:
+                if w_get(f + FN_TYPE) != vm.wasm.mods[m].types[vm.wasm.mods[m].imports[i].x].id:
+                    return small(i)
+                w_put(w_get(p + IN_FNS) + at[0] * 8, f)
+        else:
+            put_part(&vm, p, kind, at[kind], v)
+        at[kind] = at[kind] + 1
+    for kind in [X_TABLE, X_MEM, X_GLOBAL]:
+        for i in at[kind]..len(vm.wasm.mods[m].tables) if kind == X_TABLE else len(vm.wasm.mods[m].mems) if kind == X_MEM else len(vm.wasm.mods[m].globals):
+            v = vm.heap[vm.heap[addr(list) + O_DATA] + k]
+            k += 1
+            put_part(&vm, p, kind, i, v)
+            if vm.throwing:
+                return UNDEF
+            if kind == X_GLOBAL:
+                v_ = vm.wasm.mods[m].globals[i].start
+                x = const_of(&vm, p, v_)
+                g = w_get(w_get(p + IN_GLOBALS) + i * 8)
+                w_put(g + 16, vm.wasm.mods[m].globals[i].type_)
+                if v == UNDEF:
+                    w_put(g, x)
+                elif w_get(g + 16) == W_FUNC or w_get(g + 16) == W_EXTERN:
+                    set_ref_global(&vm, g, x)
+                else:
+                    w_put(g, x)
+    for i in 0..len(vm.wasm.mods[m].tables):
+        if vm.wasm.mods[m].tables[i].start >= 0:
+            v_ = vm.wasm.mods[m].tables[i].start
+            x = const_of(&vm, p, v_)
+            t = w_get(w_get(p + IN_TABLES) + i * 8)
+            for k in 0..w_get(t + TB_SIZE):
+                elem_put(&vm, t, k, x)
+    for i in 0..len(vm.wasm.mods[m].datas):
+        w_put(w_get(p + IN_DATAS) + i * 8, vm.wasm.mods[m].datas[i].n)
+    for i in 0..len(vm.wasm.mods[m].elems):
+        w_put(w_get(p + IN_ELEMS) + i * 8, 0 if vm.wasm.mods[m].elems[i].way == 2 else len(vm.wasm.mods[m].elems[i].fns) + len(vm.wasm.mods[m].elems[i].exprs))
+    return UNDEF
+
+fn put_part(vm: mut Vm, p: int, kind: int, i: int, v: int):
+    match kind:
+        X_TABLE:
+            t = thing_no(&vm, v, WT_TABLE)
+            w_put(w_get(p + IN_TABLES) + i * 8, t)
+        X_MEM:
+            t = thing_no(&vm, v, WT_MEMORY)
+            if t != 0:
+                w_put(p + IN_MEM, t)
+        X_GLOBAL:
+            t = w_get(p + IN_GLOBALS) + len(vm.wasm.mods[w_get(p + IN_MOD)].globals) * 8 + i * 24
+            if v != UNDEF:
+                t = thing_no(&vm, v, WT_GLOBAL)
+            else:
+                w_put(t + 8, -1)
+            w_put(w_get(p + IN_GLOBALS) + i * 8, t)
+        _:
+            type_error(&vm, "exception handling isn't supported yet")
+
+# Fills tables and memory, and calls the start function. Why it couldn't, or undefined; vm.throwing.
+fn start_instance(vm: mut Vm, p: int, direct: bool) int:
+    m = w_get(p + IN_MOD)
+    for i in 0..len(vm.wasm.mods[m].elems):
+        if vm.wasm.mods[m].elems[i].way == 0:
+            at_ = vm.wasm.mods[m].elems[i].at
+            to = const_of(&vm, p, at_)
+            t = w_get(w_get(p + IN_TABLES) + vm.wasm.mods[m].elems[i].table * 8)
+            n = w_get(w_get(p + IN_ELEMS) + i * 8)
+            r = table_init(&vm, p, i, t, to, 0, n)
+            if r != 0:
+                return str_v(&vm, TRAPS[r])
+            w_put(w_get(p + IN_ELEMS) + i * 8, 0)
+    for i in 0..len(vm.wasm.mods[m].datas):
+        if vm.wasm.mods[m].datas[i].way == 0:
+            at_ = vm.wasm.mods[m].datas[i].at
+            to = const_of(&vm, p, at_)
+            n = w_get(w_get(p + IN_DATAS) + i * 8)
+            if memory_init(&vm, p, i, to, 0, n) != 0:
+                return str_v(&vm, f"data segment {i} is out of bounds (offset {to}, length {n}, memory size {w_get(w_get(p + IN_MEM) + ME_SIZE)})")
+            w_put(w_get(p + IN_DATAS) + i * 8, 0)
+    if vm.wasm.deep == 0:
+        vm.wasm.refs = []
+    if vm.wasm.mods[m].start >= 0:
+        f = w_get(w_get(p + IN_FNS) + vm.wasm.mods[m].start * 8)
+        call_wasm(&vm, f, 0, 0, direct)
+    return UNDEF
+
+# ---------------------------------------------------------------- $.wasm(what, ...)
+
+const WA_MODULE = 0
+const WA_ABOUT = 1
+const WA_CUSTOM = 2
+const WA_MEMORY = 3
+const WA_BUFFER = 4
+const WA_GROW = 5
+const WA_TABLE = 6
+const WA_SIZE = 7
+const WA_GET = 8
+const WA_SET = 9
+const WA_TGROW = 10
+const WA_GLOBAL = 11
+const WA_GGET = 12
+const WA_GSET = 13
+const WA_INSTANCE = 14
+const WA_FN = 15
+const WA_START = 16
+const WA_IS_FN = 17
+const WA_BYTES = 18
+const WA_CHECK = 19
+const WA_TURN = 20
+
+fn wasm_op(vm: mut Vm, at: int, n: int, direct: bool) int:
+    a1 = arg(vm, at, n, 1)
+    a2 = arg(vm, at, n, 2)
+    a3 = arg(vm, at, n, 3)
+    match as_int(vm.stack[at]):
+        WA_MODULE | WA_CHECK:                    # its array, bytes, how many -> its number; or why not
+            d = vm.heap[addr(a2) + O_DATA]
+            s = string_at(w_ptr(w_address(&vm.chars, d)), vm.heap[addr(a2) + O_EXTRA] * elem_size(elem_kind(vm, addr(a2))))
+            m = read_module(&vm, s)
+            if m.bad != "":
+                return str_v(&vm, m.bad + (f" @+{m.bad_at}" if m.bad_at >= 0 else ""))
+            if as_int(vm.stack[at]) == WA_CHECK:
+                return UNDEF
+            i = 0
+            while i < len(vm.wasm.mods) and vm.wasm.mods[i].bytes != "":
+                i += 1
+            if i == len(vm.wasm.mods):
+                vm.wasm.mods.push(m)
+            else:
+                vm.wasm.mods[i] = m
+            return small(wasm_thing(&vm, a1, WT_MODULE, i))
+        WA_ABOUT:
+            m = thing_no(&vm, a1, WT_MODULE) - 1
+            return UNDEF if m < 0 else about_module(&vm, m)
+        WA_CUSTOM:                               # the sections of a name: [first byte, end, ...]
+            m = thing_no(&vm, a1, WT_MODULE) - 1
+            if m < 0:
+                return UNDEF
+            name = text(&vm, a2)
+            out: [int] = []
+            for i in 0..len(vm.wasm.mods[m].customs):
+                c = vm.wasm.mods[m].customs[i]
+                if c.name == name:
+                    out.push(bytes_of(&vm, vm.wasm.mods[m].bytes[c.from_..c.end]))
+            return array_v(&vm, out)
+        WA_BYTES:
+            m = thing_no(&vm, a1, WT_MODULE) - 1
+            v_ = vm.wasm.mods[m].bytes
+            return UNDEF if m < 0 else bytes_of(&vm, v_)
+        WA_MEMORY:
+            return small(new_memory(&vm, a1, int(num_of(a2)), int(num_of(a3))))
+        WA_BUFFER:                               # the memory's bytes, with this prototype
+            p = thing_no(&vm, a1, WT_MEMORY)
+            if p == 0:
+                return UNDEF
+            o = new_of(&vm, a2, C_BYTES)
+            meta = vm.heap[addr(o) + O_META] | (E_BUFFER << E_SHIFT)
+            put_raw(&vm, addr(o) + O_META, meta)
+            put_raw(&vm, addr(o) + O_DATA, w_get(p + ME_PLACE))
+            put_raw(&vm, addr(o) + O_EXTRA, w_get(p + ME_SIZE))
+            note_view(&vm, o)
+            return o
+        WA_TURN:                                 # another number once the memory has grown
+            p = thing_no(&vm, a1, WT_MEMORY)
+            return UNDEF if p == 0 else int_v(w_get(p + ME_TURN))
+        WA_GROW:
+            p = thing_no(&vm, a1, WT_MEMORY)
+            return small(-1) if p == 0 else small(grow_memory(&vm, p, int(num_of(a2))))
+        WA_TABLE:                                # its array, type, elements, at most
+            t = w_new(TB_BYTES)
+            k = int(num_of(a3))
+            w_put(t + TB_TYPE, as_int(a2))
+            w_put(t, w_new(k * 8 if as_int(a2) == W_FUNC else 8))
+            w_put(t + TB_ROOM, k)
+            most = int(num_of(vm.stack[at + 4]))
+            w_put(t + TB_MOST, most if most >= 0 and most < TABLE_MOST else TABLE_MOST)
+            i = wasm_thing(&vm, a1, WT_TABLE, t)
+            w_put(t + TB_THING, i)
+            if as_int(a2) == W_FUNC:
+                w_put(t + TB_SIZE, k)
+            else:
+                grow_table(&vm, t, k, 0)
+            return small(i)
+        WA_SIZE:
+            t = thing_no(&vm, a1, WT_TABLE)
+            return UNDEF if t == 0 else small(w_get(t + TB_SIZE))
+        WA_GET:                                  # (wasm.js knows that it is there)
+            t = thing_no(&vm, a1, WT_TABLE)
+            i = int(num_of(a2))
+            if t == 0 or i < 0 or i >= w_get(t + TB_SIZE):
+                return UNDEF
+            if w_get(t + TB_TYPE) == W_FUNC:
+                return fn_object(&vm, w_get(w_get(t) + i * 8))
+            return vm.heap[vm.heap[addr(held_by(vm, w_get(t + TB_THING), 0)) + O_DATA] + i]
+        WA_SET | WA_TGROW:                       # which, place or how many more, value: false if it isn't one
+            t = thing_no(&vm, a1, WT_TABLE)
+            i = int(num_of(a2))
+            if t == 0 or i < 0:
+                return UNDEF
+            refs = len(vm.wasm.refs)
+            x = 0
+            if w_get(t + TB_TYPE) == W_FUNC:
+                x = fn_of(vm, a3)
+                if x == 0 and a3 != NULL:
+                    return FALSE
+            else:
+                x = new_ref(&vm, a3)
+            r = TRUE
+            if as_int(vm.stack[at]) == WA_TGROW:
+                r = small(grow_table(&vm, t, i, x))
+            elif i < w_get(t + TB_SIZE):
+                elem_put(&vm, t, i, x)
+            while len(vm.wasm.refs) > refs:
+                vm.wasm.refs.pop()
+            return r
+        WA_GLOBAL:                               # its array, type
+            p = w_new(24)
+            i = wasm_thing(&vm, a1, WT_GLOBAL, p)
+            w_put(p + 8, i)
+            w_put(p + 16, as_int(a2))
+            return small(i)
+        WA_GGET:
+            p = thing_no(&vm, a1, WT_GLOBAL)
+            if p == 0:
+                return UNDEF
+            if w_get(p + 16) == W_EXTERN:
+                return held_by(vm, w_get(p + 8), 0)
+            return from_wasm(&vm, w_get(p), w_get(p + 16))
+        WA_GSET:
+            p = thing_no(&vm, a1, WT_GLOBAL)
+            if p == 0:
+                return UNDEF
+            refs = len(vm.wasm.refs)
+            t = w_get(p + 16)
+            x = to_wasm(&vm, a2, t)
+            if vm.throwing:
+                return UNDEF
+            if t == W_FUNC or t == W_EXTERN:
+                set_ref_global(&vm, p, x)
+            else:
+                w_put(p, x)
+            while len(vm.wasm.refs) > refs:
+                vm.wasm.refs.pop()
+            return UNDEF
+        WA_INSTANCE:                             # its array, module, what goes where -> its number, or [the import that doesn't fit]
+            m = thing_no(&vm, a2, WT_MODULE) - 1
+            if m < 0:
+                return UNDEF
+            r = new_instance(&vm, a1, m, a3)
+            if r != UNDEF:
+                return array_v(&vm, [r])
+            i = len(vm.wasm.of) - 1
+            while vm.wasm.of[i] != a1:
+                i -= 1
+            return small(i)
+        WA_FN:
+            p = thing_no(&vm, a1, WT_INSTANCE)
+            return UNDEF if p == 0 else fn_object(&vm, w_get(w_get(p + IN_FNS) + as_int(a2) * 8))
+        WA_START:
+            p = thing_no(&vm, a1, WT_INSTANCE)
+            if p == 0:
+                return UNDEF
+            return start_instance(&vm, p, direct)
+        _:                                       # WA_IS_FN
+            return TRUE if fn_of(vm, a1) != 0 else FALSE
+
+fn about_module(vm: mut Vm, m: int) int:         # [imports: [module, name, kind, type...], exports: [name, kind, index], own: [kind, type...]]
+    imports: [int] = []
+    for i in 0..len(vm.wasm.mods[m].imports):
+        x = vm.wasm.mods[m].imports[i]
+        row = [str_v(&vm, x.mod), str_v(&vm, x.name), small(x.kind)]
+        row.extend(about_type(vm, m, x.kind, x.x))
+        imports.push(array_v(&vm, row))
+    exports: [int] = []
+    for i in 0..len(vm.wasm.mods[m].exports):
+        x = vm.wasm.mods[m].exports[i]
+        exports.push(array_v(&vm, [str_v(&vm, x.name), small(x.kind), small(x.x)]))
+    own: [int] = []
+    for i in vm.wasm.mods[m].table_imports..len(vm.wasm.mods[m].tables):
+        own.push(array_v(&vm, joined([[small(X_TABLE)], about_type(vm, m, X_TABLE, i)])))
+    for i in vm.wasm.mods[m].mem_imports..len(vm.wasm.mods[m].mems):
+        own.push(array_v(&vm, joined([[small(X_MEM)], about_type(vm, m, X_MEM, i)])))
+    for i in vm.wasm.mods[m].global_imports..len(vm.wasm.mods[m].globals):
+        own.push(array_v(&vm, joined([[small(X_GLOBAL)], about_type(vm, m, X_GLOBAL, i)])))
+    return array_v(&vm, [array_v(&vm, imports), array_v(&vm, exports), array_v(&vm, own)])
+
+fn about_type(vm: Vm, m: int, kind: int, i: int) [int]:
+    match kind:
+        X_TABLE:
+            t = vm.wasm.mods[m].tables[i]
+            return [small(t.type_), int_v(t.least), int_v(t.most)]
+        X_MEM:
+            t = vm.wasm.mods[m].mems[i]
+            return [int_v(t.least), int_v(t.most), bool_v(t.shared)]
+        X_GLOBAL:
+            t = vm.wasm.mods[m].globals[i]
+            return [small(t.type_), bool_v(t.can)]
+        _:
+            return []
