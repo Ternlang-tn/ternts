@@ -288,7 +288,8 @@ fn forget_sources(vm: mut Vm, n: int):           # all but the first n
 # Adds a source's tokens to the program's; returns the first one's number.
 fn tokenize(vm: mut Vm, name: str, text_: str) int:
     put_away(&vm)
-    vm.srcs.push(Source(name, vm.tok_end, len(vm.nums), text_ + "\n", [], [], [], false, 0, [], 0, 0))
+    # (the library has its last line's end, and needs no copy of its own)
+    vm.srcs.push(Source(name, vm.tok_end, len(vm.nums), text_ if name == "<library>" else text_ + "\n", [], [], [], false, 0, [], 0, 0))
     open_window(&vm, len(vm.srcs) - 1)
     scan(&vm, false)
     vm.tok_end = vm.tok0 + len(vm.toks)

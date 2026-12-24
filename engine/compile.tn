@@ -141,7 +141,7 @@ const OP_GETA = 90                   # a = the variable at a fixed place in the 
 const OP_SETA = 89
 const OP_SLOPPY = 125                # `this` as sloppy code sees it: never undefined or a primitive
 const OP_EVAL = 126                  # a = eval(a) in scope c, whose cell is in b
-const OP_WITH = 127                  # c 0: a = b.key when b has it; 1: b.key = a, b = whether it did; 2: a = Object(b)
+const OP_WITH = 127                  # c 0: a = b.key when b has it; 1: b.key = a, b = whether it did; 2: a = Object(b); more: context.tn
 const OP_SNEK = 123
 
 const R_NONE = 0
@@ -666,8 +666,17 @@ fn load_name(vm: mut Vm, c: mut Cc, name: int, dst: int, soft: bool) int:
         r = into(&c, dst)
         keep = c.nreg
         ws = withs_of(vm, c, name)
-        k, a, b = lookup_in(vm, c, name, 1)
-        load_at(&vm, &c, name, r, true, k, a, b)
+        w = ws[len(ws) - 1]
+        if vm.withs[w]:
+            k, a, b = lookup_in(vm, c, name, 1)
+            load_at(&vm, &c, name, r, true, k, a, b)
+        else:                                    # a context's scope: there is nothing outside it
+            ws.pop()
+            if name == K_UNDEFINED:
+                emit(vm, &c, OP_LOADV, r, 0, 0)
+            else:
+                in_context(&vm, &c, r, WITH_SOFT if soft else WITH_GET, name)
+                c.nreg = keep
         for i in 0..len(ws):
             t = temp(&c)
             load_name(&vm, &c, ws[len(ws) - 1 - i], t, false)
@@ -675,6 +684,27 @@ fn load_name(vm: mut Vm, c: mut Cc, name: int, dst: int, soft: bool) int:
             c.nreg = keep
         return r
     return load_at(&vm, &c, name, dst, soft, k, a, b)
+
+# In a script of a context (context.tn), or a function in one: register r and `name` there.
+fn in_context(vm: mut Vm, c: mut Cc, r: int, kind: int, name: int):
+    t = temp(&c)
+    w = atom(&vm, "%context")
+    load_name(&vm, &c, w, t, false)
+    emit_key(&vm, &c, OP_WITH, r, t, kind, name)
+
+fn has_context(vm: Vm, scope: int) bool:
+    if len(vm.withs) == 0:
+        return false
+    s = scope
+    while s >= 0 and vm.scopes[s].parent >= 0:
+        s = vm.scopes[s].parent
+    return s >= 0 and vm.scopes[s].fn_ < 0
+
+fn refuses_eval(vm: Vm, scope: int) bool:        # (its `eval` is a function that says so)
+    s = scope
+    while s >= 0 and vm.scopes[s].parent >= 0:
+        s = vm.scopes[s].parent
+    return len(vm.withs) > 0 and s >= 0 and vm.scopes[s].fn_ == -1 and vm.scopes[s].cell == 1
 
 fn load_at(vm: mut Vm, c: mut Cc, name: int, dst: int, soft: bool, k: int, a: int, b: int) int:
     if k == 0:
@@ -703,6 +733,12 @@ fn store_name(vm: mut Vm, c: mut Cc, name: int, r: int):
         keep = c.nreg
         done: [int] = []
         for w in withs_of(vm, c, name):
+            if not vm.withs[w]:
+                strict = vm.fns[c.fn_].kind & F_STRICT != 0
+                in_context(&vm, &c, r, WITH_STRICT if strict else WITH_SET, name)
+                c.nreg = keep
+                land_all(&c, done)
+                return
             t = temp(&c)
             load_name(&vm, &c, w, t, false)
             emit_key(&vm, &c, OP_WITH, r, t, 1, name)
@@ -876,7 +912,7 @@ fn compile_fn(vm: mut Vm, id: int):
             starts.push(f.params)
     np = len(names)
     c.nreg = np
-    all = f.kind & F_ARROW == 0 and (-1 in c.nested or mentions(vm, from_, f.finish, K_ARGUMENTS)) or (f.body == 0 and f.kind & F_DERIVED != 0)
+    all = f.kind & (F_ARROW | F_SCRIPT) == 0 and (-1 in c.nested or mentions(vm, from_, f.finish, K_ARGUMENTS)) or (f.body == 0 and f.kind & F_DERIVED != 0)
     argv = -1
     if rest >= 0 or all:
         argv = temp(&c)
@@ -898,21 +934,24 @@ fn compile_fn(vm: mut Vm, id: int):
         if all:
             extra.push(K_ARGUMENTS)
     funcs: [int] = []
+    globals: [int] = []
     block = f.kind & (F_EXPR | F_FIELDS) == 0 and f.body > 0
     if block:
         a = f.body + 1 if f.kind & F_MODULE == 0 else f.body
         b = f.finish - 1 if f.kind & F_MODULE == 0 else f.finish
-        if f.kind & (F_EVAL | F_STRICT) != F_EVAL:
+        if f.kind & F_SCRIPT != 0:               # they are its global object's
+            vars_in(vm, a, b, &globals)
+        elif f.kind & (F_EVAL | F_STRICT) != F_EVAL:
             vars_in(vm, a, b, &extra)
         elif f.scope >= 0:                       # sloppy eval: its variables are the caller's, or new ones here
             vars: [int] = []
             vars_in(vm, a, b, &vars)
             for v in vars:
                 k, x, y = lookup(vm, c, v)
-                if k == 3:
+                if k == 3 or k == 5 and has_context(vm, f.scope):
                     extra.push(v)
         block_names(vm, a, b, &extra, &funcs)
-        if f.kind & (F_EVAL | F_STRICT) == F_EVAL and f.scope < 0:
+        if f.kind & F_SCRIPT != 0 or f.kind & (F_EVAL | F_STRICT) == F_EVAL and f.scope < 0:
             keep: [int] = []
             names2: [int] = []
             for i in funcs:                      # functions are global then
@@ -921,6 +960,10 @@ fn compile_fn(vm: mut Vm, id: int):
                 if not (v in names2):
                     keep.push(v)
             extra = keep
+            if f.kind & F_SCRIPT != 0:
+                names2.extend(globals)
+                globals = names2
+                script_names(&vm, &c, f.scope, extra, globals)
     if f.kind & F_ESM != 0:                      # what it exports has a place already
         kept: [int] = []
         for v in extra:
@@ -937,6 +980,12 @@ fn compile_fn(vm: mut Vm, id: int):
     declare(&vm, &c, extra)
     fill = c.nreg
     make_cell(&vm, &c)
+    if f.kind & F_SCRIPT != 0:
+        script_scope(&vm, &c, globals)
+    elif f.kind & (F_STRICT | F_ARROW | F_MODULE | F_FIELDS | F_CTOR) == 0 and has_context(vm, f.scope) and (inner(c, K_THIS) or mentions(vm, from_, f.finish, K_THIS)):
+        t = c.nreg
+        in_context(&vm, &c, 0, WITH_THIS, 0)
+        c.nreg = t
     if f.kind & (F_STRICT | F_ARROW | F_MODULE | F_FIELDS | F_CTOR) == 0 and (inner(c, K_THIS) or mentions(vm, from_, f.finish, K_THIS)):
         emit(vm, &c, OP_SLOPPY, 0, 0, 0)
     if (inner(c, K_THIS) or inner(c, K_SUPER)) and f.kind & F_ARROW == 0 and f.kind & F_DERIVED == 0:
@@ -974,7 +1023,10 @@ fn compile_fn(vm: mut Vm, id: int):
             store_name(&vm, &c, names[i], i)
     if rest >= 0:
         t = temp(&c)
-        emit(vm, &c, OP_SLICE, t, argv, np)
+        if all:
+            emit(vm, &c, OP_SLICE, t, argv, np)
+        else:
+            emit(vm, &c, OP_MOV, t, argv, 0)     # (which leaves out the parameters before it)
         c.i = rest
         bind(&vm, &c, t)
         c.nreg = t
@@ -1030,7 +1082,7 @@ fn compile_fn(vm: mut Vm, id: int):
     vm.finfo[id * 8 + 1] = c.maxreg + 1
     vm.finfo[id * 8 + 2] = np
     vm.finfo[id * 8 + 3] = fill
-    vm.finfo[id * 8 + 4] = argv
+    vm.finfo[id * 8 + 4] = argv if argv < 0 or rest < 0 or all else argv | (np << 32)
     vm.fns[id].code = len(vm.code)
     vm.fns[id].regs = len(c.code)                # (its size)
     vm.fns_new.push(id)
@@ -1038,6 +1090,37 @@ fn compile_fn(vm: mut Vm, id: int):
         vm.code.push(w)
     for l in c.lines:
         vm.lines.push(l)
+
+# A script's own names (let, const, class), which later scripts will see, so they live in its cell; and those that become
+# its global object's. None may be there already.
+fn script_names(vm: mut Vm, c: mut Cc, around: int, names: [int], globals: [int]):
+    all = globals.filter(fn(n) true)
+    all.extend(names)
+    for n in all:
+        s = around
+        while s >= 0:
+            if find_in(vm.scopes[s], n) >= 0:
+                js_error(&vm, 0, f"Identifier '{atom_text(&vm, n)}' has already been declared")
+                return
+            s = vm.scopes[s].parent
+    for n in names:
+        if find_in(vm.scopes[c.scope], n) < 0:
+            add_here(&vm, &c, n, -1, true)
+
+fn script_scope(vm: mut Vm, c: mut Cc, globals: [int]):
+    keep = c.nreg
+    ctx = temp(&c)
+    emit(vm, &c, OP_LOADV, ctx, 0, 0)
+    if has_context(vm, c.scope):
+        w = atom(&vm, "%context")
+        load_name(&vm, &c, w, ctx, false)
+    for n in globals:
+        emit_key(&vm, &c, OP_WITH, 0, ctx, WITH_VAR, n)
+    s = c.scope
+    if vm.scopes[s].env:
+        cell = vm.scopes[s].cell
+        emit_key(&vm, &c, OP_WITH, cell, ctx, WITH_SCOPE, s)
+    c.nreg = keep
 
 fn mentions(vm: Vm, a: int, b: int, name: int) bool:     # outside inner functions, except arrows
     if a <= 0:
@@ -2433,7 +2516,7 @@ fn binary(vm: mut Vm, c: mut Cc, dst: int, least: int) int:
             k = -1
             if t & 15 == T_NUM:
                 x = vm.nums[v]
-                if x == float(int(x)) and x < 1000000000.0:
+                if x < 1000000000.0 and x == float(int(x)):
                     k = const_value(&vm, small(int(x)))
             if t & 15 == T_TEXT:
                 k = const_atom(&vm, v)
@@ -2540,6 +2623,19 @@ fn unary(vm: mut Vm, c: mut Cc, dst: int) int:
             return r
         if v == K_DELETE:
             c.i += 1
+            if kind_at(vm, c.i) == T_NAME and val_at(vm, c.i) > K_WITH and not op_is(vm, c.i + 1, 46) and not op_is(vm, c.i + 1, 91) and not op_is(vm, c.i + 1, 40) and not op_is(vm, c.i + 1, O_QDOT):
+                name = val_at(vm, c.i)
+                k = lookup_kind(vm, c, name)
+                if k == 3 or k == 5 and has_context(vm, c.scope):          # a property of the global object
+                    c.i += 1
+                    r = into(&c, dst)
+                    w = atom(&vm, "globalThis")
+                    obj = load_name(&vm, &c, w, -1, false)
+                    key = temp(&c)
+                    load_atom(&vm, &c, key, name)
+                    emit(vm, &c, OP_DEL, r, obj, key)
+                    c.nreg = max(regs, r + 1) if dst < 0 else regs
+                    return r
             postfix(&vm, &c, -1, true)
             r = 0
             if c.r_kind == R_NONE:
@@ -2778,7 +2874,7 @@ fn call_at(vm: mut Vm, c: mut Cc, r: int, regs: int, dst: int, nulls: mut [int],
     n = arguments(&vm, &c)
     c.nreg = regs
     d = into(&c, dst)
-    if evals and n > 0:
+    if evals and n > 0 and not refuses_eval(vm, c.scope):
         emit(vm, &c, OP_MOV, d, b + 2, 0)
         up = parent_cell(vm, c, c.scope)
         s = c.scope
@@ -2934,7 +3030,11 @@ fn primary(vm: mut Vm, c: mut Cc, dst: int) int:
                 if v == K_ASYNC and kw_is(vm, c.i + 1, K_FUNCTION) and not nl_at(vm, c.i + 1):
                     return function_at(&vm, &c, dst, true)
                 c.i += 1
-                return load_name(&vm, &c, v, dst, false)
+                n = len(c.lines)
+                r = load_name(&vm, &c, v, dst, false)
+                for j in n..len(c.lines):        # (when there is no such thing, this is where)
+                    c.lines[j] = c.i - 1
+                return r
             if v == K_FUNCTION:
                 return function_at(&vm, &c, dst, true)
             if v == K_CLASS:

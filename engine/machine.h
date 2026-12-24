@@ -181,6 +181,17 @@ static const char *js_machine(int64_t what, int64_t a, int64_t b, const char *s)
 #endif
         break;
     }
+    case 18: {                                        // how much memory this process has now
+        long long now = 0;
+#ifdef __APPLE__
+        mach_task_basic_info_data_t t; mach_msg_type_number_t n = MACH_TASK_BASIC_INFO_COUNT;
+        if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&t, &n) == KERN_SUCCESS) now = (long long)t.resident_size;
+#else
+        FILE *f = fopen("/proc/self/statm", "r"); long long all;
+        if (f) { if (fscanf(f, "%lld %lld", &all, &now) == 2) now *= sysconf(_SC_PAGESIZE); fclose(f); }
+#endif
+        js_say("%lld", now); break;
+    }
     }
     return js_said;
 }

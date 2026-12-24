@@ -198,7 +198,7 @@ fn enter(vm: mut Vm, w: int, fp: mut int) int:
     limit = 1 << 60
     if vm.busy == 0 and (vm.gen or vm.mark == 0):
         limit = vm.limit if vm.ctop <= vm.climit else -1
-    return jit_run(vm.jit.mem, (w >> 8) & LOW32, vm.stack, len(vm.stack), vm.heap, len(vm.heap), vm.frames, vm.ic, vm.finfo, vm.code, vm.consts, vm.wide_ic, vm.chars, vm.one, vm.slot_bits, vm.mark, vm.gen or vm.mark == 0, limit, vm.engine, vm.epoch, vm.global & LOW48, vm.jit.shapes, vm.cmark, &fp, &vm.sp, &vm.top, &vm.deep, &vm.pc)
+    return jit_run(vm.jit.mem, (w >> 8) & LOW32, vm.stack, len(vm.stack), vm.heap, len(vm.heap), vm.frames, vm.ic, vm.finfo, vm.code, vm.consts, vm.wide_ic, vm.chars, vm.one, vm.slot_bits, vm.mark, vm.gen or vm.mark == 0, limit, vm.engine if vm.engine != 0 else vm.loop.alarm, vm.epoch, vm.global & LOW48, vm.jit.shapes, vm.cmark, &fp, &vm.sp, &vm.top, &vm.deep, &vm.pc)
 
 # Back to the bytecode alone, for everything compiled after the given lengths.
 fn forget(vm: mut Vm, fns: int, enters: int, top: int):

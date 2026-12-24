@@ -290,7 +290,9 @@ fn exit_engine(vm: mut Vm, code: int):
     vm.limit = 0
 
 fn stopped(vm: mut Vm):                          # a safe place to look whether the engine is to end
-    if vm.engine != 0 and (vm.dying or js_thread_stopped(vm.engine) != 0):
+    if vm.loop.alarm != 0 and not vm.dying and js_alarm_rang(vm.loop.alarm) != 0:
+        time_over(&vm)
+    if vm.engine != 0 and (vm.dying and not vm.loop.timed_out or js_thread_stopped(vm.engine) != 0):
         exit_engine(&vm, 1)
 
 fn worker_out(vm: Vm, err: bool, s: str):        # what a worker writes goes through its parent, in order with the rest

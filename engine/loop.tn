@@ -85,6 +85,14 @@ struct Loop:
     date: str                        # the Date header, and the second it is for
     date_at: int
     unpackers: {int: Unpacker}       # zlib's streams (unpack.tn)
+    alarm: int                       # the clock of the script that runs now, if it has one (context.tn)
+    timed_out: bool                  # and it was over
+    any_fn: int                      # an empty function there; -1: not made yet
+    outer: [int]                     # the scopes around contexts' scripts: where eval works, and where it's a function that refuses
+    began, slept: float              # when it started, and how long it has waited since (ms)
+    turns, heard: int                # how often it went around, and how much came
+    watch: bool                      # each look for garbage is noted for perf_hooks:
+    looks: [float]                   # 7 numbers: 4 all or 1 what is new, when, how long, words and bytes before and after
 
 const K_TURN = 0                     # what vm.keep holds for a program, from loop.keep on
 const K_LOST = 1
@@ -117,7 +125,7 @@ const ON_CALL = 23
 const IDLE_MS = 400                  # quiet for so long: tidy up, once
 
 fn no_loop() Loop:
-    return Loop(0, [], [], false, 0, "", 0, {}, {}, {}, false, false, false, false, false, 0, 0, 0, 0, 0, 0, "", 0, {})
+    return Loop(0, [], [], false, 0, "", 0, {}, {}, {}, false, false, false, false, false, 0, 0, 0, 0, 0, 0, "", 0, {}, 0, false, -1, [-1, -1], -1.0, 0.0, 0, 0, false, [])
 
 # From any thread: has the engine run JavaScript's $.called(id, n, s) soon. Whoever will post keeps the program
 # alive meanwhile with $.hold(), and lets go with $.release().
@@ -247,7 +255,9 @@ fn run_loop(vm: mut Vm):
     calm(&vm)
     e = Event(0, 0, 0, "")
     to = inbox(vm)
+    vm.loop.began = mono_now(vm)
     while not vm.dying:
+        vm.loop.turns += 1
         while turn(&vm, ON_TIMER, []) == TRUE:
             calm(&vm)
         calm(&vm)
@@ -269,6 +279,7 @@ fn run_loop(vm: mut Vm):
         n = 0
         while n < 256 and not vm.dying and to.q.try_recv(&e):
             vm.loop.idle = false
+            vm.loop.heard += 1
             handle(&vm, e)
             calm(&vm)
             n += 1
@@ -302,6 +313,12 @@ fn sleep_for(vm: mut Vm, to: Inbox, ms: int):    # until there is something to d
 
 # Whether something came. It sleeps on the poller, which sockets and the bell wake.
 fn sleep_on(vm: mut Vm, to: Inbox, ms: int) bool:
+    from_ = mono_now(vm)
+    came = wait_on(&vm, to, ms)
+    vm.loop.slept += mono_now(vm) - from_
+    return came
+
+fn wait_on(vm: mut Vm, to: Inbox, ms: int) bool:
     if js_poll_open(to.bell) == 0:               # (none here: sockets have tasks, and all news comes by the inbox)
         e = Event(0, 0, 0, "")
         if not to.q.recv_timeout(&e, ms):

@@ -61,7 +61,10 @@ fn trace(vm: mut Vm, above: int) str:
         f = vm.frames[s * FR + 3]
         id = vm.fns[f].name
         name = atom_text(&vm, id)
-        out += "\n    at " + (name if name != "" else "<anonymous>") + " (" + place(&vm, pc) + ")"
+        if vm.fns[f].kind & F_SCRIPT != 0:
+            out += "\n    at " + place(&vm, pc)
+        else:
+            out += "\n    at " + (name if name != "" else "<anonymous>") + " (" + place(&vm, pc) + ")"
         pc = vm.frames[s * FR]
         s -= 1
         n += 1
@@ -80,6 +83,8 @@ fn place_of(vm: mut Vm, tok: int) str:           # (also asked in the middle of 
     if k != vm.cur and vm.srcs[k].cold:
         wake(&vm, k)
     at = tok - vm.srcs[k].tok0
+    if at > 1 and at == (len(vm.tpos) if k == vm.cur else len(vm.srcs[k].tpos)) - 1:
+        at -= 1                                  # (the end of the file: what was before it)
     p = (vm.tpos[min(at, len(vm.tpos) - 1)] if k == vm.cur else vm.srcs[k].tpos[min(at, len(vm.srcs[k].tpos) - 1)]) & LOW32
     if len(vm.srcs[k].starts) == 0:              # where its lines start, once
         s = [0]

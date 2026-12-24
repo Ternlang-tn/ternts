@@ -949,6 +949,21 @@ fn bytes_of(vm: mut Vm, s: str) int:
     js_copy_in(&vm.chars, p, s, len(s))
     return o
 
+# All of a typed array into another of its kind, as bytes. False when that can't be done so.
+fn copy_same(vm: mut Vm, to: int, at: int, from_: int) bool:
+    kind = elem_kind(vm, to)
+    n = vm.heap[from_ + O_EXTRA]
+    if kind != elem_kind(vm, from_) or kind == E_BUFFER or at < 0 or at + n > vm.heap[to + O_EXTRA]:
+        return false
+    z = elem_size(kind)
+    d = vm.heap[to + O_DATA] + at * z
+    s = vm.heap[from_ + O_DATA]
+    if d < vm.cmark or d < s + n * z and s < d + n * z:
+        return false
+    for i in 0..n * z:
+        vm.chars[d + i] = vm.chars[s + i]
+    return true
+
 # Copies n bytes from one Uint8Array to another; they may be of the same buffer and overlap.
 fn blit(vm: mut Vm, to: int, at: int, from_: int, start: int, n: int):
     d = vm.heap[to + O_DATA] + at
@@ -2181,6 +2196,11 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
         N_BYTES:  # $.bytes 1
             if is_num(a0):
                 return new_bytes(&vm, int(num_of(a0)))
+            if is_obj(a0) and class_of(vm, a0) == C_BYTES and elem_kind(vm, addr(a0)) == 0:
+                k = vm.heap[addr(a0) + O_EXTRA]
+                o = new_bytes(&vm, k)
+                if vm.throwing or copy_same(&vm, addr(o), 0, addr(a0)):
+                    return o
             xs = list_like(&vm, a0)
             o = new_bytes(&vm, len(xs))
             p = vm.heap[addr(o) + O_DATA]
@@ -2209,8 +2229,10 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             put_raw(&vm, addr(o) + O_EXTRA, k)
             return o
         N_COPYIN:  # $.copy_in 3
-            xs = list_like(&vm, a1)
             to = iarg(&vm, at, n, 2, 0)
+            if is_obj(a1) and class_of(vm, a1) == C_BYTES and copy_same(&vm, addr(a0), to, addr(a1)):
+                return a0
+            xs = list_like(&vm, a1)
             for i in 0..len(xs):
                 elem_set(&vm, addr(a0), to + i, xs[i])
             return a0
@@ -2258,14 +2280,32 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
         # ------------------------------------------------ the system
         N_PRINT:  # $.print 2
             s = to_text(&vm, a0)
-            if vm.engine != 0:
-                worker_out(vm, a1 == TRUE, s + "\n")
-            elif a1 == TRUE:
-                os.flush()
-                os.eprint(s)
-            else:
-                print(s)
+            print_line(vm, s, a1 == TRUE)
             return UNDEF
+        N_SAY:  # $.say 3
+            # A line of texts and numbers, printed as $.print does (numbers if the third is true); false when there's more to it.
+            e = vm.heap[addr(a0) + O_DATA]
+            k = vm.heap[addr(a0) + O_EXTRA]
+            if k == 0 or vm.heap[e] >> 48 != G_STR:
+                return FALSE
+            nums = n > 2 and vm.stack[at + 2] == TRUE
+            v = vm.heap[e]
+            s = to_text(&vm, v)
+            if k > 1 and "%" in s:
+                return FALSE
+            for i in 1..k:
+                v = vm.heap[e + i]
+                if v >> 48 != G_STR and (not nums or not is_num(v) or v >> 48 != G_INT and num_of(v) == 0.0):
+                    return FALSE
+                s += " "
+                s += to_text(&vm, v)
+            print_line(vm, s, a1 == TRUE)
+            return TRUE
+        N_GETTER:  # $.getter 2
+            # an own property's getter
+            k = to_key(&vm, a1)
+            yes, x, a = own(&vm, a0, k)
+            return vm.heap[x] if yes and a & A_GETSET != 0 else UNDEF
         N_RAW:  # $.raw 2
             s = to_text(&vm, a0)
             if vm.engine != 0:
@@ -2429,6 +2469,19 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             if vm.tracing and (len(vm.clock) == 0 or vm.clock[len(vm.clock) - 1] != int(t)):
                 vm.clock.push(int(t))
             return num_v(t)
+        N_GC:  # $.gc 0
+            vm.major = 0                         # (all is collected as soon as that can be done)
+            vm.limit = 0
+            return UNDEF
+        N_LOOP:  # $.loopTimes 0
+            return array_v(&vm, [num_v(vm.loop.began), num_v(vm.loop.slept), int_v(vm.loop.turns), int_v(vm.loop.heard)])
+        N_LOOKS:  # $.looks 1
+            # what was noted, seven numbers each; true or false: whether to from now on
+            out = array_v(&vm, vm.loop.looks.map(fn(x) num_v(x)))
+            vm.loop.looks = []
+            if n > 0:
+                vm.loop.watch = a0 == TRUE
+            return out
         N_MONO:  # $.mono 0
             return num_v(mono_now(vm))
         N_ADDON:  # $.addon 2
@@ -2598,6 +2651,35 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             h = arg(vm, at, n, 4)
             p = to_packed(&vm, a0, items_of(vm, m[0]), items_of(vm, m[1]), items_of(vm, m[2]), h)
             return from_packed(&vm, p.s, h) if not vm.throwing else UNDEF
+        N_WRITE_V8:  # $.writeV8 5
+            # a value, the Map of what has a number, whether views are host objects, how much is written, heap.js's helper
+            ids = arg(vm, at, n, 1)
+            size = iarg(&vm, at, n, 3, 0)
+            h = arg(vm, at, n, 4)
+            write_value(&vm, a0, ids, arg(vm, at, n, 2) == TRUE, size & 1, h)
+            return UNDEF
+        N_READ_V8:  # $.readV8 4
+            # the bytes, [where reading is, things made...], the version, heap.js's helper
+            version = iarg(&vm, at, n, 2, 15)
+            h = arg(vm, at, n, 3)
+            return read_value(&vm, a0, a1, version, h)
+        N_CONTEXT:  # $.context 2
+            begin_context(&vm, a0, a1 != FALSE)
+            return a0
+        N_SCRIPT:  # $.script 5
+            # its file's name, the source, a context, the line and column where it begins there: its function's number
+            name = to_text(&vm, a0)
+            src = to_text(&vm, a1)
+            ctx = arg(vm, at, n, 2)
+            line = iarg(&vm, at, n, 3, 0)
+            column = iarg(&vm, at, n, 4, 0)
+            k = script_in(&vm, name, src, ctx, line, column)
+            return int_v(k)
+        N_RUNSCRIPT:  # $.runScript 3
+            # its number, the context, how long it may take: [its value], or undefined when that was over
+            ms = iarg(&vm, at, n, 2, 0)
+            x = run_script(&vm, as_int(a0), a1, ms)
+            return UNDEF if vm.throwing or x == HOLE else array_v(&vm, [x])
         N_SHARED:  # $.shared 3
             # its prototype, how many bytes; where they are, when they're here already
             x = iarg(&vm, at, n, 2, -1)
@@ -2612,7 +2694,7 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             empty_bytes(&vm, addr(a0))
             return UNDEF
         N_MEM:  # $.memory 0
-            return array_v(&vm, [int_v(vm.top - FIRST), int_v(vm.ctop), int_v(len(vm.code)), int_v(len(vm.fns))])
+            return array_v(&vm, [int_v(vm.top - FIRST), int_v(vm.ctop), int_v(len(vm.code)), int_v(len(vm.fns)), int_v(vm.peak), int_v(vm.loop.cpeak), int_v(len(vm.heap)), int_v(len(vm.chars))])
         _:
             type_error(&vm, "not a function")
             return UNDEF
@@ -2863,6 +2945,15 @@ fn run_in(cmd: str, args: [str], input: str, dir: str) os.Output:
     for a in args:
         all.push(a)
     return os.run_input("/bin/sh", all, input)
+
+fn print_line(vm: Vm, s: str, err: bool):
+    if vm.engine != 0:
+        worker_out(vm, err, s + "\n")
+    elif err:
+        os.flush()
+        os.eprint(s)
+    else:
+        print(s)
 
 fn mono_now(vm: Vm) float:
     return max(float(time.mono_ns()) / 1000000.0 + vm.mono, vm.mono_low)

@@ -1,0 +1,753 @@
+# V8's own form of a value as bytes (version 15): what node:v8's Serializer writes and its Deserializer reads, in files
+# and between processes. heap.js has the classes, and helps with what JavaScript made, through one function,
+# `help(what, ...)`. The bytes written so far go to it before each question, as it may write some of its own.
+const HV_BYTES = 0                   # these are written
+const HV_SIZE = 7                    # how many are
+const HV_CANT = 1                    # throw because this can't be written
+const HV_KIND = 2                    # whether this is a host object, which a class of the library made
+const HV_WRITE = 3                   # write this host object
+const HV_BUFFER = 4                  # a buffer's number when it was given as moved or is shared, or undefined
+const HV_DATE = 5
+const HV_WHOLE = 6                   # a view's [buffer, first byte, bytes]
+const HV_HOST = 20                   # reading: a host object, which begins at...
+const HV_MOVED = 21                  # the buffer that was given as this number
+const HV_SHARED = 22
+const HV_BAD = 23                    # throw because this can't be read
+
+# What is before each value.
+const V8_UNDEF = 95          # _
+const V8_NULL = 48           # 0
+const V8_TRUE = 84           # T
+const V8_FALSE = 70          # F
+const V8_HOLE = 45           # -
+const V8_INT = 73            # I
+const V8_UINT = 85           # U
+const V8_NUM = 78            # N
+const V8_BIG = 90            # Z
+const V8_ONE = 34            # "
+const V8_TWO = 99            # c
+const V8_UTF8 = 83           # S
+const V8_REF = 94            # ^
+const V8_OBJECT = 111        # o
+const V8_END_OBJECT = 123    # {
+const V8_SPARSE = 97         # a
+const V8_END_SPARSE = 64     # @
+const V8_DENSE = 65          # A
+const V8_END_DENSE = 36      # $
+const V8_MAP = 59            # ;
+const V8_END_MAP = 58        # :
+const V8_SET = 39            # '
+const V8_END_SET = 44        # ,
+const V8_BUFFER = 66         # B
+const V8_GROWS = 126         # ~
+const V8_MOVED = 116         # t
+const V8_SHARED = 117        # u
+const V8_HOST = 92           # \
+const V8_VIEW = 86           # V
+const V8_DATE = 68           # D
+const V8_BOX_NUM = 110       # n
+const V8_BOX_TRUE = 121      # y
+const V8_BOX_FALSE = 120     # x
+const V8_BOX_BIG = 122       # z
+const V8_BOX_STR = 115       # s
+const V8_REGEXP = 82         # R
+const V8_ERROR = 114         # r
+const V8_COUNT = 63          # ?
+
+const ERRORS = ["EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError"]
+
+struct Writing:
+    out: [byte]                      # the first `n` of them are written
+    n: int
+    odd: int                         # how many bytes, by twos, were written before `out`
+    ids: int                         # a Map: object -> its number
+    hosts: bool                      # views are host objects
+    help: int
+
+# (stores into a list that is long enough: pushing each byte costs several times as much)
+fn room_for(k: mut Writing, more: int):
+    if k.n + more > len(k.out):
+        k.out.extend([byte(0)] * max(len(k.out), more))
+
+fn put_b(k: mut Writing, b: int):
+    room_for(&k, 1)
+    k.out[k.n] = byte(b)
+    k.n += 1
+
+fn put_count(k: mut Writing, n: int):            # 7 bits at a time
+    room_for(&k, 10)
+    x = n
+    i = k.n
+    while x >>> 7 != 0:
+        k.out[i] = byte(x & 127 | 128)
+        x = x >>> 7
+        i += 1
+    k.out[i] = byte(x)
+    k.n = i + 1
+
+fn put_word(k: mut Writing, x: int):
+    room_for(&k, 8)
+    for i in 0..8:
+        k.out[k.n + i] = byte(x >> (i * 8))
+    k.n += 8
+
+fn put_chars(vm: Vm, k: mut Writing, from_: int, n: int):
+    room_for(&k, n)
+    for i in 0..n:
+        k.out[k.n + i] = vm.chars[from_ + i]
+    k.n += n
+
+fn put_double(k: mut Writing, x: float):
+    put_b(&k, V8_NUM)
+    put_word(&k, math.bits(x))
+
+# Something is left to JavaScript, which may write some itself: what was written so far goes out first.
+fn left_to_help(vm: mut Vm, k: mut Writing, what: int, v: int):
+    send_out(&vm, &k)
+    call_fn(&vm, k.help, UNDEF, [small(what), v])
+    if vm.throwing:
+        return
+    n = call_fn(&vm, k.help, UNDEF, [small(HV_SIZE)])
+    k.odd = as_int(n) & 1
+
+fn asked(vm: mut Vm, k: Writing, what: int, v: int) int:
+    return call_fn(&vm, k.help, UNDEF, [small(what), v])
+
+fn send_out(vm: mut Vm, k: mut Writing):
+    if k.n == 0:
+        return
+    b = bytes_of(&vm, k.out[..k.n].to_str())
+    k.n = 0
+    call_fn(&vm, k.help, UNDEF, [small(HV_BYTES), b])
+
+fn write_value(vm: mut Vm, v: int, ids: int, hosts: bool, odd: int, help: int):
+    k = Writing([byte(0)] * 256, 0, odd, ids, hosts, help)
+    vm.busy += 1
+    write_one(&vm, &k, v, 0)
+    if not vm.throwing:
+        send_out(&vm, &k)
+    vm.busy -= 1
+
+fn write_text(vm: mut Vm, k: mut Writing, v: int):
+    p = flat(&vm, v)
+    n = vm.heap[p + 1]
+    if vm.heap[p] == S_TWO:
+        size = 1
+        while (n * 2) >> (7 * size) != 0:
+            size += 1
+        if (k.odd + k.n + 1 + size) & 1 == 1:         # the units are to be at an even place
+            put_b(&k, 0)
+        put_b(&k, V8_TWO)
+        n = n * 2
+    else:
+        put_b(&k, V8_ONE)
+    put_count(&k, n)
+    put_chars(vm, &k, vm.heap[p + 2], n)
+
+fn write_big(vm: Vm, k: mut Writing, v: int):
+    b = big_of(vm, v)
+    bits = 0
+    word = 0
+    words: [int] = []
+    for d in b.d:                                # digits of 30 bits as words of 64
+        word |= d << bits
+        bits += DIGIT
+        if bits >= 64:
+            words.push(word)
+            bits -= 64
+            word = d >>> (DIGIT - bits)
+    if word != 0:
+        words.push(word)
+    put_count(&k, len(words) * 16 | (1 if b.neg else 0))
+    for w in words:
+        put_word(&k, w)
+
+fn write_one(vm: mut Vm, k: mut Writing, v: int, deep: int):
+    match v >> 48:
+        G_INT:
+            put_b(&k, V8_INT)
+            x = as_int(v)
+            put_count(&k, ((x << 1) ^ (x >> 63)) & LOW32)
+            return
+        G_SPC:
+            put_b(&k, V8_NULL if v == NULL else V8_TRUE if v == TRUE else V8_FALSE if v == FALSE else V8_HOLE if v == HOLE else V8_UNDEF)
+            return
+        G_STR:
+            write_text(&vm, &k, v)
+            return
+        G_BIG:
+            put_b(&k, V8_BIG)
+            write_big(vm, &k, v)
+            return
+        G_SYM:
+            asked(&vm, k, HV_CANT, v)
+            return
+        G_OBJ:
+            pass
+        _:
+            put_double(&k, math.from_bits(v))
+            return
+    o = addr(v)
+    t = vm.heap[addr(k.ids) + O_DATA]
+    e = map_find(vm, t, v)
+    if e != 0:
+        put_b(&k, V8_REF)
+        put_count(&k, as_int(vm.heap[e + 2]))
+        return
+    if deep > DEEP:
+        throw_error(&vm, "RangeError", "Maximum call stack size exceeded")
+        return
+    c = vm.heap[o + O_META] & 0xFF
+    plain_view = c == C_BYTES and elem_kind(vm, o) != E_BUFFER
+    view = UNDEF
+    if not k.hosts and (plain_view or c == C_OBJECT):
+        view = asked(&vm, k, HV_WHOLE, v)
+        if vm.throwing:
+            return
+        if view != UNDEF:                        # its buffer comes first
+            b = items_of(vm, view)[0]
+            write_one(&vm, &k, b, deep + 1)
+            if vm.throwing:
+                return
+    t = vm.heap[addr(k.ids) + O_DATA]
+    number = small(vm.heap[t + 2])
+    map_put(&vm, t, v, number)
+    if view != UNDEF:
+        m = items_of(vm, view)
+        put_b(&k, V8_VIEW)
+        put_count(&k, as_int(m[3]))
+        put_count(&k, as_int(m[1]))
+        put_count(&k, as_int(m[2]))
+        put_count(&k, 0)
+        return
+    if plain_view:
+        put_b(&k, V8_HOST)
+        left_to_help(&vm, &k, HV_WRITE, v)
+        return
+    match c:
+        C_OBJECT:
+            proto = proto_of(vm, o)
+            if proto != vm.p_object and proto != NULL:
+                x = asked(&vm, k, HV_KIND, v)
+                if vm.throwing:
+                    return
+                if x == TRUE:
+                    put_b(&k, V8_HOST)
+                    left_to_help(&vm, &k, HV_WRITE, v)
+                    return
+            put_b(&k, V8_OBJECT)
+            write_props(&vm, &k, v, deep, 0, V8_END_OBJECT)
+        C_ARRAY:
+            write_array(&vm, &k, v, deep)
+        C_MAP | C_SET:
+            is_map = c == C_MAP
+            t = vm.heap[o + O_DATA]
+            all: [int] = []                      # (as they are now)
+            for i in 0..vm.heap[t + 1]:
+                e = vm.heap[t + 4] + i * 4
+                if vm.heap[e] != HOLE:
+                    all.push(vm.heap[e])
+                    if is_map:
+                        all.push(vm.heap[e + 2])
+            put_b(&k, V8_MAP if is_map else V8_SET)
+            for x in all:
+                write_one(&vm, &k, x, deep + 1)
+                if vm.throwing:
+                    return
+            put_b(&k, V8_END_MAP if is_map else V8_END_SET)
+            put_count(&k, len(all))
+        C_BYTES:
+            x = asked(&vm, k, HV_BUFFER, v)
+            if vm.throwing:
+                return
+            if x != UNDEF:                       # -1 - n: shared memory n
+                n = as_int(x)
+                put_b(&k, V8_MOVED if n >= 0 else V8_SHARED)
+                put_count(&k, n if n >= 0 else -1 - n)
+                return
+            n = vm.heap[o + O_EXTRA]
+            put_b(&k, V8_BUFFER)
+            put_count(&k, n)
+            put_chars(vm, &k, vm.heap[o + O_DATA], n)
+        C_BOX:
+            x = vm.heap[o + O_EXTRA]
+            match x >> 48:
+                G_STR:
+                    put_b(&k, V8_BOX_STR)
+                    write_text(&vm, &k, x)
+                G_SPC:
+                    put_b(&k, V8_BOX_TRUE if x == TRUE else V8_BOX_FALSE)
+                G_BIG:
+                    put_b(&k, V8_BOX_BIG)
+                    write_big(vm, &k, x)
+                G_SYM:
+                    asked(&vm, k, HV_CANT, v)
+                _:
+                    put_b(&k, V8_BOX_NUM)
+                    put_word(&k, math.bits(num_of(x)))
+        C_DATE:
+            x = asked(&vm, k, HV_DATE, v)
+            if not vm.throwing:
+                put_b(&k, V8_DATE)
+                put_word(&k, math.bits(num_of(x)))
+        C_REGEXP:
+            a = atom(&vm, "flags")
+            f = get(&vm, v, a)
+            f = to_str(&vm, f) if not vm.throwing else UNDEF
+            if vm.throwing:
+                return
+            put_b(&k, V8_REGEXP)
+            x = vm.heap[o + O_EXTRA]
+            write_text(&vm, &k, x)
+            bits = 0
+            letters = to_text(&vm, f)
+            for i in 0..len(letters):
+                at = "gimyusldv".find(letters[i..i + 1])
+                bits |= 1 << at if at >= 0 else 0
+            put_count(&k, bits)
+        C_ERROR:
+            write_error(&vm, &k, v, deep)
+        _:
+            asked(&vm, k, HV_CANT, v)
+
+fn write_array(vm: mut Vm, k: mut Writing, v: int, deep: int):
+    o = addr(v)
+    n = vm.heap[o + O_EXTRA]
+    from_ = vm.heap[o + O_DATA]
+    holes = false
+    numbers = true
+    ints = true
+    for i in 0..n:
+        x = vm.heap[from_ + i]
+        if x == HOLE:
+            holes = true
+        elif not is_num(x):
+            numbers = false
+        elif x >> 48 != G_INT:
+            ints = false
+    if holes:                                    # by its keys, as an object
+        put_b(&k, V8_SPARSE)
+        put_count(&k, n)
+        write_props(&vm, &k, v, deep, 0, V8_END_SPARSE)
+        put_count(&k, n)
+        return
+    put_b(&k, V8_DENSE)
+    put_count(&k, n)
+    if numbers and not ints:                     # (V8 keeps these as doubles, all of them)
+        for i in 0..n:
+            put_double(&k, num_of(vm.heap[from_ + i]))
+    else:
+        for i in 0..n:                           # (a getter further down may change it)
+            x = vm.heap[vm.heap[o + O_DATA] + i] if i < vm.heap[o + O_EXTRA] else HOLE
+            write_one(&vm, &k, x, deep + 1)
+            if vm.throwing:
+                return
+    write_props(&vm, &k, v, deep, 1, V8_END_DENSE)
+    put_count(&k, n)
+
+# An object's own enumerable properties, each its name and value, then `end` and how many. `skip` 1: not an array's elements.
+fn write_props(vm: mut Vm, k: mut Writing, v: int, deep: int, skip: int, end: int):
+    o = addr(v)
+    n = plain_keys(vm, vm.heap[o]) if class_of(vm, v) == C_OBJECT or skip == 1 and vm.heap[vm.heap[o] + H_COUNT] == 0 else -1
+    done = 0
+    if n >= 0:
+        names = keys_of(vm, o)
+        shape = vm.heap[o]
+        for i in 0..n:
+            a = names[i]
+            x = UNDEF
+            if vm.heap[o] == shape:
+                x = vm.heap[vm.heap[o + O_SLOTS] + i]
+            else:                                # (a getter further down has changed it)
+                there = own(&vm, v, a).0
+                if not there:
+                    continue
+                x = get(&vm, v, a)
+            write_key(&vm, &k, a)
+            if not vm.throwing:
+                write_one(&vm, &k, x, deep + 1)
+            if vm.throwing:
+                return
+            done += 1
+    else:
+        names = own_keys(&vm, v, false, false)
+        if skip > 0:
+            names = names.filter(fn(a) vm.atom_idx[a] < 0)
+        for a in names:
+            there = own(&vm, v, a).0
+            if not there:
+                continue
+            x = get(&vm, v, a)
+            if not vm.throwing:
+                write_key(&vm, &k, a)
+                write_one(&vm, &k, x, deep + 1)
+            if vm.throwing:
+                return
+            done += 1
+    put_b(&k, end)
+    put_count(&k, done)
+
+fn write_key(vm: mut Vm, k: mut Writing, a: int):
+    i = vm.atom_idx[a]
+    x = int_v(i) if i >= 0 else vm.atom_val[a]
+    write_one(&vm, &k, x, 0)
+
+fn write_error(vm: mut Vm, k: mut Writing, v: int, deep: int):
+    got: [int] = []
+    for w in ["name", "message", "stack", "cause"]:
+        a = atom(&vm, w)
+        x = HOLE
+        there = w == "name" or w == "stack"
+        if not there:
+            there = own(&vm, v, a).0
+        if there:
+            x = get(&vm, v, a)
+        if not vm.throwing and (w == "name" or w == "message" and there):
+            x = to_str(&vm, x)
+        if vm.throwing:
+            return
+        got.push(x)
+    put_b(&k, V8_ERROR)
+    name = to_text(&vm, got[0])
+    at = -1
+    for i in 0..6:
+        at = i if ERRORS[i] == name else at
+    if at >= 0:
+        put_b(&k, "ERFSTU".byte(at))
+    if got[1] != HOLE:
+        put_b(&k, 109)
+        write_text(&vm, &k, got[1])
+    if is_str(got[2]):
+        put_b(&k, 115)
+        write_text(&vm, &k, got[2])
+    if got[3] != HOLE:
+        put_b(&k, 99)
+        write_one(&vm, &k, got[3], deep + 1)
+    put_b(&k, 46)
+
+# ---------------------------------------------------------------- and back
+
+struct Reading:
+    b: int                           # the bytes, a Uint8Array
+    at: int
+    state: int                       # an array: where reading is, then the objects made, by number
+    version: int
+    help: int
+    bad: bool
+
+fn n_byte(vm: Vm, k: mut Reading) int:
+    if k.at >= vm.heap[addr(k.b) + O_EXTRA]:
+        k.bad = true
+        return -1
+    k.at += 1
+    return int(vm.chars[vm.heap[addr(k.b) + O_DATA] + k.at - 1])
+
+fn n_n(vm: Vm, k: mut Reading) int:
+    x = 0
+    z = 0
+    while true:
+        c = n_byte(vm, &k)
+        if c < 0:
+            return 0
+        if z < 63:
+            x |= (c & 127) << z
+        z += 7
+        if c < 128:
+            return x
+    return x
+
+fn n_8(vm: Vm, k: mut Reading) int:
+    x = 0
+    for i in 0..8:
+        x |= (n_byte(vm, &k) & 255) << (i * 8)
+    return x
+
+fn n_room(vm: Vm, k: mut Reading, n: int) bool:              # whether n bytes are still there
+    if k.bad or n < 0 or n > vm.heap[addr(k.b) + O_EXTRA] - k.at:
+        k.bad = true
+    return not k.bad
+
+fn n_double(vm: Vm, k: mut Reading) int:
+    x = n_8(vm, &k)
+    return num_v(math.from_bits(x))
+
+fn n_big(vm: mut Vm, k: mut Reading) int:
+    head = n_n(vm, &k)
+    size = (head & LOW32) >> 1
+    if not n_room(vm, &k, size):
+        return UNDEF
+    b = Big(head & 1 == 1, [])
+    bits = 0
+    word = 0
+    for i in 0..size:
+        word |= n_byte(vm, &k) << bits
+        bits += 8
+        if bits >= DIGIT:
+            b.d.push(word & DMASK)
+            word = word >>> DIGIT
+            bits -= DIGIT
+    b.d.push(word)
+    big_trim(&b)
+    return big_v(&vm, b)
+
+fn n_text(vm: mut Vm, k: mut Reading) int:
+    c = n_byte(vm, &k)
+    while c == 0:
+        c = n_byte(vm, &k)
+    n = n_n(vm, &k)
+    if not (c == V8_ONE or c == V8_TWO and n & 1 == 0 or c == V8_UTF8) or not n_room(vm, &k, n):
+        k.bad = true
+        return UNDEF
+    if n == 0:
+        return vm.one[256]
+    p = vm.heap[addr(k.b) + O_DATA] + k.at
+    k.at += n
+    if c == V8_UTF8:                                 # UTF-8, from old versions
+        s = vm.chars[p..p + n].to_str()
+        return str_v(&vm, s)
+    if c == V8_ONE and n == 1:
+        return vm.one[int(vm.chars[p])]
+    if c == V8_TWO and vm.ctop & 1 == 1:
+        vm.ctop += 1
+    off = vm.ctop
+    vm.ctop += n
+    for i in 0..n:
+        vm.chars[off + i] = vm.chars[p + i]
+    return str_cell(&vm, S_TWO if c == V8_TWO else S_ONE, n / 2 if c == V8_TWO else n, off)
+
+fn helped_read(vm: mut Vm, k: mut Reading, args: [int]) int:
+    if vm.throwing or k.bad:
+        return UNDEF
+    s = k.state
+    array_set(&vm, addr(s), 0, int_v(k.at))
+    v = call_fn(&vm, k.help, UNDEF, args)
+    k.at = as_int(vm.heap[vm.heap[addr(s) + O_DATA]])
+    return v
+
+fn read_value(vm: mut Vm, b: int, state: int, version: int, help: int) int:
+    k = Reading(b, as_int(vm.heap[vm.heap[addr(state) + O_DATA]]), state, version, help, false)
+    vm.busy += 1
+    v = read_one(&vm, &k, 0)
+    if not vm.throwing:
+        if k.bad:
+            call_fn(&vm, help, UNDEF, [small(HV_BAD)])
+        array_set(&vm, addr(state), 0, int_v(k.at))
+    vm.busy -= 1
+    return v if not vm.throwing else UNDEF
+
+fn keep_made(vm: mut Vm, k: Reading, place: int, v: int):
+    array_set(&vm, addr(k.state), place, v)
+
+fn read_one(vm: mut Vm, k: mut Reading, deep: int) int:
+    v = read_plain(&vm, &k, deep)
+    if vm.throwing or k.bad or not is_obj(v) or class_of(vm, v) != C_BYTES or elem_kind(vm, addr(v)) != E_BUFFER:
+        return v
+    if k.at >= vm.heap[addr(k.b) + O_EXTRA] or vm.chars[vm.heap[addr(k.b) + O_DATA] + k.at] != V8_VIEW:
+        return v
+    k.at += 1                                    # a view of the buffer that was just read
+    place = vm.heap[addr(k.state) + O_EXTRA]
+    keep_made(&vm, k, place, UNDEF)
+    kind = n_byte(vm, &k)
+    from_ = n_n(vm, &k)
+    size = n_n(vm, &k)
+    if k.version >= 14:
+        n_n(vm, &k)
+    at = "BbCWwDdfFqQ?".find(chr(kind)) if kind > 0 else -1             # by the engine's numbers
+    if at < 0 or from_ + size > vm.heap[addr(v) + O_EXTRA] or at < 11 and (size % elem_size(at) != 0 or from_ % elem_size(at) != 0):
+        k.bad = true
+    if not k.bad:
+        v = helped_read(&vm, &k, [small(HP_VIEW), small(at), v, int_v(from_), int_v(size / elem_size(at) if at < 11 else size)])
+        keep_made(&vm, k, place, v)
+    return v
+
+fn read_plain(vm: mut Vm, k: mut Reading, deep: int) int:
+    c = n_byte(vm, &k)
+    while c == 0 or c == V8_COUNT:
+        if c == V8_COUNT:
+            n_n(vm, &k)
+        c = n_byte(vm, &k)
+    if c < 0:
+        return UNDEF
+    match c:
+        V8_UNDEF:
+            return UNDEF
+        V8_HOLE:
+            return HOLE
+        V8_NULL:
+            return NULL
+        V8_TRUE:
+            return TRUE
+        V8_FALSE:
+            return FALSE
+        V8_INT:
+            x = n_n(vm, &k) & LOW32
+            return small((x >>> 1) ^ -(x & 1))
+        V8_UINT:
+            return int_v(n_n(vm, &k) & LOW32)
+        V8_NUM:
+            return n_double(vm, &k)
+        V8_BIG:
+            return n_big(&vm, &k)
+        V8_ONE | V8_TWO | V8_UTF8:
+            k.at -= 1
+            return n_text(&vm, &k)
+        V8_REF:
+            n = n_n(vm, &k) + 1
+            s = addr(k.state)
+            if n >= vm.heap[s + O_EXTRA] or n < 1:
+                k.bad = true
+                return UNDEF
+            return vm.heap[vm.heap[s + O_DATA] + n]
+        _:
+            pass
+    if deep > DEEP:
+        throw_error(&vm, "RangeError", "Maximum call stack size exceeded")
+        return UNDEF
+    place = vm.heap[addr(k.state) + O_EXTRA]
+    keep_made(&vm, k, place, UNDEF)
+    match c:
+        V8_OBJECT:
+            o = new_object(&vm)
+            keep_made(&vm, k, place, o)
+            read_props(&vm, &k, o, V8_END_OBJECT, deep)
+            return o
+        V8_SPARSE | V8_DENSE:
+            n = n_n(vm, &k)
+            if n > LOW32 or c == V8_DENSE and not n_room(vm, &k, n):
+                k.bad = true
+                return UNDEF
+            o = new_array(&vm, n if c == V8_DENSE else 0)
+            keep_made(&vm, k, place, o)
+            if c == V8_SPARSE:
+                a = atom(&vm, "length")
+                set(&vm, o, a, int_v(n))
+            else:
+                for i in 0..n:
+                    x = read_one(&vm, &k, deep + 1)
+                    if vm.throwing or k.bad:
+                        return UNDEF
+                    array_set(&vm, addr(o), i, HOLE if x == UNDEF and k.version < 11 else x)
+            read_props(&vm, &k, o, V8_END_SPARSE if c == V8_SPARSE else V8_END_DENSE, deep)
+            if n_n(vm, &k) != n:
+                k.bad = true
+            return o
+        V8_MAP | V8_SET:
+            is_map = c == V8_MAP
+            p = vm.p_map if is_map else vm.p_set
+            o = new_map(&vm, p, C_MAP if is_map else C_SET)
+            keep_made(&vm, k, place, o)
+            n = 0
+            end = V8_END_MAP if is_map else V8_END_SET
+            while true:
+                if not n_room(vm, &k, 1):
+                    return UNDEF
+                if vm.chars[vm.heap[addr(k.b) + O_DATA] + k.at] == end:
+                    k.at += 1
+                    break
+                x = read_one(&vm, &k, deep + 1)
+                y = read_one(&vm, &k, deep + 1) if is_map and not vm.throwing and not k.bad else x
+                if vm.throwing or k.bad:
+                    return UNDEF
+                t = vm.heap[addr(o) + O_DATA]
+                map_put(&vm, t, x, y)
+                n += 2 if is_map else 1
+            if n_n(vm, &k) != n:
+                k.bad = true
+            return o
+        V8_BUFFER | V8_GROWS:
+            n = n_n(vm, &k)
+            if c == V8_GROWS:                         # (one that can grow: here it can't)
+                n_n(vm, &k)
+            if not n_room(vm, &k, n):
+                return UNDEF
+            b = new_bytes(&vm, n)
+            if vm.throwing:
+                return UNDEF
+            blit(&vm, addr(b), 0, addr(k.b), k.at, n)
+            k.at += n
+            return read_made(&vm, &k, place, [small(HP_BUFFER), b])
+        V8_MOVED:
+            n = n_n(vm, &k)
+            return read_made(&vm, &k, place, [small(HV_MOVED), int_v(n)])
+        V8_SHARED:
+            n = n_n(vm, &k)
+            return read_made(&vm, &k, place, [small(HV_SHARED), int_v(n)])
+        V8_HOST:
+            return read_made(&vm, &k, place, [small(HV_HOST)])
+        V8_DATE:
+            x = n_double(vm, &k)
+            return read_made(&vm, &k, place, [small(HP_NEW_DATE), x])
+        V8_BOX_NUM:
+            x = n_double(vm, &k)
+            return read_made(&vm, &k, place, [small(HP_BOX), x])
+        V8_BOX_TRUE | V8_BOX_FALSE:
+            return read_made(&vm, &k, place, [small(HP_BOX), bool_v(c == V8_BOX_TRUE)])
+        V8_BOX_BIG:
+            x = n_big(&vm, &k)
+            return read_made(&vm, &k, place, [small(HP_BOX), x])
+        V8_BOX_STR:
+            x = n_text(&vm, &k)
+            return read_made(&vm, &k, place, [small(HP_BOX), x])
+        V8_REGEXP:
+            x = n_text(&vm, &k)
+            bits = n_n(vm, &k)
+            f = ""
+            for i in 0..9:
+                if bits >> i & 1 == 1:
+                    f += "gimyusldv"[i..i + 1]
+            y = str_v(&vm, f)
+            return read_made(&vm, &k, place, [small(HP_REGEXP), x, y])
+        V8_ERROR:
+            return read_error(&vm, &k, place, deep)
+        _:
+            k.bad = true
+    return UNDEF
+
+fn read_made(vm: mut Vm, k: mut Reading, place: int, args: [int]) int:
+    v = helped_read(&vm, &k, args)
+    if not vm.throwing and not k.bad:
+        keep_made(&vm, k, place, v)
+    return v
+
+fn read_error(vm: mut Vm, k: mut Reading, place: int, deep: int) int:
+    args = [small(HP_ERROR), UNDEF, UNDEF, UNDEF, UNDEF]
+    while not vm.throwing and not k.bad:
+        c = n_byte(vm, &k)
+        match c:
+            69 | 82 | 70 | 83 | 84 | 85:
+                name = ERRORS["ERFSTU".find(chr(c))]
+                args[1] = str_v(&vm, name)
+            109:                                 # m
+                args[2] = n_text(&vm, &k)
+            115:                                 # s
+                args[3] = n_text(&vm, &k)
+            99:                                  # c
+                args[4] = read_one(&vm, &k, deep + 1)
+            46:                                  # .
+                return read_made(&vm, &k, place, args)
+            _:
+                k.bad = true
+    return UNDEF
+
+fn read_props(vm: mut Vm, k: mut Reading, o: int, end: int, deep: int):
+    n = 0
+    while true:
+        if not n_room(vm, &k, 1):
+            return
+        if vm.chars[vm.heap[addr(k.b) + O_DATA] + k.at] == end:
+            k.at += 1
+            if n_n(vm, &k) != n:
+                k.bad = true
+            return
+        key = read_one(&vm, &k, deep + 1)
+        if not vm.throwing and not k.bad and not is_str(key) and not is_num(key):
+            k.bad = true
+        if vm.throwing or k.bad:
+            return
+        key = to_str(&vm, key)
+        a = atom_of(&vm, key)
+        x = read_one(&vm, &k, deep + 1)
+        if vm.throwing or k.bad:
+            return
+        define_item(&vm, o, a, x, A_ALL)
+        n += 1

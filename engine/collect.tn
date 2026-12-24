@@ -520,6 +520,19 @@ fn find_live(vm: mut Vm, g: mut Live, used: int):
 # frames may hold an address: no built-in that called back into a script and still has one in hand (vm.busy).
 # What a register held before counts too; it was moved along, so it is at worst something kept too long.
 fn collect_from(vm: mut Vm, used: int, base: int, cbase: int):
+    if not vm.loop.watch:
+        look_from(&vm, used, base, cbase)
+        return
+    began = mono_now(vm)
+    words = vm.top
+    bytes = vm.ctop
+    look_from(&vm, used, base, cbase)
+    if len(vm.loop.looks) == 0:                  # (told soon: $.collected)
+        tell(inbox(vm), Event(E_CALL, -1, 0, ""))
+    if len(vm.loop.looks) < 70000:           # (a program that never comes back to the loop)
+        vm.loop.looks.extend([1.0 if base != FIRST else 4.0, began, mono_now(vm) - began, float(words), float(bytes), float(vm.top), float(vm.ctop)])
+
+fn look_from(vm: mut Vm, used: int, base: int, cbase: int):
     words = (vm.top - base) / 64 + 1
     pieces = (vm.ctop - cbase) / 512 + 1
     g = Live(base, cbase, text_end(vm), [0] * words, [0] * words, [0] * pieces, [0] * pieces, [], [], [], [])

@@ -1,0 +1,161 @@
+# node:vm: scripts, and contexts for them. A context is an array: [the object it is about, its own global object with the
+# language's things, what `globalThis` is there, a function whose scope is the innermost one, that scope's number]. A script
+# is compiled inside a scope that holds only this array, under a name nobody can write; the compiler sees that scope as a
+# `with` around everything else, beyond which there is nothing (OP_WITH's kinds from 3 on, below). What a script declares
+# with let, const and class is a scope of its own, and later scripts are compiled inside that. Scripts of the main context
+# have a scope chain too, held by $.scripts, but their global object is the real one.
+extern "alarm.h":
+    fn js_alarm(limit: mut int, at: int, ms: int) int
+    fn js_alarm_rang(a: int) int
+    fn js_alarm_off(a: int) int
+
+const CX_ABOUT = 0
+const CX_OWN = 1
+const CX_THIS = 2
+const CX_SCOPE = 3
+const CX_NUMBER = 4
+
+const F_SCRIPT = 65536               # Fn.kind: its declarations are its context's
+
+const WITH_GET = 3                   # a = key of context b, which must be there
+const WITH_SOFT = 4                  # a = key of context b, or undefined
+const WITH_SET = 5                   # key of context b = a
+const WITH_STRICT = 6                # the same, which must be there
+const WITH_VAR = 7                   # key of context b is there from now on (b undefined: the main one)
+const WITH_THIS = 8                  # `this` is context b's when there's none
+const WITH_SCOPE = 9                 # what comes later in context b sees the scope with number key, whose cell is a
+
+# Gives a context its first scope; the main one, which is about nothing, starts without any.
+fn begin_context(vm: mut Vm, ctx: int, evals: bool):
+    if vm.heap[vm.heap[addr(ctx) + O_DATA] + CX_ABOUT] == UNDEF:
+        keep_scope(&vm, ctx, 0, -1)
+        return
+    name = atom(&vm, "%context")
+    vm.withs[name] = false
+    i = 0 if evals else 1                        # (one for all contexts, so that a script compiled for one serves others)
+    if vm.loop.outer[i] < 0 or vm.loop.outer[i] >= len(vm.scopes) or vm.scopes[vm.loop.outer[i]].fn_ != -1:
+        vm.loop.outer[i] = len(vm.scopes)
+        vm.scopes.push(Scope(-1, true, i, -1, [name], [1], [1], 1, {}, -1))
+    e = vm.top + 1                               # its cell, as OP_ENV makes them
+    vm.top = e + 2
+    vm.heap[e - 1] = (CELL << 48) | 2
+    vm.heap[e] = 0
+    vm.heap[e + 1] = ctx
+    number = vm.loop.outer[i]
+    keep_scope(&vm, ctx, e, number)
+
+fn keep_scope(vm: mut Vm, ctx: int, cell: int, number: int):
+    if vm.loop.any_fn < 0:
+        vm.loop.any_fn = script_fn(&vm, "", "", -1)
+    k = vm.loop.any_fn
+    f = new_closure(&vm, k, cell)
+    array_set(&vm, addr(ctx), CX_SCOPE, f)
+    array_set(&vm, addr(ctx), CX_NUMBER, small(number))
+
+fn script_fn(vm: mut Vm, name: str, src: str, scope: int) int:
+    first = tokenize(&vm, name, src)
+    if vm.throwing:
+        return -1
+    k = atom(&vm, "<anonymous>")
+    kind = F_MODULE | F_EVAL | F_SCRIPT | (F_STRICT if is_strict(&vm, first) else 0)
+    vm.fns.push(Fn(-1, k, 0, first, last_tok(vm), kind, scope, 0, 0, 0, first, 0, 0, -1))
+    for x in [-1, 0, 0, 0, -1, kind, 4, 0]:
+        vm.finfo.push(x)
+    return len(vm.fns) - 1
+
+# A script's function, for the state its context is in: its number. Everything in it is compiled, so that its errors
+# show. `line`, `column`: where it begins in its file.
+fn script_in(vm: mut Vm, name: str, src: str, ctx: int, line: int, column: int) int:
+    k = script_fn(&vm, name, src, as_int(vm.heap[vm.heap[addr(ctx) + O_DATA] + CX_NUMBER]))
+    if vm.throwing:
+        return -1
+    if line > 0 or column != 0:
+        starts = [-1 << 40] * max(line, 0)
+        starts.push(-column)
+        for i in 0..len(src):
+            if src.byte(i) == 10:
+                starts.push(i + 1)
+        vm.srcs[len(vm.srcs) - 1].starts = starts
+    i = k
+    while i < len(vm.fns) and not vm.throwing:
+        if vm.finfo[i * 8] < 0:
+            compile_fn(&vm, i)
+        i += 1
+    return k
+
+# Runs it, for at most `ms` when that isn't 0. Gives its value, or a hole when the time was over.
+fn run_script(vm: mut Vm, k: int, ctx: int, ms: int) int:
+    cell = vm.heap[addr(vm.heap[vm.heap[addr(ctx) + O_DATA] + CX_SCOPE]) + O_EXTRA]
+    f = new_closure(&vm, k, cell)
+    this = vm.heap[vm.heap[addr(ctx) + O_DATA] + CX_THIS]
+    if ms == 0:
+        return call_fn(&vm, f, this, [])
+    was = vm.loop.alarm
+    alarm = js_alarm(&vm.limit, vm.engine, ms)
+    vm.loop.alarm = alarm
+    r = call_fn(&vm, f, this, [])
+    vm.loop.alarm = was
+    rang = js_alarm_off(alarm) != 0
+    if rang and vm.loop.timed_out:               # (every call in it has ended as when an engine is stopped)
+        vm.loop.timed_out = false
+        vm.dying = false
+        vm.throwing = false
+        return HOLE
+    return r
+
+# The program is in a script whose time is over: it ends, and nothing in it catches that.
+fn time_over(vm: mut Vm):
+    vm.loop.timed_out = true
+    vm.dying = true
+    vm.error = UNDEF
+    vm.throwing = true
+
+fn with_context(vm: mut Vm, a: int, b: int, kind: int, key: int, fp: int):
+    ctx = vm.stack[b]
+    if kind == WITH_SCOPE:
+        cell = vm.stack[a]
+        if ctx == UNDEF:
+            d = vm.dollar
+            k = atom(&vm, "scripts")
+            ctx = get(&vm, d, k)
+        keep_scope(&vm, ctx, cell, key)
+        return
+    if ctx == UNDEF:                             # WITH_VAR, in the main context
+        g = vm.global
+        if not has(&vm, g, key):
+            set(&vm, g, key, UNDEF)
+        return
+    items = vm.heap[addr(ctx) + O_DATA]
+    about = vm.heap[items + CX_ABOUT]
+    own_ = vm.heap[items + CX_OWN]
+    if kind == WITH_THIS:
+        v = vm.stack[fp - 1]
+        if v == UNDEF or v == NULL:
+            vm.stack[fp - 1] = vm.heap[items + CX_THIS]
+        return
+    there = has(&vm, about, key)
+    if vm.throwing:
+        return
+    match kind:
+        WITH_GET | WITH_SOFT:
+            if there:
+                x = get(&vm, about, key)
+                vm.stack[a] = x
+            elif has(&vm, own_, key):
+                x = get(&vm, own_, key)
+                vm.stack[a] = x
+            elif kind == WITH_SOFT:
+                vm.stack[a] = UNDEF
+            else:
+                throw_error(&vm, "ReferenceError", atom_text(&vm, key) + " is not defined")
+        WITH_VAR:
+            if not there and not has(&vm, own_, key):        # (nothing is written to what it's about)
+                set(&vm, own_, key, UNDEF)
+        _:
+            if kind == WITH_STRICT and not there and not has(&vm, own_, key):
+                throw_error(&vm, "ReferenceError", atom_text(&vm, key) + " is not defined")
+                return
+            x = vm.stack[a]
+            set(&vm, about, key, x)
+            if vm.throwing and kind == WITH_SET:
+                forgive(&vm)

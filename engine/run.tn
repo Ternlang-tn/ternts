@@ -40,20 +40,41 @@ fn push_frame(vm: mut Vm, pc: int, fp: int, dst: int, base: int, argc: int, flag
     vm.deep = max(vm.deep, base + 2 + max(argc, vm.finfo[f * 8 + 1]))
     a = UNDEF
     if argv >= 0:
-        a = array_v(&vm, vm.stack[base + 2..base + 2 + argc])
+        from_ = argv >> 32                       # (the parameters before ...rest)
+        n = max(argc - from_, 0)
+        a = new_array(&vm, n)
+        e = vm.heap[addr(a) + O_DATA]
+        for i in 0..n:
+            vm.heap[e + i] = vm.stack[base + 2 + from_ + i]
+        vm.heap[addr(a) + O_EXTRA] = n
     np = vm.finfo[f * 8 + 2]
     for i in base + 2 + min(argc, np)..base + 2 + vm.finfo[f * 8 + 3]:
         vm.stack[i] = UNDEF
     if argv >= 0:
-        vm.stack[base + 2 + argv] = a
+        vm.stack[base + 2 + (argv & LOW32)] = a
     return true
 
 # Whether the callee at b, Function.prototype.call, was called on a function that can run in this very loop.
 fn by_call(vm: Vm, b: int) bool:
-    f = vm.stack[b + 1]
+    return runs_here(vm, vm.stack[b + 1])
+
+fn runs_here(vm: Vm, f: int) bool:
     if f >> 48 != G_OBJ or vm.heap[(f & LOW48) + O_META] & 0xFF != C_FUNC:
         return false
     return vm.finfo[vm.heap[(f & LOW48) + O_DATA] * 8 + 5] & (F_CTOR | F_GEN | F_ASYNC) == 0
+
+# A plain array's elements as the arguments of the callee at b: how many, or -1 when it's something else.
+fn spread_at(vm: mut Vm, b: int, v: int) int:
+    if v >> 48 != G_OBJ or vm.heap[(v & LOW48) + O_META] & 0xFF != C_ARRAY:
+        return -1
+    n = vm.heap[(v & LOW48) + O_EXTRA]
+    if n > 60000 or b + 70000 > len(vm.stack):
+        return -1
+    e = vm.heap[(v & LOW48) + O_DATA]
+    for i in 0..n:
+        x = vm.heap[e + i]
+        vm.stack[b + 2 + i] = x if x != HOLE else UNDEF
+    return n
 
 fn new_this(vm: mut Vm, target: int, class_: int) int:   # the object `new target` makes
     f = vm.heap[addr(target) + O_DATA]
@@ -838,13 +859,22 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                                 pc = vm.finfo[vm.heap[o + O_DATA] * 8]
                                 continue
                     elif kind == C_NATIVE:
-                        inlined = vm.heap[o + O_DATA] == N_CALL and op == OP_CALL and by_call(vm, b)
-                        if inlined:              # f.call(...): f, in this loop
-                            vm.stack[b] = vm.stack[b + 1]
-                            vm.stack[b + 1] = vm.stack[b + 2] if c > 0 else UNDEF
-                            n = max(c - 1, 0)
-                            for i in b + 2..b + 2 + n:
-                                vm.stack[i] = vm.stack[i + 1]
+                        inlined = (vm.heap[o + O_DATA] == N_CALL or vm.heap[o + O_DATA] == N_APPLY and c == 2) and op == OP_CALL and by_call(vm, b)
+                        n = max(c - 1, 0)
+                        if inlined:              # f.call(...) and f.apply(it, array): f, in this loop
+                            f = vm.stack[b + 1]
+                            t = vm.stack[b + 2] if c > 0 else UNDEF
+                            if vm.heap[o + O_DATA] == N_CALL:
+                                for i in b + 2..b + 2 + n:
+                                    vm.stack[i] = vm.stack[i + 1]
+                            else:
+                                x = vm.stack[b + 3]
+                                n = spread_at(&vm, b, x)
+                                inlined = n >= 0
+                            if inlined:
+                                vm.stack[b] = f
+                                vm.stack[b + 1] = t
+                        if inlined:
                             vm.pc = pc
                             if push_frame(&vm, pc, fp, a, b, n, 0, UNDEF):
                                 fp = b + 2
@@ -1055,7 +1085,9 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                 vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
                 vm.pc = pc
                 v = vm.stack[b]
-                if c == 2:
+                if c > 2:
+                    with_context(&vm, a, b, c, k & LOW32, fp)
+                elif c == 2:
                     if v == UNDEF or v == NULL:
                         type_error(&vm, "Cannot convert undefined or null to object")
                     else:
@@ -1165,7 +1197,18 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                 vm.pc = pc
                 v = vm.stack[b]
                 t = vm.stack[b + 1]
-                if not is_callable(vm, v):
+                n = -1
+                if op == OP_CALLV and runs_here(vm, v):
+                    x = vm.stack[b + 2]
+                    n = spread_at(&vm, b, x)
+                if n >= 0:                       # f(...list): f, in this loop
+                    if push_frame(&vm, pc, fp, a, b, n, 0, UNDEF):
+                        fp = b + 2
+                        if vm.busy == 0 and wants_collect(vm):
+                            tidy(&vm, max(fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1], fp + n))
+                        pc = vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8]
+                        continue
+                elif not is_callable(vm, v):
                     not_callable(&vm, pc, v)
                 else:
                     args = items_of(vm, vm.stack[b + 2])
@@ -1437,9 +1480,8 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                             vm.throwing = true
             OP_SLICE:
                 v = vm.stack[b]
-                xs = items_of(vm, v)
-                xs = xs[min(c, len(xs))..]
-                vm.stack[a] = array_v(&vm, xs)
+                x = tail_of(&vm, v, c)
+                vm.stack[a] = x
                 continue
             OP_REGEX:
                 p = vm.consts[c]

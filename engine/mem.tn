@@ -234,7 +234,7 @@ struct Fn:                           # a function, compiled when it is first cal
     start: int                       # its first token, for toString
     cls: int                         # a constructor's fields: the class body's "{"
     fill: int                        # registers that start as undefined
-    argv: int                        # the register that gets every argument in an array, or -1
+    argv: int                        # the register that gets every argument in an array (from the one at bit 32 on), or -1
 
 struct Scope:
     parent: int
@@ -1040,6 +1040,17 @@ fn new_array(vm: mut Vm, cap: int) int:
     vm.heap[e] = c
     vm.heap[o + O_DATA] = e + 1
     return T_OBJ | o
+
+fn tail_of(vm: mut Vm, v: int, from_: int) int:  # a new array of an array's elements from there on
+    n = max(vm.heap[addr(v) + O_EXTRA] - from_, 0)
+    a = new_array(&vm, n)
+    e = vm.heap[addr(a) + O_DATA]
+    q = vm.heap[addr(v) + O_DATA] + from_
+    for i in 0..n:
+        x = vm.heap[q + i]
+        vm.heap[e + i] = x if x != HOLE else UNDEF
+    vm.heap[addr(a) + O_EXTRA] = n
+    return a
 
 fn array_v(vm: mut Vm, items: [int]) int:
     a = new_array(&vm, len(items))
