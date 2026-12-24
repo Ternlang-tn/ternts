@@ -24,6 +24,17 @@ fn iarg(vm: mut Vm, at: int, n: int, i: int, or_: int) int:      # a whole numbe
         return 0
     return int(max(min(x, 4.0e15), -4.0e15))
 
+# Whether `includes` and its like must refuse this: a pattern isn't a text to look for.
+fn no_pattern(vm: mut Vm, v: int, name: str) bool:
+    k = vm.sym_match
+    m = get(&vm, v, k)
+    if vm.throwing:
+        return true
+    if not truthy(vm, m) if m != UNDEF else class_of(vm, v) != C_REGEXP:
+        return false
+    type_error(&vm, f"First argument to String.prototype.{name} must not be a regular expression")
+    return true
+
 const MOST_DEEP = 5000                   # what JSON.stringify goes into
 
 fn whole_of(vm: mut Vm, v: int) int:             # a value as a whole number that fits
@@ -1175,6 +1186,11 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
     a1 = vm.stack[at + 1] if n > 1 else UNDEF
     direct = vm.clean                            # called by the interpreter, not by another built-in
     vm.clean = false
+    if id >= N_CODE and id <= N_NORMAL and (this == UNDEF or this == NULL) and id != N_SSTR and id != N_SVAL and (id <= N_LOCALE or id >= N_SITER):
+        x = get(&vm, f, K_NAME) if is_obj(f) else UNDEF
+        t = to_text(&vm, x)
+        type_error(&vm, "String.prototype" + (t if t.starts_with("[") else "." + t) + " called on null or undefined")
+        return UNDEF
     match id:
         # ------------------------------------------------ Object
         N_OBJECT:  # Object 1
@@ -1735,8 +1751,9 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             us: [int] = []
             for i in 0..n:
                 x = vm.stack[at + i]
-                c = to_i32(&vm, x)
-                if c < 0 or c > 0x10FFFF:
+                d = to_num(&vm, x)
+                c = int(d) if d >= 0.0 and d <= 1114111.0 else -1
+                if c < 0 or float(c) != d:
                     t = to_text(&vm, x)
                     throw_error(&vm, "RangeError", f"Invalid code point {t}")
                     return UNDEF
@@ -1767,6 +1784,8 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             return sub_str(&vm, s, i, i + 1)
         N_SINDEX | N_SINCL:  # String.prototype.indexOf 1, String.prototype.includes 1
             s = to_str(&vm, this)
+            if id == N_SINCL and is_obj(a0) and no_pattern(&vm, a0, "includes"):
+                return UNDEF
             t = to_str(&vm, a0)
             i = find_str(&vm, s, t, max(iarg(&vm, at, n, 1, 0), 0))
             return small(i) if id == N_SINDEX else bool_v(i >= 0)
@@ -1777,7 +1796,8 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             q = flat(&vm, t)
             m = vm.heap[q + 1]
             size = vm.heap[p + 1]
-            i = min(iarg(&vm, at, n, 1, size), size - m)
+            d = to_num(&vm, a1)
+            i = min(size if d != d else int(max(min(d, 4.0e15), 0.0)), size - m)     # (NaN: from the end)
             while i >= 0:
                 k = 0
                 while k < m and unit(vm, p, i + k) == unit(vm, q, k):
@@ -1788,6 +1808,8 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             return small(-1)
         N_STARTS | N_ENDS:  # String.prototype.startsWith 1, String.prototype.endsWith 1
             s = to_str(&vm, this)
+            if is_obj(a0) and no_pattern(&vm, a0, "startsWith" if id == N_STARTS else "endsWith"):
+                return UNDEF
             t = to_str(&vm, a0)
             p = flat(&vm, s)
             q = flat(&vm, t)
@@ -1861,7 +1883,7 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             return concat(&vm, r, s) if id == N_PADS else concat(&vm, s, r)
         N_SPLIT:  # $.split 2
             s = to_str(&vm, this)
-            most = iarg(&vm, at, n, 1, 4294967295)
+            most = iarg(&vm, at, n, 1, 4294967295) & 0xFFFFFFFF
             r = new_array(&vm, 4)
             if a0 == UNDEF:
                 array_push(&vm, r, s)
@@ -1889,15 +1911,48 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
                 s = concat(&vm, s, x)
             return s
         N_LOCALE:  # String.prototype.localeCompare 1
-            s = to_text(&vm, this)
-            t = to_text(&vm, a0)
-            x = s.lower()
-            y = t.lower()
-            if x != y:
-                return small(-1 if x < y else 1)
-            return small(0 if s == t else -1 if s > t else 1)
-        N_SSTR:  # String.prototype.toString 0
-            return unboxed(vm, this)
+            s = to_str(&vm, this)
+            t = to_str(&vm, a0)
+            if vm.throwing:
+                return UNDEF
+            how = vm.sorts.usual
+            if how < 0 or a1 != UNDEF or n > 2 and vm.stack[at + 2] != UNDEF:
+                options = vm.stack[at + 2] if n > 2 else UNDEF
+                how = asked_order(&vm, a1, options)
+                if vm.throwing:
+                    return UNDEF
+            return small(collated(&vm, s, t, how))
+        N_ORDER:  # $.order 1
+            name = to_text(&vm, a0)
+            i = order_named(&vm, name)
+            if i < 0:
+                return UNDEF
+            k = order_at(&vm, i)
+            return small(i | vm.sorts.orders[k].first << 12 | (H_SHIFTED if vm.sorts.orders[k].shifted else 0))
+        N_CLDR:  # $.cldr 1
+            name = to_text(&vm, a0)
+            return cldr_text(&vm, name)
+        N_SORTER:  # $.sorter 1
+            r = new_native(&vm, N_SORTS, "", 2)
+            put(&vm, addr(r) + O_EXTRA, small(as_int(a0) & 0x7FFF))
+            return r
+        N_SORTS:  # $.sorts 2
+            s = to_str(&vm, a0)
+            t = to_str(&vm, a1)
+            how = vm.heap[addr(f) + O_EXTRA]
+            if vm.throwing or not is_num(how):
+                return UNDEF
+            return small(collated(&vm, s, t, as_int(how)))
+        N_SORTBY:  # $.sort_by 2
+            return TRUE if sorted_texts(&vm, a0, a1) else FALSE
+        N_SSTR | N_SVAL:  # String.prototype.toString 0, String.prototype.valueOf 0
+            x = unboxed(vm, this)
+            if not is_str(x):
+                k2 = get(&vm, f, K_NAME)
+                t2 = to_text(&vm, k2)
+                type_error(&vm, f"String.prototype.{t2} requires that 'this' be a String")
+                return UNDEF
+            return x
         N_SITER:  # $.str_iter 0
             s = to_str(&vm, this)
             return new_iter(&vm, s, I_CHARS)
@@ -2256,6 +2311,9 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
         N_RXREPLACE:  # $.rx_replace 2
             return rx_replace(&vm, this, a0, a1)
         N_SREPLACE:  # String.prototype.replace 2
+            if this == UNDEF or this == NULL:
+                type_error(&vm, "String.prototype.replace called on null or undefined")
+                return UNDEF
             if is_obj(a0):
                 k = vm.sym_replace
                 g = get(&vm, a0, k)

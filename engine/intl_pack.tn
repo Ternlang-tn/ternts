@@ -1,0 +1,370 @@
+# Opens the texts intl_pack.c packed (how is told there); the two must reckon alike to the last bit.
+
+const VOTES = 9
+const SLOTS = 32768                              # of a memory; four to a word
+const ONES = 0xFFFFFFFF
+const MIX_A = 0x1E3779B1
+const MIX_B = 0x2F0B4C47
+const MIX_C = 0x05EBCA6B
+const CURVE = [1, 2, 3, 6, 10, 16, 27, 45, 73, 120, 194, 310, 488, 747, 1101, 1546, 2047, 2549, 2994, 3348, 3607, 3785, 3901, 3975, 4024, 4050, 4068, 4079, 4085, 4089, 4092, 4093, 4094]
+
+struct Line:                                     # a place in a line that may foretell the one being read
+    at: int
+    end: int
+    hits: int
+
+struct Guess:
+    slots: [int]
+    weights: [int]
+    last: [int]
+    trust: [int]
+    recent: [int]
+    odds: [int]
+    curve: [int]
+    step: [int]
+    text: [byte]
+    n: int
+    copy: int
+    same: int
+    guide: Line
+    above: Line
+    low: int
+    high: int
+    code: int
+    at: int                                      # in the packed text, and its end
+    end: int
+
+fn squashed(curve: [int], x: int) int:
+    if x > 2047:
+        return 4095
+    if x < -2047:
+        return 0
+    w = x & 127
+    d = (x >> 7) + 16
+    return (curve[d] * (128 - w) + curve[d + 1] * w + 64) >> 7
+
+fn new_guess(size: int) Guess:
+    curve: [int] = []
+    for x in CURVE:
+        curve.push(x)
+    odds = [2047] * 4096
+    p = 0
+    for x in -2047..2048:
+        v = squashed(curve, x)
+        while p <= v:
+            odds[p] = x
+            p += 1
+    weights = [16000] * (1536 * (VOTES + 1))
+    for i in 0..1536:
+        weights[i * (VOTES + 1) + VOTES] = 20000
+    last: [int] = []
+    for i in 0..512 * 33:
+        last.push(squashed(curve, (i % 33 - 16) * 128) * 16)
+    trust: [int] = []
+    for i in 0..32:
+        trust.push(2048 + i * 60)
+    step: [int] = []
+    for i in 0..16:
+        step.push(655360 / (i * 10 + 16))
+    return Guess([-0x7FFF7FFF7FFF8000] * (VOTES * SLOTS / 4), weights, last, trust, [0] * 65536, odds, curve, step, [byte(0)] * size, 0, 0, 0, Line(0, 0, 0), Line(0, 0, 0), 0, ONES, 0, 0, 0)
+
+fn ahead(g: Guess, l: Line, k: int) int:
+    return int(g.text[l.at + k]) if l.at + k < l.end else 10
+
+fn ends_at(g: Guess, at: int, most: int) int:
+    i = at
+    while i < most and int(g.text[i]) != 10:
+        i += 1
+    return i
+
+fn followed(g: Guess, l: Line, c: int) Line:     # on to what is after c in it, if that's near
+    hits = 0
+    if ahead(g, l, 0) == c:
+        hits = min(l.hits + 1, 3)
+    q = l.at
+    while q < l.end and q < l.at + 5:
+        if int(g.text[q]) == c:
+            return Line(q + 1, l.end, hits)
+        q += 1
+    return Line(l.at + 1 if l.at < l.end else l.at, l.end, hits)
+
+fn next_byte(g: mut Guess, s: str) int:
+    g.at += 1
+    return s.byte(g.at - 1) if g.at <= g.end else 0
+
+# The next len bytes: read from s, or (learning only) those of `known`.
+fn passed(g: mut Guess, s: str, known: [byte], len_: int, led: int):
+    learn = len(known) > 0
+    line = g.n
+    h = [0] * VOTES
+    at = [0] * VOTES
+    votes = [0] * (VOTES + 1)
+    if led > 0:
+        g.guide = Line(0, ends_at(g, 0, led), 0)
+    for i in 0..len_:
+        n = g.n
+        recent8 = 0
+        for k in 1..7:
+            recent8 = recent8 | (int(g.text[n - k]) if n >= k else 0) << (8 * (k - 1))
+        c1 = recent8 & 255
+        four = recent8 & ONES
+        word = 77 if n == line else 0
+        k = n - 1
+        while k >= 0 and k > n - 12:
+            c = int(g.text[k])
+            if c == 10 or c == 32 or c == 31:
+                break
+            word = ((word + c + 1) * MIX_B) & ONES
+            k -= 1
+        if led > 0:
+            c = ahead(g, g.guide, 0)
+            h[0] = (c | g.guide.hits << 8) * MIX_A + 9
+            h[7] = (c | ahead(g, g.guide, 1) << 8 | c1 << 16 | g.guide.hits << 24) * MIX_A + 7
+        else:
+            h[0] = 0
+            h[7] = 7
+        h[1] = c1 * MIX_A + 1
+        h[2] = (four & 0xFFFF) * MIX_A + 2
+        h[3] = (four & 0xFFFFFF) * MIX_A + 3
+        h[4] = four * MIX_A + 4
+        h[5] = (((four * MIX_B) & ONES) + (recent8 >> 32)) * MIX_A + 5
+        h[6] = word * MIX_A + 6
+        h[8] = (ahead(g, g.above, 0) | ahead(g, g.above, 1) << 8 | c1 << 16 | g.above.hits << 24) * MIX_A + 8
+        key = ((four * MIX_A) & ONES) >> 16
+        if g.same > 0 and int(g.text[g.copy]) == c1:
+            g.copy += 1
+            g.same = min(g.same + 1, 31)
+        else:
+            g.same = 0
+        if g.same == 0 and n > 3:
+            g.copy = g.recent[key]
+            if g.copy > 0:
+                while g.same < 31 and g.copy > g.same and g.text[g.copy - 1 - g.same] == g.text[n - 1 - g.same]:
+                    g.same += 1
+        g.recent[key] = n
+        guess = int(g.text[g.copy]) | 256 if g.same > 0 else 0
+        sure = g.same
+        c0 = 1
+        for turn in 0..8:
+            b = 7 - turn
+            fits = sure > 0 and guess >> (b + 1) == c0
+            set_ = c0 + (768 if led > 0 else 0)
+            if fits:
+                set_ += 512 if sure > 15 else 256
+            w = set_ * (VOTES + 1)
+            sum = 0
+            for j in 0..VOTES:
+                x = (((h[j] + c0 * 0x3D4D51CB) & ONES) * MIX_A) & ONES
+                x = ((x ^ x >> 15) * MIX_C) & ONES
+                x = j * SLOTS + (x >> 17)
+                at[j] = x
+                v = (g.slots[x >> 2] >> ((x & 3) << 4)) & 0xFFFF
+                y = g.odds[v >> 4] if v & 15 != 0 else 0
+                votes[j] = y
+                sum += y * g.weights[w + j]
+            y = 0
+            if fits:
+                y = g.odds[g.trust[sure]]
+                if (guess >> b) & 1 == 0:
+                    y = -y
+            votes[VOTES] = y
+            sum += y * g.weights[w + VOTES]
+            x = max(min(sum >> 16, 2047), -2047)
+            p = squashed(g.curve, x)
+            f = (x + 2048) & 127
+            a = (c0 + (256 if led > 0 and g.guide.hits > 0 else 0)) * 33 + ((x + 2048) >> 7)
+            bit = 0
+            if learn:
+                bit = (int(known[i]) >> b) & 1
+            else:
+                q = max(min((p + 3 * ((g.last[a] * (128 - f) + g.last[a + 1] * f) >> 11) + 2) >> 2, 4095), 1)
+                mid = g.low + ((g.high - g.low) >> 12) * q
+                if g.code <= mid:
+                    bit = 1
+                    g.high = mid
+                else:
+                    g.low = mid + 1
+                while (g.low ^ g.high) & 0xFF000000 == 0:
+                    g.low = (g.low << 8) & ONES
+                    g.high = (g.high << 8) & ONES | 255
+                    c = next_byte(&g, s)
+                    g.code = (g.code << 8) & ONES | c
+            if f > 63:
+                a += 1
+            g.last[a] += ((65535 if bit == 1 else 0) - g.last[a]) >> 6
+            err = ((bit << 12) - p) * 7
+            for j in 0..VOTES + 1:
+                g.weights[w + j] += (votes[j] * err + 512) >> 10
+            goal = 4095 if bit == 1 else 0
+            for j in 0..VOTES:
+                x = at[j]
+                move = (x & 3) << 4
+                word_ = g.slots[x >> 2]
+                v = (word_ >> move) & 0xFFFF
+                c = v & 15
+                t = v >> 4
+                t += ((goal - t) * g.step[c] + 32768) >> 16
+                g.slots[x >> 2] = word_ ^ ((v ^ (t << 4 | min(c + 1, 15))) << move)
+            if fits:
+                if (guess >> b) & 1 == bit:
+                    g.trust[sure] += (4095 - g.trust[sure] + 31) >> 5
+                else:
+                    g.trust[sure] += -g.trust[sure] >> 5
+                    sure = 0
+                    g.same = 0
+            c0 = c0 << 1 | bit
+        c = c0 & 255
+        g.text[n] = byte(c)
+        g.n = n + 1
+        if c == 10:
+            g.above = Line(line, n, 2)
+            line = n + 1
+            if led > 0:
+                from_ = min(g.guide.end + 1, led)
+                g.guide = Line(from_, ends_at(g, from_, led), 2)
+        else:
+            g.above = followed(g, g.above, c)
+            if led > 0:
+                g.guide = followed(g, g.guide, c)
+
+# The text of len_ bytes packed in s[from_:to]; hub is the one it was packed with, if any.
+fn opened(s: str, from_: int, to: int, len_: int, hub: [byte]) [byte]:
+    g = new_guess(len(hub) + 1 + len_)
+    led = 0
+    if len(hub) > 0:
+        passed(&g, s, hub, len(hub), 0)
+        g.text[g.n] = byte(10)
+        g.n += 1
+        led = g.n - 1
+        g.above = Line(0, 0, 0)
+    g.at = from_
+    g.end = to
+    for i in 0..4:
+        c = next_byte(&g, s)
+        g.code = g.code << 8 | c
+    passed(&g, s, [], len_, led)
+    return g.text[g.n - len_..g.n]
+
+# ---------------------------------------------------------------- finding a text
+
+fn index_number(b: [byte], at: mut int) int:
+    v = 0
+    shift = 0
+    while int(b[at]) > 127:
+        v = v | (int(b[at]) & 127) << shift
+        shift += 7
+        at += 1
+    v = v | int(b[at]) << shift
+    at += 1
+    return v
+
+struct Text:                                     # one of CLDR's: where it lies, and which alphabet it's written in
+    from_: int
+    to: int
+    long: int
+    hub: str
+    letters: int
+
+struct Shelf:
+    kinds: [str]
+    names: [str]
+    letters: [str]
+    index: [byte]
+    first: int                                   # where the texts' own numbers begin in it
+
+fn new_shelf() Shelf:
+    b = inflated(CLDR_INDEX)
+    lines: [str] = []
+    at = 0
+    while len(lines) < 3:
+        from_ = at
+        while int(b[at]) != 10:
+            at += 1
+        lines.push(b[from_..at].to_str())
+        at += 1
+    return Shelf(lines[0].split(" "), lines[1].split(" "), lines[2].split(" "), b, at)
+
+fn name_at(l: [str], name: str) int:
+    for i, x in l:
+        if x == name:
+            return i
+    return -1
+
+fn text_named(s: Shelf, kind: str, name: str) Option[Text]:
+    k = name_at(s.kinds, kind)
+    n = name_at(s.names, name)
+    at = s.first
+    from_ = 0
+    while k >= 0 and n >= 0 and at < len(s.index):
+        a = index_number(s.index, &at)
+        b = index_number(s.index, &at)
+        long = index_number(s.index, &at)
+        short = index_number(s.index, &at)
+        hub = index_number(s.index, &at)
+        if a == k and b == n:
+            return Some(Text(from_, from_ + short, long, s.names[hub], s.letters[n].to_int(0)))
+        from_ += short
+    return None
+
+fn text_opened(s: Shelf, kind: str, t: Text) [byte]:
+    if t.hub == "=":
+        return inflated(CLDR[t.from_..t.to])
+    hub: [byte] = []
+    if t.hub != "-":
+        match text_named(s, kind, t.hub):
+            Some(h):
+                hub = text_opened(s, kind, h)
+            None:
+                hub = []
+    return opened(CLDR, t.from_, t.to, t.long, hub)
+
+# "kind/name" of js/intl_data.tn as a string, or undefined where there's none.
+fn cldr_text(vm: mut Vm, name: str) int:
+    cut = name.find("/")
+    if cut < 0:
+        return UNDEF
+    shelf = new_shelf()
+    kind = name[..cut]
+    match text_named(shelf, kind, name[cut + 1..]):
+        Some(t):
+            b = text_opened(shelf, kind, t)
+            if kind == "meta" or kind == "keys":
+                return str_v(&vm, b.to_str())
+            letters = code_points(inflated(CLDR_LETTERS).to_str().split("\n")[t.letters])
+            units: [int] = []
+            units.reserve(len(b))
+            i = 0
+            while i < len(b):
+                c = int(b[i])
+                i += 1
+                if c < 128:
+                    units.push(c)
+                elif c < 0xF8:
+                    units.push(letters[c - 128])
+                elif c < 0xFF:
+                    units.push((c & 7) << 14 | (int(b[i]) & 127) << 7 | int(b[i + 1]) & 127)
+                    i += 2
+                else:
+                    c = ((int(b[i]) & 127) << 14 | (int(b[i + 1]) & 127) << 7 | int(b[i + 2]) & 127) - 0x10000
+                    units.push(0xD800 + (c >> 10))
+                    units.push(0xDC00 + (c & 1023))
+                    i += 3
+            return units_v(&vm, units)
+        None:
+            return UNDEF
+
+fn code_points(s: str) [int]:                    # (all of three bytes or fewer)
+    out: [int] = []
+    i = 0
+    while i < len(s):
+        c = s.byte(i)
+        if c < 128:
+            out.push(c)
+            i += 1
+        elif c < 0xE0:
+            out.push((c & 31) << 6 | s.byte(i + 1) & 63)
+            i += 2
+        else:
+            out.push((c & 15) << 12 | (s.byte(i + 1) & 63) << 6 | s.byte(i + 2) & 63)
+            i += 3
+    return out

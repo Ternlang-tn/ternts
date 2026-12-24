@@ -1,0 +1,861 @@
+# js: the order of text in a language (localeCompare, Intl.Collator): the Unicode Collation Algorithm with CLDR's data.
+# collate_data.py makes the tables. Root's are read where they lie in the program; a language's own, which say where it
+# differs, are unpacked when it is first asked for.
+#
+# A weight is one int: its rank, a place between ranks (what a language put there), then what counts only among equals:
+# rank << 44 | between << 28 | accent << 14 | case << 12 | variant. An accent alone has rank 0; what isn't looked at at
+# all has no weight.
+import binary
+import compress
+
+const LATIN = 0x180                              # below this a table has each character's weight at hand
+const NEVER = -1                                 # there: it isn't one plain weight
+
+struct Order:                                    # a language's table
+    root: bool
+    parent: int                                  # the one beneath it: 0 is root's (which has only what depends on neighbours)
+    first: int                                   # 1 lower case first, 2 upper case first
+    from_end: bool                               # accents count from the end
+    shifted: bool                                # spaces and punctuation are ignored
+    limits, moves: [int]                         # up to this rank: add that (scripts in another order)
+    unsafe: [int]                                # what may change what is before it, or be changed by it; sorted, marks not among them
+    latin: [int]
+    alone: [bool]                                # below LATIN: not one of the unsafe
+    base: int                                    # the ideographs' first weight, 0: they're root's
+    gaps: [int]                                  # where their order leaves places free: (which, how many)
+    place: Places
+    chars, at: [int]                             # sorted; a list's start << 9 | its length << 1, or a place in near << 1 | 1
+    near: [int]                                  # default, how many << 1 | before, width, then (the others, their list) ...
+    weights: [int]
+
+struct Places:                                   # which place each ideograph has among them
+    page: [int]                                  # c >> 8 -> its page, or -1
+    order: [byte]                                # three bytes each, 0xFFFFFF: none
+
+struct Sorting:
+    names: {str: int}
+    at: [int]                                    # each table's place in orders, or -1
+    orders: [Order]
+    han: Places                                  # root's
+    usual: int                                   # `how` when no language is named, or -1
+    last: str                                    # the language named last, with no options, and its `how`
+    last_how: int
+    a, b: [int]                                  # both texts' weights, kept from one comparison to the next
+
+fn no_places() Places:
+    return Places([], [])
+
+fn no_sorting() Sorting:
+    return Sorting({}, [], [], no_places(), -1, "", 0, [], [])
+
+const S_IGN = 250                                # in root's pages: ignored
+const S_NONE = 251                               # it has no weight of its own
+const S_HAN = 252
+const S_CTX = 253                                # see its neighbours
+const S_MANY = 254                               # several weights (255 too)
+
+# ---------------------------------------------------------------- reading the tables
+
+fn signed_int(b: [byte], at: mut int) int:
+    v = var_int(b, &at)
+    return -(v >> 1) if v & 1 == 1 else v >> 1
+
+fn read_places(b: [byte], at: mut int) Places:
+    n = var_int(b, &at)
+    chars: [int] = []
+    c = 0
+    for i in 0..var_int(b, &at):
+        c += var_int(b, &at)
+        k = var_int(b, &at)
+        for j in 0..k:
+            chars.push(c + j)
+        c += k
+    group: [int] = []                            # ascending runs, one after the other
+    count: [int] = []
+    g = 0
+    for i in 0..n:
+        g += signed_int(b, &at)
+        group.push(g)
+        while len(count) <= g + 1:
+            count.push(0)
+        count[g + 1] += 1
+    for i in 1..len(count):
+        count[i] += count[i - 1]
+    r = Places([-1] * 0x335, [])
+    pages = 0
+    for i, c in chars:
+        if r.page[c >> 8] < 0:
+            r.page[c >> 8] = pages
+            pages += 1
+            for j in 0..768:
+                r.order.push(255)
+        k = (r.page[c >> 8] * 256 + (c & 255)) * 3
+        x = count[group[i]]
+        count[group[i]] = x + 1
+        r.order[k] = byte(x)
+        r.order[k + 1] = byte(x >> 8)
+        r.order[k + 2] = byte(x >> 16)
+    return r
+
+fn han_place(p: Places, c: int) int:              # or -1
+    if c >> 8 >= len(p.page) or p.page[c >> 8] < 0:
+        return -1
+    k = (p.page[c >> 8] * 256 + (c & 255)) * 3
+    x = p.order[k] | p.order[k + 1] << 8 | p.order[k + 2] << 16
+    return -1 if x == 0xFFFFFF else x
+
+fn read_order(s: str, parent: int, beneath: [int]) Order:
+    o = Order(len(beneath) == 0, parent, 0, false, false, [], [], [], [], [true] * LATIN, 0, [], no_places(), [], [], [], [])
+    b = inflated(s)
+    at = 0
+    o.first = var_int(b, &at)
+    k = var_int(b, &at)
+    o.from_end = k & 1 == 1
+    o.shifted = k & 2 == 2
+    q = 0
+    for i in 0..var_int(b, &at):
+        q += var_int(b, &at)
+        o.limits.push(q)
+        o.moves.push(signed_int(b, &at))
+    k = 0
+    for i in 0..var_int(b, &at):                 # more than root has
+        c = var_int(b, &at)
+        while k < len(beneath) and beneath[k] < c:
+            o.unsafe.push(beneath[k])
+            k += 1
+        o.unsafe.push(c)
+    o.unsafe.extend(beneath[k..])
+    for i in 0..len(o.unsafe):
+        if o.unsafe[i] < LATIN:
+            o.alone[o.unsafe[i]] = false
+    o.base = var_int(b, &at)
+    if o.base > 0:
+        o.base -= 1
+        for i in 0..var_int(b, &at) * 2:
+            o.gaps.push(var_int(b, &at))
+        o.place = read_places(b, &at)
+    lists: [int] = []
+    n = 0
+    for i in 0..var_int(b, &at):
+        k = var_int(b, &at)
+        lists.push(n << 9 | k << 1)
+        n += k
+    kinds: [int] = []
+    for i in 0..var_int(b, &at):
+        kinds.push(var_int(b, &at))
+    q = 0
+    for i in 0..n:                               # their ranks, the lowest bit: there's a place between ranks too
+        k = var_int(b, &at)
+        q += -(k >> 2) if k & 2 == 2 else k >> 2
+        o.weights.push(q << 44 | (k & 1))
+    q = 0
+    for i in 0..n:
+        if o.weights[i] & 1 == 1:
+            q += signed_int(b, &at)
+            o.weights[i] += (q << 28) - 1
+    for i in 0..n:
+        o.weights[i] |= kinds[var_int(b, &at)]
+    fresh = 0
+    c = 0
+    for i in 0..var_int(b, &at):
+        c += var_int(b, &at)
+        k = var_int(b, &at)
+        o.chars.push(c)
+        l = weight_list(lists, &fresh, k >> 1)
+        if k & 1 == 0:
+            o.at.push(l)
+            continue
+        o.at.push(len(o.near) << 1 | 1)
+        k = var_int(b, &at)
+        w = var_int(b, &at)
+        o.near.push(l)
+        o.near.push(k)
+        o.near.push(w)
+        for j in 0..k >> 1:
+            for h in 0..w:
+                o.near.push(var_int(b, &at))
+            o.near.push(weight_list(lists, &fresh, var_int(b, &at)))
+    return o
+
+fn weight_list(lists: [int], fresh: mut int, back: int) int:     # the next one, or one that was used before
+    if back == 0:
+        fresh += 1
+        return lists[fresh - 1]
+    return lists[fresh - back]
+
+fn inflated(s: str) [byte]:
+    match compress.inflate(s):
+        Ok(x):
+            return x.to_bytes()
+        Err(_):
+            return []
+
+# ---------------------------------------------------------------- which table
+
+# The number of the table with this name ("sv", "de/phonebk"), or -1.
+fn order_named(vm: mut Vm, name: str) int:
+    if len(vm.sorts.names) == 0:
+        for i, l in CO_NAMES.split("|"):
+            vm.sorts.names[l.split(" ")[0]] = i
+            vm.sorts.at.push(-1)
+    return vm.sorts.names.get(name, -1)
+
+fn order_at(vm: mut Vm, i: int) int:             # its place in vm.sorts.orders, read if it wasn't yet
+    if i < len(vm.sorts.at) and vm.sorts.at[i] >= 0:
+        return vm.sorts.at[i]
+    order_named(&vm, "")
+    if i >= len(vm.sorts.at):
+        return order_at(&vm, 0)
+    l = CO_NAMES.split("|")[i].split(" ")
+    sizes = CO_SIZES.split(" ")
+    k = l[1].to_int(0)
+    from_ = 0
+    for j in 0..k:
+        from_ += sizes[j].to_int(0)
+    parent = 0
+    beneath: [int] = []
+    if i > 0:
+        beneath = vm.sorts.orders[order_at(&vm, 0)].unsafe
+        parent = order_at(&vm, l[2].to_int(0))
+    vm.sorts.orders.push(read_order(CO_TABLES[from_..from_ + sizes[k].to_int(0)], parent, beneath))
+    n = len(vm.sorts.orders) - 1
+    vm.sorts.at[i] = n
+    latin: [int] = []
+    list: [int] = []
+    for c in 0..LATIN:                           # those that are one weight whatever is around them
+        list = []
+        h = own_weights(vm, n, c, &list)
+        latin.push(list[0] if h == 0 and len(list) == 1 and list[0] >> 28 != 0 and accent(list[0]) != 0 else NEVER)
+    vm.sorts.orders[n].latin = latin
+    return n
+
+# `how` for localeCompare's languages and options.
+fn asked_order(vm: mut Vm, l: int, options: int) int:
+    plain = options == UNDEF and is_str(l)
+    if plain:
+        p = flat(&vm, l)
+        if is_text(vm, p, vm.sorts.last):
+            return vm.sorts.last_how
+    r = from_library(&vm, "asked_order", [l, options])
+    if vm.throwing or not is_num(r):
+        return 0
+    how = as_int(r) & 0x7FFF
+    if plain:
+        vm.sorts.last = to_text(&vm, l)
+        vm.sorts.last_how = how
+    elif l == UNDEF and options == UNDEF:
+        vm.sorts.usual = how
+    return how
+
+fn is_text(vm: Vm, p: int, s: str) bool:         # (of ASCII)
+    n = vm.heap[p + 1]
+    if n != len(s) or n == 0 or vm.heap[p] != S_ONE:
+        return false
+    for i in 0..n:
+        if int(vm.chars[vm.heap[p + 2] + i]) != s.byte(i):
+            return false
+    return true
+
+# ---------------------------------------------------------------- a character's weights
+
+fn accent(w: int) int:
+    return (w >> 14) & 0x3FFF
+
+fn put_list(o: Order, l: int, out: mut [int]):
+    from_ = l >> 9
+    for i in from_..from_ + ((l >> 1) & 255):
+        out.push(o.weights[i])
+
+# What the table says of c: 0 nothing, 1 it has been put into out, or 2 + where its neighbours' list is in near.
+fn in_table(o: Order, c: int, out: mut [int]) int:
+    if o.base > 0 and c >= 0x3007:
+        x = han_place(o.place, c)
+        if x >= 0:
+            add = 0
+            for i in 0..len(o.gaps) / 2:
+                if o.gaps[i * 2] < x:
+                    add += o.gaps[i * 2 + 1]
+            out.push((o.base + x + add) << 28 | W_COMMON)
+            return 1
+    lo = own_char(o, c)
+    if lo < 0:
+        return 0
+    l = o.at[lo]
+    if l & 1 == 1:
+        return 2 + (l >> 1)
+    put_list(o, l, &out)
+    return 1
+
+# Puts c's weights into out, or tells which table has a list of its neighbours (<< 32 | where): then nothing is put.
+fn own_weights(vm: Vm, n: int, c: int, out: mut [int]) int:
+    k = n
+    while k > 0:
+        x = in_table(vm.sorts.orders[k], c, &out)
+        if x == 1:
+            return 0
+        if x > 1:
+            return k << 32 | (x - 2) | 1 << 60
+        k = vm.sorts.orders[k].parent
+    if c >= H_SYLLABLE and c < H_SYLLABLE + 11172:
+        s = c - H_SYLLABLE
+        lone_weights(vm, n, H_LEAD + s / 588, &out)
+        lone_weights(vm, n, H_VOWEL + s % 588 / 28, &out)
+        if s % 28 > 0:
+            lone_weights(vm, n, H_TAIL + s % 28, &out)
+        return 0
+    st = S_NONE
+    r = 0
+    if c < 0x20000:
+        v = binary.u16le(CO_INDEX, (c >> 5) * 2)
+        if v & 0x8000 != 0:
+            out.push((binary.u16le(CO_LINES, (v & 0x7FFF) * 2) + (c & 31)) << 44 | W_COMMON)
+            return 0
+        k = (v * 32 + (c & 31)) * 3
+        st = CO_PAGES.byte(k)
+        r = binary.u16le(CO_PAGES, k + 1)
+    elif c >= 0x2F800 and c < 0x2FA1E:
+        k = (c - 0x2F800) * 3
+        st = CO_COMPAT.byte(k)
+        r = binary.u16le(CO_COMPAT, k + 1)
+    elif c < 0x33480:
+        st = S_HAN
+    elif c == 0xE0001 or c >= 0xE0020 and c < 0xE0080 or c >= 0xE0100 and c < 0xE01F0:
+        return 0
+    if st < S_IGN:
+        out.push(r << 44 | binary.u32le(CO_STYLES, st * 4))
+    elif st == S_HAN:
+        put_han(vm, c, W_COMMON, &out)
+    elif st == S_NONE:
+        out.push(((Q_NONE << 16) + c) << 28 | W_COMMON)
+    elif st == S_CTX:
+        x = in_table(vm.sorts.orders[0], c, &out)
+        return x - 2 | 1 << 60
+    elif st >= S_MANY:
+        k = (st & 1) << 16 | r
+        for i in 0..CO_MANY.byte(k):
+            w = binary.u32le(CO_MANY, k + 1 + i * 4)
+            x = w >> 8
+            if w & 255 == 240:
+                out.push(binary.u64le(CO_RARE, x * 8))
+            elif x < 0x13400:
+                out.push(x << 44 | binary.u32le(CO_STYLES, (w & 255) * 4))
+            else:
+                put_han(vm, x - 0x10000, binary.u32le(CO_STYLES, (w & 255) * 4), &out)
+    return 0
+
+fn lone_weights(vm: Vm, n: int, c: int, out: mut [int]):     # whatever its neighbours are
+    h = own_weights(vm, n, c, &out)
+    if h != 0:
+        k = (h >> 32) & 255
+        put_list(vm.sorts.orders[k], vm.sorts.orders[k].near[h & LOW32], &out)
+
+fn put_han(vm: Vm, c: int, low: int, out: mut [int]):
+    x = han_place(vm.sorts.han, c)
+    if len(vm.sorts.han.page) == 0:
+        out.push(NEVER)                          # (their order is to be read first)
+    elif x < 0:
+        out.push(((Q_NONE << 16) + c) << 28 | low)
+    else:
+        out.push(((Q_HAN << 16) + x) << 28 | low)
+
+fn code_at(vm: Vm, p: int, n: int, i: int) int:  # a character, of one or two units; 0 past the end
+    if i >= n:
+        return 0
+    c = unit(vm, p, i)
+    if c & 0xFC00 == 0xD800 and i + 1 < n:
+        d = unit(vm, p, i + 1)
+        if d & 0xFC00 == 0xDC00:
+            return 0x10000 + ((c - 0xD800) << 10) + d - 0xDC00
+    return c
+
+fn units_of(c: int) int:
+    return 2 if c >= 0x10000 else 1
+
+# A mark's class; 255: what can be taken apart into something that ends in one; else 0.
+fn mark_class(c: int) int:
+    if c < 0xC0 or c >= 0x20000:
+        return 0
+    return CO_MARKS.byte(2048 + CO_MARKS.byte(c >> 6) * 64 + (c & 63))
+
+fn is_mark(c: int) bool:
+    k = mark_class(c)
+    return k > 0 and k < 255
+
+fn digit_value(c: int) int:                      # or -1
+    if c < 0x660:
+        return c - 48 if c >= 48 and c < 58 else -1
+    lo = 0
+    hi = len(CO_DIGITS) / 3
+    while hi - lo > 1:
+        mid = (lo + hi) >> 1
+        if digit_zero(mid) <= c:
+            lo = mid
+        else:
+            hi = mid
+    v = c - digit_zero(lo)
+    return v if v < 10 and v >= 0 else -1
+
+fn digit_zero(i: int) int:
+    return CO_DIGITS.byte(i * 3) | CO_DIGITS.byte(i * 3 + 1) << 8 | CO_DIGITS.byte(i * 3 + 2) << 16
+
+const H_NUMERIC = 1 << 11                        # in `how`: Intl.Collator's options, above the table's number
+const H_CASE = 1 << 10                           # letter case counts though accents don't
+const H_SHIFTED = 1 << 14
+
+# The weights of the text from i on, as far as the next character that stands for itself.
+fn next_weights(vm: Vm, n: int, p: int, len_: int, i: mut int, how: int, out: mut [int]):
+    c = code_at(vm, p, len_, i)
+    if how & H_NUMERIC != 0 and digit_value(c) >= 0:
+        number_weights(vm, p, len_, &i, &out)
+        return
+    from_ = i
+    i += units_of(c)
+    h = own_weights(vm, n, c, &out)
+    if h != 0:
+        near_weights(vm, n, vm.sorts.orders[(h >> 32) & 255], h & LOW32, p, len_, from_, &i, &out)
+
+# A number's weights: how many digits, then the digits, five at a time. (More than 254 digits: as several numbers.)
+fn number_weights(vm: Vm, p: int, n: int, i: mut int, out: mut [int]):
+    while i < n and digit_value(code_at(vm, p, n, i)) == 0:
+        i += units_of(code_at(vm, p, n, i))
+    from_ = i
+    k = 0
+    while k < 254 and i < n and digit_value(code_at(vm, p, n, i)) >= 0:
+        k += 1
+        i += units_of(code_at(vm, p, n, i))
+    out.push((Q_NUMBER << 16 | max(k, 1)) << 28 | W_COMMON)
+    j = from_
+    v = 1
+    if k == 0:
+        out.push((Q_NUMBER << 16 | 10) << 28 | W_COMMON)
+    while j < i:
+        c = code_at(vm, p, n, j)
+        v = v * 10 + digit_value(c)
+        j += units_of(c)
+        if v >= 10000 or j >= i:
+            out.push((Q_NUMBER << 16 | v) << 28 | W_COMMON)
+            v = 1
+
+fn near_weights(vm: Vm, n: int, o: Order, at: int, p: int, len_: int, from_: int, i: mut int, out: mut [int]):
+    rows = at + 3
+    count = o.near[at + 1] >> 1
+    w = o.near[at + 2]
+    if o.near[at + 1] & 1 == 1:                  # what is before it counts
+        if from_ > 0:
+            c = unit(vm, p, from_ - 1)
+            if c & 0xFC00 == 0xDC00 and from_ > 1:
+                c = code_at(vm, p, len_, from_ - 2)
+            r = near_row(o, rows, count, w, [c])
+            if r >= 0:
+                put_list(o, o.near[r + w], &out)
+                return
+        put_list(o, o.near[at], &out)
+        return
+    c = code_at(vm, p, len_, i)
+    best = -1
+    end = i
+    lo = 0
+    hi = count
+    while lo < hi:
+        mid = (lo + hi) >> 1
+        if o.near[rows + mid * (w + 1)] < c:
+            lo = mid + 1
+        else:
+            hi = mid
+    while lo < count and o.near[rows + lo * (w + 1)] == c and i < len_:
+        r = rows + lo * (w + 1)
+        lo += 1
+        j = i
+        k = 0
+        while k < w and o.near[r + k] != 0 and code_at(vm, p, len_, j) == o.near[r + k]:
+            j += units_of(o.near[r + k])
+            k += 1
+        if (k == w or o.near[r + k] == 0) and j > end and j <= len_:
+            best = r
+            end = j
+    c = code_at(vm, p, len_, end)
+    if is_mark(c):                  # a mark further on may belong to it, when none like it is between them
+        chars: [int] = []
+        if best >= 0:
+            for k in 0..w:
+                if o.near[best + k] != 0:
+                    chars.push(o.near[best + k])
+        between: [int] = []
+        last = 0
+        while is_mark(c):
+            k = mark_class(c)
+            chars.push(c)
+            r = near_row(o, rows, count, w, chars) if k > last else -1
+            if r >= 0:
+                best = r
+            else:
+                chars.pop()
+                between.push(c)
+                last = k
+            end += units_of(c)
+            c = code_at(vm, p, len_, end)
+        put_list(o, o.near[best + w] if best >= 0 else o.near[at], &out)
+        k = 0
+        while k < len(between):
+            h = own_weights(vm, n, between[k], &out)
+            k += 1
+            if h != 0:
+                k = among(vm.sorts.orders[(h >> 32) & 255], h & LOW32, between, k, &out)
+        i = end
+        return
+    i = end
+    put_list(o, o.near[best + w] if best >= 0 else o.near[at], &out)
+
+fn among(o: Order, at: int, marks: [int], k: int, out: mut [int]) int:      # of marks that were passed over: past those it took
+    if o.near[at + 1] & 1 == 0:
+        for m in 0..o.near[at + 2]:
+            end = k + o.near[at + 2] - m
+            r = near_row(o, at + 3, o.near[at + 1] >> 1, o.near[at + 2], marks[k..end]) if end <= len(marks) else -1
+            if r >= 0:
+                put_list(o, o.near[r + o.near[at + 2]], &out)
+                return end
+    put_list(o, o.near[at], &out)
+    return k
+
+fn near_row(o: Order, rows: int, count: int, w: int, chars: [int]) int:      # the row with just these, or -1
+    if len(chars) > w:
+        return -1
+    for j in 0..count:
+        r = rows + j * (w + 1)
+        k = 0
+        while k < w and o.near[r + k] == (chars[k] if k < len(chars) else 0):
+            k += 1
+        if k == w:
+            return r
+    return -1
+
+# ---------------------------------------------------------------- comparing
+
+fn safe_start(o: Order, c: int) bool:            # does what comes before c not matter to it, nor it to that?
+    if c < LATIN:
+        return o.alone[c]
+    if c & 0xFC00 == 0xDC00 or is_mark(c):
+        return false
+    lo = 0
+    hi = len(o.unsafe)
+    while lo < hi:
+        mid = (lo + hi) >> 1
+        if o.unsafe[mid] < c:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo == len(o.unsafe) or o.unsafe[lo] != c
+
+fn own_char(o: Order, c: int) int:               # its place in the table, or -1
+    lo = 0
+    hi = len(o.chars)
+    while lo < hi:
+        mid = (lo + hi) >> 1
+        if o.chars[mid] < c:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo if lo < len(o.chars) and o.chars[lo] == c else -1
+
+# May a number go on with it? (ICU sees other scripts' digits here only by root's own table: so do we.)
+fn goes_on(o: Order, c: int) bool:
+    return c >= 48 and c < 58 or c >= 0x660 and digit_value(c) >= 0 and (o.root or len(o.chars) == 0 and o.base == 0 or own_char(o, c) >= 0)
+
+fn loose_marks(vm: Vm, p: int) bool:                   # are there marks that aren't in their order, or belong to a letter with one?
+    if vm.heap[p] == S_ONE:
+        return false
+    last = 0
+    n = vm.heap[p + 1]
+    i = 0
+    while i < n:
+        c = unit(vm, p, i)
+        if c < 0xC0:
+            last = 0
+        else:
+            if c & 0xFC00 == 0xD800:
+                c = code_at(vm, p, n, i)
+                i += units_of(c) - 1
+            k = mark_class(c)
+            if k > 0 and k < 255 and last > k or c == 0xF73 or c == 0xF75 or c == 0xF81:
+                return true
+            last = k
+        i += 1
+    return false
+
+fn shifted_rank(o: Order, r: int) int:           # a rank where the language's scripts go
+    q = r >> 16
+    for i, l in o.limits:
+        if q < l:
+            return r + (o.moves[i] << 16)
+    return r
+
+# -1, 0, 1. how: the table's number, the levels that count (<< 8), H_..., and which case comes first (<< 12).
+fn collated(vm: mut Vm, a: int, b: int, how: int) int:
+    if a == b:
+        return 0
+    p = flat(&vm, a)
+    q = flat(&vm, b)
+    n = order_at(&vm, how & 255)
+    i = 0
+    quick = quick_order(vm, vm.sorts.orders[n], p, q, how, &i)
+    if quick != 2:
+        return quick
+    x = a
+    y = b
+    if loose_marks(vm, p) or loose_marks(vm, q):
+        x = normalized(&vm, a, 1)
+        y = normalized(&vm, b, 1)
+        p = flat(&vm, x)
+        q = flat(&vm, y)
+        i = 0
+    us = vm.sorts.a                              # (taken, not copied, and given back)
+    vm.sorts.a = []
+    vs = vm.sorts.b
+    vm.sorts.b = []
+    r = full_order(vm, n, vm.sorts.orders[n], p, q, i, how, &us, &vs)
+    if r == 2:
+        at = 0
+        vm.sorts.han = read_places(inflated(CO_HAN), &at)
+        r = full_order(vm, n, vm.sorts.orders[n], p, q, i, how, &us, &vs)
+    if len(us) + len(vs) > 4096:                 # (one long text needn't be paid for ever after)
+        us = []
+        vs = []
+    vm.sorts.a = us
+    vm.sorts.b = vs
+    return r
+
+# As long as every character is one plain weight. 2: it isn't so; then i says from where on to look.
+fn quick_order(vm: Vm, o: Order, p: int, q: int, how: int, i: mut int) int:
+    n = vm.heap[p + 1]
+    m = vm.heap[q + 1]
+    k = min(n, m)
+    at = 0
+    if vm.heap[p] == S_ONE and vm.heap[q] == S_ONE:
+        u = vm.heap[p + 2]
+        v = vm.heap[q + 2]
+        while at < k and vm.chars[u + at] == vm.chars[v + at]:
+            at += 1
+    else:
+        while at < k and unit(vm, p, at) == unit(vm, q, at):
+            at += 1
+    if at == n and at == m:
+        return 0
+    digits = how & H_NUMERIC != 0
+    while at > 0:                                # back to where nothing depends on what is before
+        x = unit(vm, p, at) if at < n else 32
+        y = unit(vm, q, at) if at < m else 32
+        if safe_start(o, x) and safe_start(o, y) and not (digits and (goes_on(o, x) or goes_on(o, y))):
+            break
+        at -= 1
+    i = at
+    diff = 0                                     # the first difference in accents, then in variants
+    low = 0
+    levels = (how >> 8) & 3
+    ignored = Q_PUNCT if how & H_SHIFTED != 0 else 0
+    while at < k:
+        x = unit(vm, p, at)
+        y = unit(vm, q, at)
+        at += 1
+        if x == y and x < LATIN and o.latin[x] >= 0 and not (digits and x >= 48 and x < 58):
+            continue
+        if x >= LATIN or y >= LATIN:
+            return 2
+        u = o.latin[x]
+        v = o.latin[y]
+        if u < 0 or v < 0 or u >> 44 <= ignored or v >> 44 <= ignored:
+            return 2
+        if digits and (x >= 48 and x < 58 or y >= 48 and y < 58):
+            return 2
+        if u >> 28 != v >> 28:
+            if len(o.limits) > 0:
+                return -1 if shifted_rank(o, u >> 28) < shifted_rank(o, v >> 28) else 1
+            return -1 if u < v else 1
+        if diff == 0:
+            diff = accent(u) - accent(v)
+        if low == 0:
+            low = case_weight(u, how) - case_weight(v, how)
+    if n != m:
+        x = unit(vm, p, at) if n > m else unit(vm, q, at)
+        if x >= LATIN or o.latin[x] < 0 or o.latin[x] >> 44 <= ignored:
+            return 2
+        return 1 if n > m else -1
+    if diff != 0 and levels >= 2:
+        return 2 if o.from_end else -1 if diff < 0 else 1
+    if low != 0 and (levels == 3 or how & H_CASE != 0):
+        return -1 if low < 0 else 1
+    return 0
+
+# What counts last, as a number: the variant, with the letter's case before it when that comes first; or the case alone.
+fn case_weight(w: int, how: int) int:
+    first = (how >> 12) & 3
+    if how & H_CASE != 0:
+        k = (w >> 12) & 3
+        return 3 - k if first == 2 else k
+    if first == 0:
+        return w & 0xFFF
+    if first == 1:
+        return w & 0x3FFF
+    return w & 0x3FFF ^ 0x3000 if w >> 14 != 0 else (w & 0x3FFF) + 0x1000
+
+# The next rank of a text's that counts, 0 at its end; -1: the ideographs' order is needed.
+fn next_rank(vm: Vm, n: int, p: int, len_: int, i: mut int, how: int, out: mut [int], k: mut int) int:
+    ignored = Q_PUNCT if how & H_SHIFTED != 0 else 0
+    skipping = false
+    while true:
+        while k == len(out):
+            if i >= len_:
+                return 0
+            next_weights(vm, n, p, len_, &i, how, &out)
+        w = out[k]
+        k += 1
+        if w < 0:
+            return -1
+        r = w >> 28
+        if r >> 16 <= ignored and r >> 16 > 1:   # (1 is U+FFFE, which keeps fields apart)
+            out[k - 1] = 0
+            skipping = true
+        elif r > 0:
+            return r
+        elif skipping:
+            out[k - 1] = 0
+    return 0
+
+fn full_order(vm: Vm, n: int, o: Order, p: int, q: int, from_: int, how: int, us: mut [int], vs: mut [int]) int:
+    us.resize_uninit(0)
+    vs.resize_uninit(0)
+    i = from_
+    j = from_
+    k = 0
+    l = 0
+    while true:
+        x = next_rank(vm, n, p, vm.heap[p + 1], &i, how, &us, &k)
+        y = next_rank(vm, n, q, vm.heap[q + 1], &j, how, &vs, &l)
+        if x < 0 or y < 0:
+            return 2
+        if x != y:
+            return -1 if shifted_rank(o, x) < shifted_rank(o, y) else 1
+        if x == 0:
+            break
+    levels = (how >> 8) & 3
+    if levels >= 2:
+        if o.from_end:
+            r = accents_back(us, vs)
+            if r != 0:
+                return r
+        else:
+            k = 0
+            l = 0
+            while true:
+                x = 0
+                while x == 0 and k < len(us):
+                    x = accent(us[k])
+                    k += 1
+                y = 0
+                while y == 0 and l < len(vs):
+                    y = accent(vs[l])
+                    l += 1
+                if x != y:
+                    return -1 if x < y else 1
+                if x == 0:
+                    break
+    if levels < 3 and how & H_CASE == 0:
+        return 0
+    k = 0
+    l = 0
+    while true:                                  # letters that differ no more than in case, or how they're drawn
+        x = -1
+        while x < 0 and k < len(us):
+            if us[k] & 0xFFFF != 0 and (levels == 3 or us[k] >> 28 != 0):
+                x = case_weight(us[k], how)
+            k += 1
+        y = -1
+        while y < 0 and l < len(vs):
+            if vs[l] & 0xFFFF != 0 and (levels == 3 or vs[l] >> 28 != 0):
+                y = case_weight(vs[l], how)
+            l += 1
+        if x != y:
+            return -1 if x < y else 1
+        if x < 0:
+            return 0
+    return 0
+
+fn accents_back(us: [int], vs: [int]) int:       # each field (between U+FFFE's) from its end
+    a = 0
+    b = 0
+    while true:
+        n = a
+        while n < len(us) and us[n] >> 44 != 1:
+            n += 1
+        m = b
+        while m < len(vs) and vs[m] >> 44 != 1:
+            m += 1
+        i = n
+        j = m
+        while true:
+            x = 0
+            while x == 0 and i > a:
+                i -= 1
+                x = accent(us[i])
+            y = 0
+            while y == 0 and j > b:
+                j -= 1
+                y = accent(vs[j])
+            if x != y:
+                return -1 if x < y else 1
+            if x == 0:
+                break
+        if n >= len(us) or m >= len(vs):
+            return 0
+        a = n + 1
+        b = m + 1
+    return 0
+
+# Sorts an array of strings by a collator's `compare` without calling it for each two of them. False: it's something else.
+fn sorted_texts(vm: mut Vm, list: int, by: int) bool:
+    if not is_whole(vm, list) or not is_obj(by) or class_of(vm, by) != C_NATIVE or vm.heap[addr(by) + O_DATA] != N_SORTS:
+        return false
+    how = vm.heap[addr(by) + O_EXTRA]
+    xs = items_of(vm, list)
+    for x in xs:
+        if not is_str(x):
+            return false
+    if not is_num(how):
+        return false
+    n = len(xs)
+    ys = xs
+    w = 1
+    while w < n:                                 # stable, by merging runs of w
+        for run in 0..(n + 2 * w - 1) / (2 * w):
+            i = run * 2 * w
+            mid = min(i + w, n)
+            j = mid
+            end = min(i + 2 * w, n)
+            k = i
+            if mid >= end or collated(&vm, xs[mid - 1], xs[mid], as_int(how)) <= 0:
+                while k < end:
+                    ys[k] = xs[k]
+                    k += 1
+                continue
+            while i < mid and j < end:
+                if collated(&vm, xs[i], xs[j], as_int(how)) <= 0:
+                    ys[k] = xs[i]
+                    i += 1
+                else:
+                    ys[k] = xs[j]
+                    j += 1
+                k += 1
+            while i < mid:
+                ys[k] = xs[i]
+                i += 1
+                k += 1
+            while j < end:
+                ys[k] = xs[j]
+                j += 1
+                k += 1
+        zs = xs
+        xs = ys
+        ys = zs
+        w *= 2
+    for i in 0..n:
+        array_set(&vm, addr(list), i, xs[i])
+    return true

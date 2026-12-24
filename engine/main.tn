@@ -117,6 +117,8 @@ fn base_vm(raw: bool) Vm:
                 vm.sym_species = addr(s)
             "replace":
                 vm.sym_replace = addr(s)
+            "match":
+                vm.sym_match = addr(s)
             "isConcatSpreadable":
                 vm.sym_spread = addr(s)
             _:
