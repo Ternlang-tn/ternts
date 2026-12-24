@@ -1170,6 +1170,11 @@ fn eval_code(vm: mut Vm, code: int, scope: int, env: int, strict: bool, this: in
     if not is_str(code):
         return code
     src = text(&vm, code)
+    if vm.loop.on:
+        bad, x, y = ck_program(src, (0 if scope < 0 else 4) | (8 if strict else 0))
+        if bad != "":
+            throw_error(&vm, "SyntaxError", bad)
+            return UNDEF
     first = tokenize(&vm, "<eval>", src)
     if vm.throwing:
         return UNDEF
@@ -1451,6 +1456,16 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             if vm.kept.dir != "" and is_kept(name) and not vm.throwing:
                 note_source(&vm, 0)
             return m
+        N_FLAW:  # $.flaw 2
+            # what is wrong with a program's text (check.tn), and where: [the words, a line, its columns, the line's text]
+            src = to_text(&vm, a0)
+            what, x, y = ck_program(src, iarg(&vm, at, n, 1, 0))
+            if what == "":
+                return UNDEF
+            line, from_, till = line_around(src, x)
+            w = str_v(&vm, what)
+            t = str_v(&vm, src[from_..till])
+            return array_v(&vm, [w, int_v(line), int_v(x - from_ + 1), int_v(max(min(y, till), x) - from_ + 1), t])
         N_KEPT:  # $.kept 2
             if not vm.kept.on:
                 return UNDEF
@@ -3008,9 +3023,31 @@ fn exec_as(vm: mut Vm, r: int, s0: int, all: bool) int:     # null, or what it f
         if moves:
             set(&vm, r, k, small(0))
         return NULL
+    found_in(&vm, s, caps)
     if moves:
         set(&vm, r, k, small(caps[1]))
     return match_result(&vm, id, s, caps) if all else TRUE
+
+# Remembered for RegExp.$1, unless it was one of the library's parts that looked for something. (Functions of <library>
+# itself, such as match and replace, do it for who called them.)
+fn found_in(vm: mut Vm, s: int, caps: [int]):
+    if not vm.loop.on or len(vm.keep) <= vm.loop.keep + K_SAID:
+        return
+    f = vm.frames[(vm.sp - 1) * FR + 3] if vm.sp > 0 else -1
+    if f == vm.loop.matcher:
+        vm.keep[vm.loop.keep + K_SAID] = s
+        vm.loop.matched = caps
+        return
+    for frame in 1..min(vm.sp, 6) + 1:
+        k = source_at(vm, vm.fns[vm.frames[(vm.sp - frame) * FR + 3]].body)
+        if vm.srcs[k].name == "<library>":
+            continue
+        if not vm.srcs[k].name.starts_with("node:"):
+            vm.keep[vm.loop.keep + K_SAID] = s
+            vm.loop.matched = caps
+            if frame == 1:
+                vm.loop.matcher = f
+        return
 
 fn rx_replace(vm: mut Vm, r: int, s0: int, w0: int) int:
     e = get(&vm, r, vm_exec(vm)) if is_obj(r) else UNDEF
@@ -3104,6 +3141,7 @@ fn replace_all(vm: mut Vm, r: int, s0: int, w0: int) int:        # a regular exp
     plain = not calls and find_str(&vm, w, vm_one(vm, 36), 0) < 0
     out = vm.one[256]
     at = last_index(&vm, r) if fl & RF_Y != 0 else 0
+    last: [int] = []
     done = 0
     n = str_len(vm, s)
     while at <= n:
@@ -3132,11 +3170,14 @@ fn replace_all(vm: mut Vm, r: int, s0: int, w0: int) int:        # a regular exp
         else:
             expand(&vm, s, caps, id, w, &out)
         done = caps[1]
+        last = caps
         at = caps[1] + 1 if caps[1] == caps[0] else caps[1]
         if fl & RF_G == 0:
             break
+    if len(last) > 0:
+        found_in(&vm, s, last)
     if fl & (RF_G | RF_Y) != 0:
-        set(&vm, r, k, small(0))
+        set(&vm, r, k, small(0 if fl & RF_G != 0 else done))
     x = sub_str(&vm, s, done, n)
     return concat(&vm, out, x)
 

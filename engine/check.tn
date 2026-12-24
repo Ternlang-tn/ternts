@@ -1,0 +1,2377 @@
+# js: is this text a program? A reader of its own that builds nothing: it says what V8 says of the first thing that is
+# wrong, and where. The compiler itself skips functions until they are called, so files of a program's own, and code
+# given as text, go through here first; and when something else can't be compiled, this finds the words for it.
+
+const Q_END = 0
+const Q_NAME = 1                     # v: its place in CK_WORDS, 0 for others
+const Q_NUM = 2
+const Q_STR = 3
+const Q_TPL = 4                      # a backtick
+const Q_OP = 5                       # v: its bytes, the first one highest
+const Q_PRIV = 6
+const Q_BAD = 7                      # said: why
+
+const CK_WORDS = "break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with let static async await get set of yield implements interface package private protected public eval arguments constructor prototype from as target meta"
+const W_IMPLEMENTS = 45              # (up to 50: reserved in strict code)
+const W_PUBLIC = 50
+const W_EVAL = 51
+const W_ARGUMENTS = 52
+const W_CONSTRUCTOR = 53
+const W_PROTOTYPE = 54
+const W_FROM = 55
+const W_AS = 56
+const W_TARGET = 57
+const W_META = 58
+
+const P_ARROW = 0x3D3E
+const P_INC = 0x2B2B
+const P_DEC = 0x2D2D
+const P_DOTS = 0x2E2E2E
+const P_QDOT = 0x3F2E
+const P_QQ = 0x3F3F
+const P_POW = 0x2A2A
+const P_OR = 0x7C7C
+const P_AND = 0x2626
+
+# What an expression was, for what may follow it.
+const E_OTHER = 0
+const E_NAME = 1
+const E_MEMBER = 2
+const E_CALLED = 3
+const E_PAT = 4                      # an array's or an object's literal, perhaps a pattern
+const E_ASSIGN = 5
+const E_STRICT = 6                   # eval or arguments, in strict code
+const E_ARROWED = 7                  # what stands before an arrow
+const E_PAREN = 16                   # in parentheses
+
+# What the function around allows.
+const A_FN = 1                       # return
+const A_ASYNC = 2
+const A_GEN = 4
+const A_NEWT = 8
+const A_SUPERP = 16
+const A_SUPERC = 32
+const A_FIELD = 64                   # no `arguments`
+const A_LOOP = 128
+const A_SWITCH = 256
+const A_STATIC = 512                 # a class's static block
+const A_ANYPRIV = 1024               # (code for eval: what is around it isn't known)
+
+const D_VAR = 0
+const D_LEX = 1
+const D_PARAM = 2
+const D_CATCH = 3
+const D_FUN = 4                      # a function in a block of sloppy code: may be there twice
+const D_CATCHES = 5                  # a catch's pattern
+
+struct Names:
+    fun: bool
+    at: {str: int}
+
+struct Spot:                         # a place to go back to
+    i, t, v, a, b, pe: int
+    nl, esc: bool
+
+struct Check:
+    src: str                         # three zero bytes follow it
+    n: int
+    words: [str]
+    tab: [int]
+    i, t, v, a, b: int               # the token: from a to b; i: where the next is looked for
+    pe: int                          # where the one before ended
+    nl, esc: bool
+    said: str
+    sa, sb: int                      # (Q_BAD: where)
+    msg: str
+    at, till: int
+    strict, module: bool
+    fun: int
+    octal, octal_end: int            # what strict code may not have, -1: none
+    octal_said: str
+    pb, pbe, bb, bbe, xb, xbe: int   # not a pattern to assign to; not one to declare; not an expression
+    pb_said, xb_said: str
+    par: int                         # where the parameters before an arrow start
+    par_async: bool
+    lone, lone_end: int              # the last expression statement
+    awaited: int                     # where the last plain `await` ended
+    hidden: int                      # and the last .#name
+    logic: int                       # and the last a && b or a || b
+    scopes: [Names]
+    labels: [str]
+    looped: [bool]
+    privs: [{str: int}]
+    used: [str]
+    used_at: [int]
+    outs: {str: int}                 # exported names
+    want: [str]                      # those that must be declared
+    want_at: [int]
+    dup, dup_end: int                # a parameter that is there twice
+    simple: bool                     # parameters without defaults, rest or patterns
+    listing: bool                    # an export's declaration is read: its names go to
+    fresh: [str]
+    depth: int
+    given_up: bool
+
+fn ck_table(words: [str]) [int]:
+    tab: [int] = []
+    for i in 0..1024:
+        tab.push(0)
+    for i, w in words:
+        h = 5381
+        for j in 0..len(w):
+            h = ((h * 33) ^ w.byte(j)) & 0xFFFFFFF
+        k = (h ^ (h >> 11)) & 1023
+        while tab[k] != 0:
+            k = (k + 1) & 1023
+        tab[k] = i + 1
+    return tab
+
+fn ck_err(c: mut Check, msg: str, a: int, b: int):
+    if c.msg == "":
+        c.msg = msg
+        c.at = a
+        c.till = b
+    c.t = Q_END
+    c.i = c.n
+    c.a = c.n
+    c.b = c.n
+    c.nl = false
+
+fn ck_word(c: Check, a: int, b: int) str:
+    s = c.src[a..b]
+    return cook(c.src, a, b) if s.contains("\\") else s
+
+fn ck_unexpected(c: mut Check):
+    a = c.a + 0
+    b = c.b + 0
+    kind_ = c.t + 0
+    match kind_:
+        Q_END:
+            ck_err(&c, "Unexpected end of input", a, b)
+        Q_NUM:
+            ck_err(&c, "Unexpected number", a, b)
+        Q_STR:
+            ck_err(&c, "Unexpected string", a, b)
+        Q_TPL:
+            ck_err(&c, "Unexpected template string", a, b)
+        Q_BAD:
+            s = c.said + ""
+            x = c.sa + 0
+            y = c.sb + 0
+            ck_err(&c, s, x, y)
+        Q_NAME:
+            v = c.v
+            s = ck_word(c, a, b)
+            if v > 0 and v <= K_WITH:
+                ck_err(&c, "Keyword must not contain escaped characters" if c.esc else "Unexpected reserved word" if v == 12 else f"Unexpected token '{s}'", a, b)
+            elif v == K_AWAIT and (c.module or c.fun & (A_ASYNC | A_STATIC) != 0):
+                ck_err(&c, "Unexpected reserved word", a, b)
+            elif c.strict and (v == K_LET or v == K_STATIC or v == K_YIELD or v >= W_IMPLEMENTS and v <= W_PUBLIC):
+                ck_err(&c, "Unexpected strict mode reserved word", a, b)
+            else:
+                ck_err(&c, f"Unexpected identifier '{s}'", a, b)
+        Q_PRIV:
+            s = c.src[a..b]
+            ck_err(&c, f"Unexpected identifier '{s}'", a, b)
+        _:
+            s = c.src[a..b]
+            ck_err(&c, f"Unexpected token '{s}'", a, b)
+
+# ------------------------------------------------ tokens
+
+fn ck_bad(c: mut Check, said: str, a: int, b: int):
+    c.t = Q_BAD
+    c.said = said
+    c.sa = a
+    c.sb = b
+
+fn ck_hex(b: int) int:
+    if b >= 48 and b <= 57:
+        return b - 48
+    x = b | 32
+    return x - 87 if x >= 97 and x <= 102 else -1
+
+# After a backslash at i: returns where the escape ends, or -1 with c.said, sa, sb. `tpl`: 0 a string's, 1 a template's.
+fn ck_escape(c: mut Check, i0: int, tpl: bool) int:
+    i = i0 + 1
+    d = c.src.byte(i)
+    if d == 120:
+        if ck_hex(c.src.byte(i + 1)) < 0 or ck_hex(c.src.byte(i + 2)) < 0:
+            ck_bad(&c, "Invalid hexadecimal escape sequence", i0, i + (1 if ck_hex(c.src.byte(i + 1)) < 0 else 2) + 1)
+            return -1
+        return i + 3
+    if d == 117:
+        if c.src.byte(i + 1) == 123:
+            x = 0
+            j = i + 2
+            while ck_hex(c.src.byte(j)) >= 0 and x <= 0x10FFFF:
+                x = x * 16 + ck_hex(c.src.byte(j))
+                j += 1
+            if x > 0x10FFFF:
+                ck_bad(&c, "Undefined Unicode code-point", i0, j)
+                return -1
+            if c.src.byte(j) != 125 or j == i + 2:
+                ck_bad(&c, "Invalid Unicode escape sequence", i0, j)
+                return -1
+            return j + 1
+        for j in 1..5:
+            if ck_hex(c.src.byte(i + j)) < 0:
+                ck_bad(&c, "Invalid Unicode escape sequence", i0, i + j)
+                return -1
+        return i + 5
+    if d >= 48 and d <= 57 and not (d == 48 and (c.src.byte(i + 1) < 48 or c.src.byte(i + 1) > 57)):
+        if tpl:
+            ck_bad(&c, "Octal escape sequences are not allowed in template strings." if d < 56 else "\\8 and \\9 are not allowed in template strings.", i0, i + 1)
+            return -1
+        c.octal = i0
+        c.octal_end = i + 1
+        c.octal_said = "Octal escape sequences are not allowed in strict mode." if d < 56 else "\\8 and \\9 are not allowed in strict mode."
+    if d == 13 and c.src.byte(i + 1) == 10:
+        return i + 2
+    if d >= 0xC2:
+        return i + (2 if d < 0xE0 else 3 if d < 0xF0 else 4)
+    return i + 1
+
+fn ck_digits(c: mut Check, i0: int, base: int) int:         # digits with separators; -1: wrong, and said
+    i = i0
+    last = 0
+    while true:
+        d = c.src.byte(i)
+        if d == 95:
+            if last == 95:
+                ck_bad(&c, "Only one underscore is allowed as numeric separator", i, i + 1)
+                return -1
+        elif ck_hex(d) < 0 or ck_hex(d) >= base:
+            break
+        last = d
+        i += 1
+    if last == 95:
+        ck_bad(&c, "Numeric separators are not allowed at the end of numeric literals", i, i + 1)
+        return -1
+    return i
+
+fn ck_number(c: mut Check):
+    i = c.a + 0
+    c.t = Q_NUM
+    d = c.src.byte(i)
+    e = c.src.byte(i + 1) | 32
+    big = true
+    if d == 48 and (e == 120 or e == 111 or e == 98) and c.src.byte(i + 1) != 0:
+        j = ck_digits(&c, i + 2, 16 if e == 120 else 8 if e == 111 else 2)
+        if j < 0:
+            return
+        if j == i + 2:
+            ck_bad(&c, "Invalid or unexpected token", i, j)
+            return
+        i = j
+    else:
+        old = d == 48 and (e >= 48 and e <= 57)
+        if d == 48 and e == 127:                         # (95 | 32)
+            ck_bad(&c, "Numeric separator can not be used after leading 0.", i + 1, i + 2)
+            return
+        eight = false
+        if d != 46:
+            j = i
+            if old:
+                while c.src.byte(j) >= 48 and c.src.byte(j) <= 57:
+                    if c.src.byte(j) >= 56:
+                        eight = true
+                    j += 1
+                c.octal = i
+                c.octal_end = j
+                c.octal_said = "Decimals with leading zeros are not allowed in strict mode." if eight else "Octal literals are not allowed in strict mode."
+                big = false
+            else:
+                j = ck_digits(&c, i, 10)
+                if j < 0:
+                    return
+            i = j
+        if c.src.byte(i) == 46 and (not old or eight):
+            big = false
+            i += 1
+            if c.src.byte(i) == 95:
+                ck_bad(&c, "Invalid or unexpected token", c.a + 0, i)
+                return
+            j = ck_digits(&c, i, 10)
+            if j < 0:
+                return
+            i = j
+        if c.src.byte(i) | 32 == 101 and (not old or eight):
+            big = false
+            i += 1
+            if c.src.byte(i) == 43 or c.src.byte(i) == 45:
+                i += 1
+            j = -1
+            if c.src.byte(i) >= 48 and c.src.byte(i) <= 57:
+                j = ck_digits(&c, i, 10)
+                if j < 0:
+                    return
+            if j < 0:
+                ck_bad(&c, "Invalid or unexpected token", c.a + 0, i)
+                return
+            i = j
+    if c.src.byte(i) == 110 and big:
+        i += 1
+    x = IDS.byte(c.src.byte(i))
+    if x != 48 and c.src.byte(i) < 128:
+        ck_bad(&c, "Invalid or unexpected token", c.a + 0, i)
+        return
+    c.i = i
+    c.b = i
+
+# Moves to the next token.
+fn ck_next(c: mut Check):
+    c.pe = c.b + 0
+    i = c.i + 0
+    nl = false
+    while true:
+        x = c.src.byte(i)
+        if x == 32 or x == 9 or x == 13 or x == 11 or x == 12:
+            i += 1
+        elif x == 10:
+            nl = true
+            i += 1
+        elif x == 47 and c.src.byte(i + 1) == 47:
+            while i < c.n and c.src.byte(i) != 10:
+                i += 1
+        elif x == 47 and c.src.byte(i + 1) == 42:
+            at = i
+            i += 2
+            while i < c.n and not (c.src.byte(i) == 42 and c.src.byte(i + 1) == 47):
+                if c.src.byte(i) == 10:
+                    nl = true
+                i += 1
+            if i >= c.n:
+                c.a = at
+                c.b = c.n
+                c.i = c.n
+                c.nl = nl
+                e = c.n + 0
+                ck_bad(&c, "Invalid or unexpected token", at, e)
+                return
+            i += 2
+        elif x == 60 and not c.module and c.src.byte(i + 1) == 33 and c.src.byte(i + 2) == 45 and c.src.byte(i + 3) == 45:
+            while i < c.n and c.src.byte(i) != 10:
+                i += 1
+        elif x == 45 and not c.module and (nl or c.b == 0) and c.src.byte(i + 1) == 45 and c.src.byte(i + 2) == 62:
+            while i < c.n and c.src.byte(i) != 10:
+                i += 1
+        elif x >= 0xC2 and space_at(c.src, i) > 0:
+            if x == 0xE2 and (c.src.byte(i + 2) | 1) == 0xA9:
+                nl = true
+            i += space_at(c.src, i)
+        else:
+            break
+    c.nl = nl
+    c.a = i
+    c.esc = false
+    if i >= c.n:
+        c.t = Q_END
+        c.a = c.n
+        c.b = c.n
+        c.i = c.n
+        return
+    x = c.src.byte(i)
+    cls = IDS.byte(x)
+    if cls == 50 or x == 35:
+        h = 5381
+        plain = true
+        a = i
+        if x == 35:
+            i += 1
+            if IDS.byte(c.src.byte(i)) != 50:
+                c.b = i
+                c.i = i
+                ck_bad(&c, "Invalid or unexpected token", a, i)
+                return
+        while true:
+            y = c.src.byte(i)
+            if IDS.byte(y) == 48:
+                break
+            if y == 92:
+                plain = false
+                c.esc = true
+                if c.src.byte(i + 1) != 117:
+                    c.i = i
+                    ck_bad(&c, "Invalid Unicode escape sequence", i, i + 1)
+                    return
+                j = ck_escape(&c, i, false)
+                if j < 0:
+                    c.i = i
+                    return
+                s = cook(c.src, i, j)
+                if s.byte(0) < 128 and IDS.byte(s.byte(0)) == 48 or s.byte(0) == 92:
+                    c.i = i
+                    ck_bad(&c, "Invalid or unexpected token", i, j)
+                    return
+                i = j
+            elif y >= 128:
+                if space_at(c.src, i) > 0:
+                    break
+                if y == 0xC2 and c.src.byte(i + 1) != 0xAA and c.src.byte(i + 1) != 0xB5 and c.src.byte(i + 1) != 0xBA and (c.src.byte(i + 1) != 0xB7 or i == a) or y == 0xE2 and c.src.byte(i + 1) == 0x80 and c.src.byte(i + 2) != 0x8C and c.src.byte(i + 2) != 0x8D or y == 0xC3 and (c.src.byte(i + 1) == 0x97 or c.src.byte(i + 1) == 0xB7) or y == 0xF0 and c.src.byte(i + 1) == 0x9F:
+                    if i == a:                   # (quotes and signs that text got from elsewhere)
+                        c.i = i
+                        c.b = i + 1
+                        ck_bad(&c, "Invalid or unexpected token", a, i + 1)
+                        return
+                    break
+                plain = false
+                i += 2 if y < 0xE0 else 3 if y < 0xF0 else 4
+            else:
+                h = ((h * 33) ^ y) & 0xFFFFFFF
+                i += 1
+        c.b = i
+        c.i = i
+        c.v = 0
+        if x == 35:
+            c.t = Q_PRIV
+            return
+        c.t = Q_NAME
+        if not plain:
+            if c.esc:
+                s = cook(c.src, a, i)
+                words = c.words
+                for j, w in words:
+                    if w == s:
+                        c.v = j + 1
+            return
+        if i - a <= 11 and i - a > 1:
+            k = (h ^ (h >> 11)) & 1023
+            while c.tab[k] != 0:
+                w = c.words[c.tab[k] - 1]
+                if len(w) == i - a:
+                    j = 0
+                    while j < i - a and w.byte(j) == c.src.byte(a + j):
+                        j += 1
+                    if j == i - a:
+                        c.v = c.tab[k] + 0
+                        return
+                k = (k + 1) & 1023
+        return
+    if cls == 49 or x == 46 and IDS.byte(c.src.byte(i + 1)) == 49:
+        c.b = i + 1
+        c.i = i + 1
+        ck_number(&c)
+        return
+    if x == 34 or x == 39:
+        a = i
+        i += 1
+        c.t = Q_STR
+        while c.src.byte(i) != x:
+            y = c.src.byte(i)
+            if y == 10 or y == 13 or i >= c.n:
+                c.b = i
+                c.i = i
+                ck_bad(&c, "Invalid or unexpected token", a, i)
+                return
+            if y == 92:
+                j = ck_escape(&c, i, false)
+                if j < 0:
+                    c.b = i
+                    c.i = i
+                    return
+                i = j
+            else:
+                i += 1
+        c.b = i + 1
+        c.i = i + 1
+        return
+    if x == 96:
+        c.t = Q_TPL
+        c.b = i + 1
+        c.i = i + 1
+        return
+    y = c.src.byte(i + 1)
+    z = c.src.byte(i + 2)
+    k = 1
+    match x:
+        40 | 41 | 123 | 125 | 91 | 93 | 59 | 44 | 58 | 126:
+            k = 1
+        46:
+            k = 3 if y == 46 and z == 46 else 1
+        63:
+            k = 1
+            if y == 46 and not (z >= 48 and z <= 57):
+                k = 2
+            elif y == 63:
+                k = 3 if z == 61 else 2
+        60:
+            k = (3 if z == 61 else 2) if y == 60 else 2 if y == 61 else 1
+        62:
+            k = 2 if y == 61 else 1
+            if y == 62:
+                k = 2
+                if z == 62:
+                    k = 4 if c.src.byte(i + 3) == 61 else 3
+                elif z == 61:
+                    k = 3
+        61:
+            k = (3 if z == 61 else 2) if y == 61 else 2 if y == 62 else 1
+        33:
+            k = (3 if z == 61 else 2) if y == 61 else 1
+        43 | 45:
+            k = 2 if y == x or y == 61 else 1
+        42 | 38 | 124:
+            k = (3 if z == 61 else 2) if y == x else 2 if y == 61 else 1
+        47 | 37 | 94:
+            k = 2 if y == 61 else 1
+        _:
+            c.b = i + 1
+            c.i = i + 1
+            ck_bad(&c, "Invalid or unexpected token", i, i + 1)
+            return
+    v = 0
+    for j in 0..k:
+        v = v << 8 | c.src.byte(i + j)
+    c.t = Q_OP
+    c.v = v
+    c.b = i + k
+    c.i = i + k
+
+fn ck_is(c: Check, v: int) bool:
+    return c.t == Q_OP and c.v == v
+
+fn ck_isw(c: Check, v: int) bool:                # this very word, plainly written
+    return c.t == Q_NAME and c.v == v and not c.esc
+
+fn ck_take(c: mut Check, v: int) bool:
+    if c.t == Q_OP and c.v == v:
+        ck_next(&c)
+        return true
+    return false
+
+fn ck_want(c: mut Check, v: int):
+    if c.t == Q_OP and c.v == v:
+        ck_next(&c)
+    else:
+        ck_unexpected(&c)
+
+fn ck_spot(c: Check) Spot:
+    return Spot(c.i, c.t, c.v, c.a, c.b, c.pe, c.nl, c.esc)
+
+fn ck_back(c: mut Check, s: Spot):
+    if c.msg != "":
+        return
+    c.i = s.i
+    c.t = s.t
+    c.v = s.v
+    c.a = s.a
+    c.b = s.b
+    c.pe = s.pe
+    c.nl = s.nl
+    c.esc = s.esc
+
+fn ck_semi(c: mut Check):
+    if c.t == Q_OP and c.v == 59:
+        ck_next(&c)
+        return
+    if c.nl or c.t == Q_END or c.t == Q_OP and c.v == 125:
+        return
+    if c.awaited == c.pe and c.fun & A_ASYNC == 0 and not c.module:
+        e = c.pe + 0
+        ck_err(&c, "await is only valid in async functions and the top level bodies of modules", e - 5, e)
+        return
+    ck_unexpected(&c)
+
+# ------------------------------------------------ names
+
+fn ck_taken(c: mut Check, name: str, a: int, b: int):
+    ck_err(&c, f"Identifier '{name}' has already been declared", a, b)
+
+fn ck_declare(c: mut Check, name: str, kind: int, a: int, b: int):
+    k = len(c.scopes) - 1
+    if c.listing and k == 0:
+        c.fresh.push(name)
+    if kind == D_VAR:
+        while k >= 0:
+            old = c.scopes[k].at.get(name, -1)
+            if old == D_LEX or old == D_CATCHES or old == D_FUN:
+                ck_taken(&c, name, a, b)
+                return
+            if old < 0:
+                c.scopes[k].at[name] = D_VAR
+            if c.scopes[k].fun:
+                return
+            k -= 1
+        return
+    old = c.scopes[k].at.get(name, -1)
+    if kind == D_PARAM:
+        if old >= 0 and c.dup < 0:
+            c.dup = a
+            c.dup_end = b
+    elif old >= 0 and not (kind == D_FUN and old == D_FUN):
+        ck_taken(&c, name, a, b)
+        return
+    c.scopes[k].at[name] = kind
+
+# Is the word at hand a name one may use here?
+fn ck_named(c: Check) bool:
+    v = c.v
+    if c.t != Q_NAME:
+        return false
+    if v == 0 or v > W_PUBLIC:
+        return true
+    if v <= K_WITH:
+        return false
+    if v == K_AWAIT:
+        return not c.module and c.fun & (A_ASYNC | A_STATIC) == 0
+    if v == K_YIELD:
+        return not c.strict and c.fun & A_GEN == 0
+    return not (c.strict and (v == K_LET or v == K_STATIC or v >= W_IMPLEMENTS))
+
+fn ck_bind(c: mut Check, kind: int):             # a name or a pattern that declares
+    if c.depth > 1500:
+        ck_give_up(&c)
+        return
+    c.depth += 1
+    if c.t == Q_NAME:
+        a = c.a + 0
+        b = c.b + 0
+        if not ck_named(c):
+            ck_unexpected(&c)
+        elif c.strict and (c.v == W_EVAL or c.v == W_ARGUMENTS):
+            ck_err(&c, "Unexpected eval or arguments in strict mode", a, b)
+        elif c.v == K_LET and kind == D_LEX:
+            ck_err(&c, "let is disallowed as a lexically bound name", a, b)
+        else:
+            s = ck_word(c, a, b)
+            ck_declare(&c, s, kind, a, b)
+            if c.msg == "":
+                ck_next(&c)
+    elif ck_is(c, 91):
+        c.simple = false
+        ck_next(&c)
+        while c.t != Q_END and not ck_is(c, 93):
+            if ck_take(&c, 44):
+                continue
+            rest = ck_take(&c, P_DOTS)
+            ck_bind(&c, D_CATCHES if kind == D_CATCH else kind)
+            if rest:
+                if ck_is(c, 44):
+                    a = c.a + 0
+                    ck_err(&c, "Rest element must be last element", a, a + 1)
+                break
+            ck_default(&c)
+            if not ck_is(c, 93):
+                ck_want(&c, 44)
+        ck_want(&c, 93)
+    elif ck_is(c, 123):
+        c.simple = false
+        ck_next(&c)
+        while c.t != Q_END and not ck_is(c, 125):
+            inner = D_CATCHES if kind == D_CATCH else kind
+            if ck_take(&c, P_DOTS):
+                if c.t != Q_NAME:
+                    ck_unexpected(&c)
+                ck_bind(&c, inner)
+                if ck_is(c, 44):
+                    a = c.a + 0
+                    ck_err(&c, "Rest element must be last element", a, a + 1)
+                break
+            at = ck_spot(c)
+            plain = c.t == Q_NAME
+            ck_key(&c, false)
+            if ck_take(&c, 58):
+                ck_bind(&c, inner)
+            elif plain and (ck_is(c, 44) or ck_is(c, 125) or ck_is(c, 61)):
+                ck_back(&c, at)
+                ck_bind(&c, inner)
+            else:
+                ck_unexpected(&c)
+            ck_default(&c)
+            if not ck_is(c, 125):
+                ck_want(&c, 44)
+        ck_want(&c, 125)
+    else:
+        ck_unexpected(&c)
+    c.depth -= 1
+
+fn ck_default(c: mut Check):
+    if ck_is(c, 61):
+        c.simple = false
+        ck_next(&c)
+        ck_one(&c, true)
+
+fn ck_give_up(c: mut Check):                     # (nested deeper than anybody writes)
+    c.given_up = true
+    ck_err(&c, "too deep", 0, 0)
+
+# ------------------------------------------------ expressions
+
+fn ck_mark(c: mut Check, k: int, a: int):        # an element of what may turn out to be a pattern
+    b = c.pe + 0
+    kind = k & 15
+    par = k & E_PAREN != 0
+    if kind == E_NAME and not par or kind == E_PAT and not par or kind == E_ASSIGN and not par:
+        return
+    if c.bb < 0:
+        c.bb = a
+        c.bbe = b
+    if (kind == E_NAME or kind == E_MEMBER) or c.pb >= 0:
+        return
+    c.pb = a
+    c.pbe = b
+    c.pb_said = "Unexpected eval or arguments in strict mode" if kind == E_STRICT else "Invalid destructuring assignment target"
+
+struct Marks:
+    pb, pbe, bb, bbe, xb, xbe: int
+    pb_said, xb_said: str
+
+fn ck_marks(c: Check) Marks:
+    return Marks(c.pb, c.pbe, c.bb, c.bbe, c.xb, c.xbe, c.pb_said, c.xb_said)
+
+fn ck_unmark(c: mut Check):
+    c.pb = -1
+    c.bb = -1
+    c.xb = -1
+
+fn ck_merge(c: mut Check, m: Marks):             # what was wrong before counts first
+    if m.pb >= 0:
+        c.pb = m.pb
+        c.pbe = m.pbe
+        c.pb_said = m.pb_said
+    if m.bb >= 0:
+        c.bb = m.bb
+        c.bbe = m.bbe
+    if m.xb >= 0:
+        c.xb = m.xb
+        c.xbe = m.xbe
+        c.xb_said = m.xb_said
+
+fn ck_real(c: mut Check):                        # it is an expression, not a pattern
+    if c.xb >= 0 and c.msg == "":
+        s = c.xb_said + ""
+        a = c.xb + 0
+        b = c.xbe + 0
+        ck_err(&c, s, a, b)
+
+fn ck_one(c: mut Check, ins: bool) int:          # an assignment expression, for its own sake
+    m = ck_marks(c)
+    ck_unmark(&c)
+    k = ck_assign(&c, ins)
+    ck_real(&c)
+    ck_unmark(&c)
+    ck_merge(&c, m)
+    return k
+
+fn ck_list(c: mut Check, ins: bool) int:         # with commas
+    m = ck_marks(c)
+    ck_unmark(&c)
+    k = ck_assign(&c, ins)
+    while ck_is(c, 44):
+        ck_real(&c)
+        ck_next(&c)
+        ck_assign(&c, ins)
+        k = E_OTHER
+    ck_real(&c)
+    ck_unmark(&c)
+    ck_merge(&c, m)
+    return k
+
+fn ck_assigns(c: Check) bool:                    # `=`, `+=` and so on
+    v = c.v
+    if c.t != Q_OP or v & 255 != 61:
+        return false
+    return v != 0x3D3D and v != 0x3D3D3D and v != 0x213D and v != 0x213D3D and v != 0x3C3D and v != 0x3E3D
+
+# Can it be assigned to? Says so otherwise.
+fn ck_target(c: mut Check, k: int, a: int, said: str):
+    kind = k & 15
+    if kind == E_NAME or kind == E_MEMBER or kind == E_CALLED:
+        return
+    b = c.pe + 0
+    ck_err(&c, "Unexpected eval or arguments in strict mode" if kind == E_STRICT else said, a, b)
+
+fn ck_assign(c: mut Check, ins: bool) int:
+    if c.depth > 1500:
+        ck_give_up(&c)
+        return E_OTHER
+    if c.t == Q_NAME and c.v == K_YIELD and c.fun & A_GEN != 0:
+        ck_next(&c)
+        if c.t == Q_END or c.nl or c.t == Q_OP and (c.v == 41 or c.v == 93 or c.v == 125 or c.v == 44 or c.v == 58 or c.v == 59) or ck_isw(c, K_IN):
+            return E_OTHER
+        ck_take(&c, 42)
+        ck_one(&c, ins)
+        return E_OTHER
+    c.depth += 1
+    m = ck_marks(c)
+    ck_unmark(&c)
+    a = c.a + 0
+    k = ck_cond(&c, ins)
+    if c.t == Q_OP:
+        if c.v == P_ARROW:
+            par = c.par + 0
+            if k & 15 == E_NAME and k & E_PAREN == 0 or k & 15 == E_ARROWED:
+                if c.nl:
+                    ck_unexpected(&c)
+                elif c.bb >= 0:
+                    x = c.bb + 0
+                    y = c.bbe + 0
+                    ck_err(&c, "Invalid destructuring assignment target", x, y)
+                else:
+                    asy = k & 15 == E_ARROWED and c.par_async
+                    ck_unmark(&c)
+                    ck_arrow(&c, par if k & 15 == E_ARROWED else a, asy, ins)
+                k = E_OTHER
+            elif c.strict and k == E_STRICT:
+                b = c.pe + 0
+                ck_err(&c, "Unexpected eval or arguments in strict mode", a, b)
+            else:
+                b = c.pe + 0
+                ck_err(&c, "Malformed arrow function parameter list", a, b)
+            ck_unmark(&c)
+        elif ck_assigns(c):
+            if k == E_PAT and c.v == 61:
+                if c.pb >= 0:
+                    s = c.pb_said + ""
+                    x = c.pb + 0
+                    y = c.pbe + 0
+                    ck_err(&c, s, x, y)
+                c.xb = -1
+            else:
+                ck_real(&c)
+                ck_target(&c, k, a, "Invalid left-hand side in assignment")
+                if k != E_NAME and c.bb < 0:
+                    c.bb = a
+                    c.bbe = c.pe
+            plain = c.v == 61
+            ck_next(&c)
+            ck_one(&c, ins)
+            k = E_ASSIGN if plain else E_OTHER
+    ck_merge(&c, m)
+    c.depth -= 1
+    return k
+
+fn ck_cond(c: mut Check, ins: bool) int:
+    k = ck_binary(&c, 4, ins)
+    if ck_is(c, P_QQ):
+        if c.logic == c.pe:
+            ck_unexpected(&c)
+        while ck_take(&c, P_QQ):
+            ck_binary(&c, 6, ins)
+        k = E_OTHER
+    if ck_is(c, 63):
+        ck_next(&c)
+        ck_one(&c, true)
+        ck_want(&c, 58)
+        ck_one(&c, ins)
+        return E_OTHER
+    return k
+
+fn ck_rank(c: Check, ins: bool) int:             # how tightly the operator at hand binds; 0: there is none
+    if c.t == Q_NAME:
+        return 10 if (c.v == K_IN and ins or c.v == K_INSTANCEOF) and not c.esc else 0
+    if c.t != Q_OP:
+        return 0
+    kind_ = c.v + 0
+    match kind_:
+        P_OR:
+            return 4
+        P_AND:
+            return 5
+        124:
+            return 6
+        94:
+            return 7
+        38:
+            return 8
+        0x3D3D | 0x3D3D3D | 0x213D | 0x213D3D:
+            return 9
+        60 | 62 | 0x3C3D | 0x3E3D:
+            return 10
+        0x3C3C | 0x3E3E | 0x3E3E3E:
+            return 11
+        43 | 45:
+            return 12
+        42 | 47 | 37:
+            return 13
+        P_POW:
+            return 14
+        _:
+            return 0
+    return 0
+
+fn ck_binary(c: mut Check, low: int, ins: bool) int:
+    k = E_OTHER
+    if c.t == Q_PRIV and low <= 10 and ins:
+        ck_private(&c)
+        if not ck_isw(c, K_IN):
+            ck_unexpected(&c)
+    else:
+        k = ck_unary(&c)
+    while true:
+        r = ck_rank(c, ins)
+        if r == 0 or r < low:
+            return k
+        ck_next(&c)
+        ck_binary(&c, 14 if r == 14 else r + 1, ins)
+        k = E_OTHER
+        if r <= 5:
+            c.logic = c.pe
+    return k
+
+fn ck_unary(c: mut Check) int:
+    a = c.a + 0
+    v = c.v
+    word = c.t == Q_NAME and not c.esc
+    if word and (v == K_TYPEOF or v == K_VOID or v == K_DELETE) or c.t == Q_OP and (v == 33 or v == 126 or v == 43 or v == 45):
+        c.depth += 1
+        if c.depth > 1500:
+            ck_give_up(&c)
+        ck_next(&c)
+        k = ck_unary(&c)
+        b = c.pe + 0
+        if word and v == K_DELETE and c.strict and (k == E_NAME or k == E_STRICT):
+            ck_err(&c, "Delete of an unqualified identifier in strict mode.", a, b)
+        if word and v == K_DELETE and k == E_MEMBER and c.hidden == b:
+            ck_err(&c, "Private fields can not be deleted", b - 1, b)
+        if ck_is(c, P_POW):
+            ck_err(&c, "Unary operator used immediately before exponentiation expression. Parenthesis must be used to disambiguate operator precedence", a, b)
+        c.depth -= 1
+        return E_OTHER
+    if c.t == Q_OP and (v == P_INC or v == P_DEC):
+        ck_next(&c)
+        x = c.a + 0
+        k = ck_unary(&c)
+        ck_target(&c, k, x, "Invalid left-hand side expression in prefix operation")
+        return E_OTHER
+    if c.t == Q_NAME and v == K_AWAIT and (c.fun & A_ASYNC != 0 or c.module and c.fun & (A_FN | A_FIELD | A_STATIC) == 0):
+        ck_next(&c)
+        ck_unary(&c)
+        if ck_is(c, P_POW):
+            b = c.pe + 0
+            ck_err(&c, "Unary operator used immediately before exponentiation expression. Parenthesis must be used to disambiguate operator precedence", a, b)
+        return E_OTHER
+    k = ck_reach(&c)
+    if c.t == Q_OP and (c.v == P_INC or c.v == P_DEC) and not c.nl:
+        ck_target(&c, k, a, "Invalid left-hand side expression in postfix operation")
+        ck_next(&c)
+        return E_OTHER
+    return k
+
+fn ck_private(c: mut Check):                     # a use of #name
+    a = c.a + 0
+    b = c.b + 0
+    if c.fun & A_ANYPRIV == 0:
+        s = ck_word(c, a, b)
+        if len(c.privs) == 0:
+            x = a - 1 if a > 0 and c.src.byte(a - 1) == 46 else a
+            ck_err(&c, f"Private field '{s}' must be declared in an enclosing class", x, x + 1)
+            return
+        c.used.push(s)
+        c.used_at.push(a)
+    c.hidden = b
+    ck_next(&c)
+
+fn ck_args(c: mut Check, cover: bool):           # from the "("
+    ck_next(&c)
+    last = c.a + 0
+    while c.t != Q_END and not ck_is(c, 41):
+        last = c.a
+        rest = ck_is(c, P_DOTS)
+        if rest:
+            ck_next(&c)
+        if cover:
+            a = c.a + 0
+            k = ck_assign(&c, true)
+            ck_mark(&c, k, a)
+        else:
+            ck_one(&c, true)
+        if not ck_is(c, 44):
+            break
+        ck_next(&c)
+        if c.t == Q_END:
+            ck_unexpected(&c)
+    if ck_is(c, 41):
+        ck_next(&c)
+    elif c.t == Q_BAD or c.t == Q_END and c.src.byte(c.pe - 1) == 40:
+        ck_unexpected(&c)
+    else:
+        b = c.pe + 0
+        ck_err(&c, "missing ) after argument list", last, b)
+
+# a.b, a[b], a(b), a`b`; `calls`: false for what stands after `new`.
+fn ck_after(c: mut Check, k0: int, a: int, calls: bool) int:
+    k = k0
+    chain = false
+    while true:
+        if c.t == Q_TPL:
+            if chain:
+                x = c.a + 0
+                y = c.b + 0
+                ck_err(&c, "Invalid tagged template on optional chain", x, y)
+                return E_OTHER
+            ck_template(&c, true)
+            k = E_OTHER
+            continue
+        if c.t != Q_OP:
+            break
+        kind_ = c.v + 0
+        match kind_:
+            46:
+                ck_next(&c)
+                if c.t == Q_NAME:
+                    ck_next(&c)
+                elif c.t == Q_PRIV:
+                    ck_private(&c)
+                else:
+                    ck_unexpected(&c)
+                k = E_MEMBER
+            91:
+                ck_next(&c)
+                ck_list(&c, true)
+                ck_want(&c, 93)
+                k = E_MEMBER
+            40:
+                if not calls:
+                    break
+                if k == E_NAME and c.pe - a == 5 and not c.nl and c.src[a..a + 5] == "async":
+                    par = c.a + 0
+                    m = ck_marks(c)
+                    ck_unmark(&c)
+                    ck_args(&c, true)
+                    if ck_is(c, P_ARROW) and not c.nl:
+                        c.par = par
+                        c.par_async = true
+                        c.xb = -1
+                        return E_ARROWED
+                    ck_real(&c)
+                    ck_unmark(&c)
+                    ck_merge(&c, m)
+                else:
+                    ck_args(&c, false)
+                k = E_CALLED
+            P_QDOT:
+                if not calls:
+                    x = c.a + 0
+                    ck_err(&c, "Invalid optional chain from new expression", x, x + 2)
+                    return E_OTHER
+                chain = true
+                ck_next(&c)
+                if c.t == Q_NAME:
+                    ck_next(&c)
+                elif c.t == Q_PRIV:
+                    ck_private(&c)
+                elif c.t == Q_TPL or ck_is(c, 91) or ck_is(c, 40):
+                    k = E_OTHER
+                else:
+                    ck_unexpected(&c)
+            _:
+                break
+    return E_OTHER if chain else k
+
+fn ck_reach(c: mut Check) int:
+    a = c.a + 0
+    k = ck_primary(&c)
+    if k & 15 == E_ARROWED:
+        return k
+    b = c.pe + 0
+    r = ck_after(&c, k, a, true)
+    if c.pe != b and (k & 15 == E_PAT):          # (`{ ... }.x`: that was no pattern)
+        ck_real(&c)
+        ck_unmark(&c)
+    return r
+
+fn ck_new(c: mut Check) int:                     # after `new`
+    a = c.pe - 3
+    if ck_is(c, 46):
+        ck_next(&c)
+        if not ck_isw(c, W_TARGET):
+            ck_unexpected(&c)
+            return E_OTHER
+        ck_next(&c)
+        if c.fun & A_NEWT == 0:
+            b = c.pe + 0
+            ck_err(&c, "new.target expression is not allowed here", a, b)
+        return E_OTHER
+    if ck_isw(c, K_IMPORT):
+        s = ck_spot(c)
+        ck_next(&c)
+        if ck_is(c, 40):
+            ck_err(&c, "Cannot use new with import", s.a, s.b)
+            return E_OTHER
+        ck_back(&c, s)
+    x = c.a + 0
+    if c.depth > 1500:
+        ck_give_up(&c)
+        return E_OTHER
+    c.depth += 1
+    k = ck_primary(&c)
+    ck_after(&c, k, x, false)
+    c.depth -= 1
+    if ck_is(c, 40):
+        ck_args(&c, false)
+    return E_OTHER
+
+fn ck_primary(c: mut Check) int:
+    a = c.a + 0
+    b = c.b + 0
+    if c.t == Q_NAME:
+        v = c.v
+        if v == 0 or v > K_WITH or c.esc:
+            if v == K_ASYNC and not c.esc:
+                ck_next(&c)
+                if ck_isw(c, K_FUNCTION) and not c.nl:
+                    ck_next(&c)
+                    ck_function(&c, true, 0)
+                    return E_OTHER
+                if c.t == Q_NAME and not c.nl and ck_named(c):
+                    c.par = c.a
+                    c.par_async = true
+                    ck_next(&c)
+                    if not ck_is(c, P_ARROW):
+                        ck_unexpected(&c)
+                    return E_ARROWED
+                return E_NAME
+            if not ck_named(c):
+                ck_unexpected(&c)
+                return E_OTHER
+            if v == W_ARGUMENTS and c.fun & A_FIELD != 0:
+                ck_err(&c, "'arguments' is not allowed in class field initializer or static initialization block", a, b)
+            ck_next(&c)
+            if v == K_AWAIT:
+                c.awaited = b
+            return E_STRICT if c.strict and (v == W_EVAL or v == W_ARGUMENTS) else E_NAME
+        match v:
+            K_THIS | K_NULL | K_TRUE | K_FALSE:
+                ck_next(&c)
+            K_FUNCTION:
+                ck_next(&c)
+                ck_function(&c, false, 0)
+            K_CLASS:
+                ck_next(&c)
+                ck_class(&c, false)
+            K_NEW:
+                ck_next(&c)
+                return ck_new(&c)
+            K_SUPER:
+                ck_next(&c)
+                if not (ck_is(c, 40) and c.fun & A_SUPERC != 0 or (ck_is(c, 46) or ck_is(c, 91)) and c.fun & A_SUPERP != 0):
+                    ck_err(&c, "'super' keyword unexpected here", a, b)
+            K_IMPORT:
+                ck_next(&c)
+                if ck_is(c, 46):
+                    ck_next(&c)
+                    if not ck_isw(c, W_META):
+                        ck_unexpected(&c)
+                        return E_OTHER
+                    ck_next(&c)
+                    if not c.module:
+                        e = c.pe + 0
+                        ck_err(&c, "Cannot use 'import.meta' outside a module", a, e)
+                    return E_OTHER
+                if not ck_is(c, 40):
+                    ck_unexpected(&c)
+                    return E_OTHER
+                x = c.a + 0
+                ck_next(&c)
+                if ck_is(c, 41):
+                    ck_err(&c, "import() requires a specifier", x, x + 1)
+                ck_one(&c, true)
+                if ck_take(&c, 44) and not ck_is(c, 41):
+                    ck_one(&c, true)
+                    ck_take(&c, 44)
+                ck_want(&c, 41)
+            _:
+                ck_unexpected(&c)
+        return E_OTHER
+    if c.t == Q_NUM or c.t == Q_STR:
+        ck_next(&c)
+        return E_OTHER
+    if c.t == Q_TPL:
+        ck_template(&c, false)
+        return E_OTHER
+    if c.t == Q_OP:
+        kind_ = c.v + 0
+        match kind_:
+            40:
+                return ck_paren(&c)
+            91:
+                ck_array(&c)
+                return E_PAT
+            123:
+                ck_object(&c)
+                return E_PAT
+            47 | 0x2F3D:
+                ck_regex(&c)
+                return E_OTHER
+            _:
+                ck_unexpected(&c)
+        return E_OTHER
+    if c.t == Q_PRIV and len(c.privs) == 0 and c.fun & A_ANYPRIV == 0:
+        ck_private(&c)
+        return E_OTHER
+    ck_unexpected(&c)
+    return E_OTHER
+
+fn ck_template(c: mut Check, tagged: bool):      # from the backtick
+    start = c.a + 0
+    i = start + 1
+    pieces = 0
+    while true:
+        while c.src.byte(i) != 96 and not (c.src.byte(i) == 36 and c.src.byte(i + 1) == 123):
+            if i >= c.n:
+                e = c.n + 0
+                if pieces == 0:
+                    ck_err(&c, "Unexpected end of input", e, e)
+                else:
+                    ck_err(&c, "Unterminated template literal", start, e)
+                return
+            if c.src.byte(i) == 92:
+                j = ck_escape(&c, i, true)
+                if j < 0 and not tagged:
+                    ck_unexpected(&c)
+                    return
+                i = j if j >= 0 else i + 2
+            else:
+                i += 1
+        c.t = Q_TPL
+        if c.src.byte(i) == 96:
+            c.i = i + 1
+            c.b = i + 1
+            ck_next(&c)
+            return
+        pieces += 1
+        c.i = i + 2
+        c.b = i + 2
+        ck_next(&c)
+        a = c.a + 0
+        ck_list(&c, true)
+        if c.msg != "":
+            return
+        if not ck_is(c, 125):
+            if c.t == Q_BAD:
+                ck_unexpected(&c)
+            else:
+                b = c.pe + 0
+                ck_err(&c, "Missing } in template expression", a, b)
+            return
+        i = c.a + 1
+
+fn ck_regex(c: mut Check):
+    a = c.a + 0
+    i = a + 1
+    set = false
+    while set or c.src.byte(i) != 47:
+        d = c.src.byte(i)
+        if d == 92:
+            i += 1
+            d = c.src.byte(i)
+        elif d == 91:
+            set = true
+        elif d == 93:
+            set = false
+        if d == 10 or d == 13 or i >= c.n:
+            ck_err(&c, "Invalid regular expression: missing /", a, i)
+            return
+        i += 1
+    e = i
+    i += 1
+    f = 0
+    while IDS.byte(c.src.byte(i)) != 48:
+        k = "gimsuydv".find(c.src[i..i + 1])
+        if k < 0 or f & (1 << k) != 0:
+            while IDS.byte(c.src.byte(i)) != 48:
+                i += 1
+            ck_err(&c, "Invalid regular expression flags", a, i)
+            return
+        f |= 1 << k
+        i += 1
+    if f & 144 == 144:
+        ck_err(&c, "Invalid regular expression flags", a, i)
+        return
+    if f & 128 != 0:
+        f |= RF_U
+    units: [int] = []
+    j = a + 1
+    while j < e:
+        x = c.src.byte(j)
+        if x < 128:
+            units.push(x)
+            j += 1
+        elif x < 0xE0:
+            units.push((x & 31) << 6 | c.src.byte(j + 1) & 63)
+            j += 2
+        elif x < 0xF0:
+            units.push((x & 15) << 12 | (c.src.byte(j + 1) & 63) << 6 | c.src.byte(j + 2) & 63)
+            j += 3
+        else:
+            y = ((x & 7) << 18 | (c.src.byte(j + 1) & 63) << 12 | (c.src.byte(j + 2) & 63) << 6 | c.src.byte(j + 3) & 63) - 0x10000
+            units.push(0xD800 + (y >> 10))
+            units.push(0xDC00 + (y & 1023))
+            j += 4
+    prog, names, bad = rx_parse(units, f)
+    if bad != "" and not (f & 128 != 0 and bad.contains("property name")):     # (sets of texts, \p{RGI_Emoji}: regex.tn has none)
+        s = c.src[a..i]
+        ck_err(&c, f"Invalid regular expression: {s}: {bad}", a, i)
+        return
+    c.i = i
+    c.b = i
+    ck_next(&c)
+
+fn ck_paren(c: mut Check) int:
+    par = c.a + 0
+    ck_next(&c)
+    if ck_is(c, 41):
+        a = c.a + 0
+        ck_next(&c)
+        if not ck_is(c, P_ARROW):
+            ck_err(&c, "Unexpected token ')'", a, a + 1)
+        c.par = par
+        c.par_async = false
+        return E_ARROWED
+    m = ck_marks(c)
+    ck_unmark(&c)
+    k = E_OTHER
+    count = 0
+    only = -1                                    # what is allowed only before an arrow
+    only_end = 0
+    while true:
+        a = c.a + 0
+        rest = ck_is(c, P_DOTS)
+        if rest:
+            only = a
+            only_end = a + 3
+            ck_next(&c)
+            a = c.a + 0
+        k = ck_assign(&c, true)
+        ck_mark(&c, k, a)
+        count += 1
+        if not ck_is(c, 44):
+            break
+        if rest:
+            b = c.pe + 0
+            ck_err(&c, "Rest parameter must be last formal parameter", a, b)
+        ck_next(&c)
+        if ck_is(c, 41):
+            if only < 0:
+                only = c.a
+                only_end = c.b
+            break
+    ck_want(&c, 41)
+    if ck_is(c, P_ARROW):
+        c.par = par
+        c.par_async = false
+        if c.bb < 0:
+            c.xb = -1
+        return E_ARROWED
+    if only >= 0:
+        s = c.src[only..only_end]
+        ck_err(&c, f"Unexpected token '{s}'", only, only_end)
+    ck_real(&c)
+    ck_unmark(&c)
+    ck_merge(&c, m)
+    return k | E_PAREN if count == 1 else E_OTHER
+
+fn ck_array(c: mut Check):
+    ck_next(&c)
+    while c.t != Q_END and not ck_is(c, 93):
+        if ck_take(&c, 44):
+            continue
+        dots = c.a + 0
+        rest = ck_take(&c, P_DOTS)
+        a = c.a + 0
+        k = ck_assign(&c, true)
+        ck_mark(&c, k, a)
+        if rest and (ck_is(c, 44) or k == E_ASSIGN) and c.pb < 0:
+            c.pb = dots if k != E_ASSIGN else a
+            c.pbe = c.pe
+            c.pb_said = "Rest element must be last element" if k != E_ASSIGN else "Invalid destructuring assignment target"
+            if c.bb < 0:
+                c.bb = a
+                c.bbe = c.pe
+        if not ck_is(c, 93):
+            ck_want(&c, 44)
+    ck_want(&c, 93)
+
+# A property's name; true: it is computed.
+fn ck_key(c: mut Check, in_class: bool) bool:
+    if c.t == Q_NAME or c.t == Q_STR or c.t == Q_NUM or c.t == Q_PRIV and in_class:
+        ck_next(&c)
+        return false
+    if ck_is(c, 91):
+        ck_next(&c)
+        ck_one(&c, true)
+        ck_want(&c, 93)
+        return true
+    ck_unexpected(&c)
+    return false
+
+fn ck_ends_name(c: Check) bool:                  # after `get`, `static` and so on: then that is itself the name
+    if c.t == Q_END:
+        return true
+    return c.t == Q_OP and (c.v == 40 or c.v == 44 or c.v == 125 or c.v == 61 or c.v == 58 or c.v == 59)
+
+fn ck_object(c: mut Check):
+    ck_next(&c)
+    protos = 0
+    while c.t != Q_END and not ck_is(c, 125):
+        if ck_is(c, P_DOTS):
+            ck_next(&c)
+            a = c.a + 0
+            k = ck_assign(&c, true)
+            ck_mark(&c, k, a)
+            if (k & 15 == E_PAT or k & 15 == E_ASSIGN or ck_is(c, 44)) and c.pb < 0:
+                c.pb = a
+                c.pbe = c.pe
+                c.pb_said = "`...` must be followed by an assignable reference in assignment contexts" if not ck_is(c, 44) else "Rest element must be last element"
+                if c.bb < 0:
+                    c.bb = a
+                    c.bbe = c.pe
+        else:
+            at = ck_spot(c)
+            flags = 0
+            what = 0                             # 1: get, 2: set, 3: another method
+            named = false                        # the word already taken was the name
+            if ck_isw(c, K_ASYNC) or ck_isw(c, K_GET) or ck_isw(c, K_SET):
+                w = c.v
+                ck_next(&c)
+                if ck_ends_name(c) or w == K_ASYNC and c.nl:
+                    named = true
+                else:
+                    what = 3 if w == K_ASYNC else 1 if w == K_GET else 2
+                    flags = A_ASYNC if w == K_ASYNC else 0
+            if not named and what != 1 and what != 2 and ck_is(c, 42):
+                ck_next(&c)
+                flags |= A_GEN
+                what = 3
+            key = ck_spot(c)
+            computed = false
+            if not named:
+                computed = ck_key(&c, false)
+            else:
+                key = at
+            if what > 0 or ck_is(c, 40):
+                if not ck_is(c, 40):
+                    ck_unexpected(&c)
+                ck_method(&c, flags | A_FN | A_NEWT | A_SUPERP, what)
+                ck_mark(&c, E_OTHER, at.a)
+            elif ck_is(c, 58):
+                if not computed and (key.t == Q_NAME or key.t == Q_STR) and key.b - key.a >= 9 and c.src[key.a..key.b].contains("__proto__") and key.b - key.a <= 11:
+                    protos += 1
+                    if protos == 2 and c.xb < 0:
+                        c.xb = key.a
+                        c.xbe = key.b
+                        c.xb_said = "Duplicate __proto__ fields are not allowed in object literals"
+                ck_next(&c)
+                a = c.a + 0
+                k = ck_assign(&c, true)
+                ck_mark(&c, k, a)
+            else:
+                here = ck_spot(c)
+                ck_back(&c, key)
+                good = c.msg == "" and ck_named(c)
+                strict_ = c.strict and (key.v == W_EVAL or key.v == W_ARGUMENTS)
+                if key.v == K_AWAIT and good:
+                    c.awaited = key.b
+                ck_back(&c, here)
+                ends = ck_is(c, 44) or ck_is(c, 125) or ck_is(c, 61)
+                if not good or not ends:
+                    if ends and not computed:
+                        ck_back(&c, key)
+                    ck_unexpected(&c)
+                elif strict_:
+                    ck_mark(&c, E_STRICT, key.a)
+                if ck_is(c, 61):
+                    first = c.xb < 0
+                    ck_next(&c)
+                    ck_one(&c, true)
+                    if first:
+                        c.xb = key.a
+                        c.xbe = c.pe
+                        c.xb_said = "Invalid shorthand property initializer"
+        if not ck_is(c, 125):
+            ck_want(&c, 44)
+    ck_want(&c, 125)
+
+# ------------------------------------------------ functions and classes
+
+struct Around:
+    strict, simple: bool
+    fun, dup, dup_end, octal: int
+    labels: [str]
+    looped: [bool]
+
+fn ck_enter(c: mut Check, fun: int) Around:
+    r = Around(c.strict, c.simple, c.fun, c.dup, c.dup_end, c.octal, c.labels, c.looped)
+    c.fun = fun | c.fun & A_ANYPRIV
+    c.labels = []
+    c.looped = []
+    c.dup = -1
+    c.simple = true
+    c.octal = -1
+    c.scopes.push(Names(true, {}))
+    return r
+
+fn ck_leave(c: mut Check, r: Around):
+    if c.strict and c.octal >= 0 and c.msg == "":
+        s = c.octal_said + ""
+        a = c.octal + 0
+        b = c.octal_end + 0
+        ck_err(&c, s, a, b)
+    c.scopes.pop()
+    if r.octal >= 0 or c.strict:
+        c.octal = r.octal
+    c.strict = r.strict
+    c.simple = r.simple
+    c.fun = r.fun
+    c.dup = r.dup
+    c.dup_end = r.dup_end
+    c.labels = r.labels
+    c.looped = r.looped
+
+fn ck_params(c: mut Check) int:                  # after the "("; how many, -1: the last takes the rest
+    count = 0
+    while c.t != Q_END and not ck_is(c, 41):
+        if ck_is(c, P_DOTS):
+            c.simple = false
+            a = c.a + 0
+            ck_next(&c)
+            ck_bind(&c, D_PARAM)
+            if ck_is(c, 61):
+                x = c.a + 0
+                ck_err(&c, "Rest parameter may not have a default initializer", x, x + 1)
+            elif ck_is(c, 44):
+                b = c.pe + 0
+                ck_err(&c, "Rest parameter must be last formal parameter", a, b)
+            count = -1
+            break
+        if ck_isw(c, K_YIELD) and c.fun & A_GEN != 0:
+            ck_unexpected(&c)
+        ck_bind(&c, D_PARAM)
+        if ck_is(c, 61) and c.fun & A_GEN != 0:
+            s = ck_spot(c)
+            ck_next(&c)
+            if ck_isw(c, K_YIELD):
+                x = c.a + 0
+                y = c.b + 0
+                ck_err(&c, "Yield expression not allowed in formal parameter", x, y)
+            ck_back(&c, s)
+        ck_default(&c)
+        count += 1
+        if not ck_is(c, 41):
+            ck_want(&c, 44)
+    ck_want(&c, 41)
+    return count
+
+fn ck_twice(c: mut Check, always: bool):         # the parameters, once it's known whether the code is strict
+    if c.dup >= 0 and (always or c.strict or not c.simple) and c.msg == "":
+        a = c.dup + 0
+        b = c.dup_end + 0
+        ck_err(&c, "Duplicate parameter name not allowed in this context", a, b)
+
+fn ck_body(c: mut Check, always: bool):          # from the "{"
+    ck_want(&c, 123)
+    ck_directives(&c, true)
+    ck_twice(&c, always)
+    while c.t != Q_END and not ck_is(c, 125):
+        ck_statement(&c, 0)
+
+# "use strict" and what else stands there as text.
+fn ck_directives(c: mut Check, in_fn: bool):
+    while c.t == Q_STR and c.msg == "":
+        a = c.a + 0
+        b = c.b + 0
+        ck_statement(&c, 0)
+        if c.lone != a or c.lone_end != b:
+            return
+        if b - a == 12 and c.src[a + 1..b - 1] == "use strict":
+            if in_fn and not c.simple:
+                ck_err(&c, "Illegal 'use strict' directive in function with non-simple parameter list", a, b)
+                return
+            c.strict = true
+
+fn ck_method(c: mut Check, fun: int, what: int):
+    r = ck_enter(&c, fun)
+    a = c.a + 0
+    ck_want(&c, 40)
+    count = ck_params(&c)
+    b = c.pe + 0
+    if c.msg == "":
+        if what == 1 and count != 0:
+            ck_err(&c, "Getter must not have any formal parameters.", a, b)
+        elif what == 2 and count != 1:
+            ck_err(&c, "Setter must have exactly one formal parameter." if count >= 0 else "Setter function argument must not be a rest parameter", a, b)
+    ck_body(&c, true)
+    ck_leave(&c, r)
+    ck_want(&c, 125)
+
+# After `function`. how: 0 an expression; else a declaration's kind + 1, and `default` without a name: -1.
+fn ck_function(c: mut Check, asy: bool, how: int):
+    gen = ck_take(&c, 42)
+    fun = A_FN | A_NEWT | (A_ASYNC if asy else 0) | (A_GEN if gen else 0)
+    if how > 0:
+        if ck_is(c, 40):
+            a = c.a + 0
+            ck_err(&c, "Function statements require a function name", a, a + 1)
+        ck_bind(&c, how - 1)
+    elif c.t == Q_NAME:
+        was = c.fun
+        c.fun = (c.fun & (0 - 1 - A_ASYNC - A_GEN - A_STATIC)) | (fun & (A_ASYNC | A_GEN))
+        if not ck_named(c):
+            ck_unexpected(&c)
+        elif c.strict and (c.v == W_EVAL or c.v == W_ARGUMENTS):
+            a = c.a + 0
+            b = c.b + 0
+            ck_err(&c, "Unexpected eval or arguments in strict mode", a, b)
+        c.fun = was
+        ck_next(&c)
+    r = ck_enter(&c, fun)
+    ck_want(&c, 40)
+    ck_params(&c)
+    ck_body(&c, false)
+    ck_leave(&c, r)
+    ck_want(&c, 125)
+
+fn ck_arrow(c: mut Check, from_: int, asy: bool, ins: bool):
+    c.i = from_
+    c.b = from_
+    keep = c.fun & (A_NEWT | A_SUPERP | A_SUPERC | A_FIELD)
+    ck_next(&c)
+    r = ck_enter(&c, A_FN | keep | (A_ASYNC if asy else 0))
+    if ck_take(&c, 40):
+        ck_params(&c)
+    else:
+        ck_bind(&c, D_PARAM)
+    ck_want(&c, P_ARROW)
+    if ck_is(c, 123):
+        ck_body(&c, true)
+        ck_leave(&c, r)
+        ck_want(&c, 125)
+        return
+    ck_twice(&c, true)
+    ck_one(&c, ins)
+    ck_leave(&c, r)
+
+fn ck_class(c: mut Check, decl: bool):           # after `class`
+    was = c.strict
+    c.strict = true
+    if c.t == Q_NAME and not ck_isw(c, K_EXTENDS):
+        if decl:
+            ck_bind(&c, D_LEX)
+        elif not ck_named(c):
+            ck_unexpected(&c)
+        elif c.v == W_EVAL or c.v == W_ARGUMENTS:
+            a = c.a + 0
+            b = c.b + 0
+            ck_err(&c, "Unexpected eval or arguments in strict mode", a, b)
+        else:
+            ck_next(&c)
+    elif decl:
+        ck_unexpected(&c)
+    derived = false
+    if ck_isw(c, K_EXTENDS):
+        ck_next(&c)
+        ck_reach(&c)
+        derived = true
+    ck_want(&c, 123)
+    c.privs.push({})
+    first = len(c.used)
+    ctors = 0
+    while c.t != Q_END and not ck_is(c, 125):
+        if ck_take(&c, 59):
+            continue
+        at = ck_spot(c)
+        fixed = false
+        named = false
+        if ck_isw(c, K_STATIC):
+            ck_next(&c)
+            if ck_ends_name(c):
+                named = true
+            else:
+                fixed = true
+                if ck_is(c, 123):
+                    r = ck_enter(&c, A_STATIC | A_SUPERP | A_NEWT | A_FIELD)
+                    ck_next(&c)
+                    while c.t != Q_END and not ck_is(c, 125):
+                        ck_statement(&c, 0)
+                    ck_leave(&c, r)
+                    ck_want(&c, 125)
+                    continue
+        key = at if named else ck_spot(c)
+        flags = 0
+        what = 0
+        if not named and (ck_isw(c, K_ASYNC) or ck_isw(c, K_GET) or ck_isw(c, K_SET)):
+            w = c.v
+            ck_next(&c)
+            if ck_ends_name(c) or w == K_ASYNC and c.nl:
+                named = true
+            else:
+                what = 3 if w == K_ASYNC else 1 if w == K_GET else 2
+                flags = A_ASYNC if w == K_ASYNC else 0
+        if not named and what != 1 and what != 2 and ck_is(c, 42):
+            ck_next(&c)
+            flags |= A_GEN
+            what = 3
+        computed = false
+        if not named:
+            key = ck_spot(c)
+            computed = ck_key(&c, true)
+        ctor = false
+        s = ""
+        if not computed and c.msg == "":
+            s = c.src[key.a + 1..key.b - 1] if key.t == Q_STR else ck_word(c, key.a, key.b)
+            method = ck_is(c, 40)
+            if key.t == Q_PRIV:
+                if s == "#constructor":
+                    ck_err(&c, "Classes may not have a private field named '#constructor'", key.a, key.b)
+                now = (what if what == 1 or what == 2 else 3) | (4 if fixed else 0)
+                k = len(c.privs) - 1
+                old = c.privs[k].get(s, 0)
+                if old != 0 and not (old | now == (3 | now & 4) and old != now and old & 3 != 3 and now & 3 != 3):
+                    ck_taken(&c, s, key.a, key.b)
+                c.privs[k][s] = old | now
+            elif s == "constructor" and not fixed:
+                if not method:
+                    ck_err(&c, "Classes may not have a field named 'constructor'", key.a, key.b)
+                elif what != 0:
+                    ck_err(&c, "Class constructor may not be an accessor" if what < 3 else "Class constructor may not be an async method" if flags & A_ASYNC != 0 else "Class constructor may not be a generator", key.a, key.b)
+                else:
+                    ctors += 1
+                    ctor = true
+                    if ctors == 2:
+                        ck_err(&c, "A class may only have one constructor", key.a, key.b)
+            elif s == "prototype" and fixed:
+                ck_err(&c, "Classes may not have a static property named 'prototype'", key.a, key.b)
+        if what != 0 or ck_is(c, 40):
+            if not ck_is(c, 40):
+                ck_unexpected(&c)
+            ck_method(&c, flags | A_FN | A_NEWT | A_SUPERP | (A_SUPERC if ctor and derived else 0), what)
+            continue
+        if ck_is(c, 61):
+            r = ck_enter(&c, A_FIELD | A_SUPERP | A_NEWT)
+            ck_next(&c)
+            ck_one(&c, true)
+            ck_leave(&c, r)
+        if ck_is(c, 59):
+            ck_next(&c)
+        elif not (c.nl or ck_is(c, 125)):
+            ck_unexpected(&c)
+    mine = c.privs.pop()
+    if c.msg == "":
+        names = c.used[first..]
+        spots = c.used_at[first..]
+        c.used = c.used[0..first]
+        c.used_at = c.used_at[0..first]
+        for i, s in names:
+            if mine.get(s, 0) == 0:
+                if len(c.privs) == 0 and c.fun & A_ANYPRIV == 0:
+                    x = spots[i] - 1 if c.src.byte(spots[i] - 1) == 46 else spots[i]
+                    ck_err(&c, f"Private field '{s}' must be declared in an enclosing class", x, x + 1)
+                    break
+                c.used.push(s)
+                c.used_at.push(spots[i])
+    c.strict = was
+    ck_want(&c, 125)
+
+# ------------------------------------------------ statements
+
+fn ck_is_let(c: mut Check) bool:                 # does `let` declare here?
+    if not ck_isw(c, K_LET):
+        return false
+    s = ck_spot(c)
+    ck_next(&c)
+    r = c.t == Q_NAME and (c.v == 0 or c.v > K_WITH) or ck_is(c, 91) or ck_is(c, 123)
+    ck_back(&c, s)
+    return r
+
+# What follows var, let or const. in_for: nothing has to be given a value if `in` or `of` comes. Returns how many, | 256:
+# the first got one, | 512: the first is a pattern.
+fn ck_vars(c: mut Check, kind: int, fixed: bool, in_for: bool) int:
+    count = 0
+    r = 0
+    while true:
+        a = c.a + 0
+        pat = c.t == Q_OP
+        ck_bind(&c, kind)
+        b = c.pe + 0
+        if ck_is(c, 61):
+            ck_next(&c)
+            ck_one(&c, not in_for)
+            if count == 0:
+                r |= 256
+        elif not (in_for and (ck_isw(c, K_IN) or ck_isw(c, K_OF))) and c.msg == "" and (fixed or pat):
+            if not pat and c.t == Q_BAD:
+                ck_unexpected(&c)
+            x = c.a + 0
+            y = c.b + 0
+            ck_err(&c, "Missing initializer in destructuring declaration" if pat else "Missing initializer in const declaration", a if pat else x, b if pat else y)
+        if pat and count == 0:
+            r |= 512
+        count += 1
+        if not ck_take(&c, 44):
+            return r | count
+    return r
+
+fn ck_block(c: mut Check):                       # from the "{", in a scope of its own
+    ck_want(&c, 123)
+    c.scopes.push(Names(false, {}))
+    while c.t != Q_END and not ck_is(c, 125):
+        ck_statement(&c, 0)
+    c.scopes.pop()
+    ck_want(&c, 125)
+
+fn ck_loop(c: mut Check):                        # a loop's body
+    was = c.fun
+    c.fun |= A_LOOP
+    ck_statement(&c, 1)
+    c.fun = was
+
+fn ck_fun_kind(c: Check) int:                    # how a function declared here is known, + 1
+    k = len(c.scopes) - 1
+    if c.scopes[k].fun:
+        return (D_LEX if c.module and k == 0 else D_VAR) + 1
+    return (D_LEX if c.strict else D_FUN) + 1
+
+# where: 0 among others; 1 a loop's or a label's; 2 an `if`'s.
+fn ck_statement(c: mut Check, where: int):
+    if c.depth > 1500:
+        ck_give_up(&c)
+        return
+    c.depth += 1
+    ck_state(&c, where)
+    c.depth -= 1
+
+fn ck_state(c: mut Check, where: int):
+    a = c.a + 0
+    b = c.b + 0
+    if c.t == Q_OP:
+        if c.v == 123:
+            ck_block(&c)
+            return
+        if c.v == 59:
+            ck_next(&c)
+            return
+    if c.t == Q_NAME and not c.esc:
+        kind_ = c.v + 0
+        match kind_:
+            K_VAR:
+                ck_next(&c)
+                ck_vars(&c, D_VAR, false, false)
+                ck_semi(&c)
+                return
+            K_CONST:
+                if where != 0:
+                    ck_unexpected(&c)
+                ck_next(&c)
+                ck_vars(&c, D_LEX, true, false)
+                ck_semi(&c)
+                return
+            K_LET:
+                if ck_is_let(&c):
+                    if where != 0:
+                        ck_err(&c, "Lexical declaration cannot appear in a single-statement context", a, b)
+                    ck_next(&c)
+                    ck_vars(&c, D_LEX, false, false)
+                    ck_semi(&c)
+                    return
+            K_FUNCTION:
+                if where == 1 or where == 2 and c.strict:
+                    ck_err(&c, "In strict mode code, functions can only be declared at top level or inside a block." if c.strict else "In non-strict mode code, functions can only be declared at top level, inside a block, or as the body of an if statement.", a, b)
+                ck_next(&c)
+                if where == 2:
+                    c.scopes.push(Names(false, {}))
+                k = ck_fun_kind(c)
+                if ck_is(c, 42) and k == D_FUN + 1:
+                    k = D_LEX + 1
+                ck_function(&c, false, k)
+                if where == 2:
+                    c.scopes.pop()
+                return
+            K_CLASS:
+                if where != 0:
+                    ck_unexpected(&c)
+                ck_next(&c)
+                ck_class(&c, true)
+                return
+            K_ASYNC:
+                s = ck_spot(c)
+                ck_next(&c)
+                if ck_isw(c, K_FUNCTION) and not c.nl:
+                    if where != 0:
+                        ck_err(&c, "Async functions can only be declared at the top level or inside a block.", a, b)
+                    ck_next(&c)
+                    k = ck_fun_kind(c)
+                    ck_function(&c, true, D_LEX + 1 if k == D_FUN + 1 else k)
+                    return
+                ck_back(&c, s)
+            K_IF:
+                ck_next(&c)
+                ck_want(&c, 40)
+                ck_list(&c, true)
+                ck_want(&c, 41)
+                ck_statement(&c, 2)
+                if ck_isw(c, K_ELSE):
+                    ck_next(&c)
+                    ck_statement(&c, 2)
+                return
+            K_FOR:
+                ck_for(&c)
+                return
+            K_WHILE:
+                ck_next(&c)
+                ck_want(&c, 40)
+                ck_list(&c, true)
+                ck_want(&c, 41)
+                ck_loop(&c)
+                return
+            K_DO:
+                ck_next(&c)
+                ck_loop(&c)
+                if not ck_isw(c, K_WHILE):
+                    ck_unexpected(&c)
+                ck_next(&c)
+                ck_want(&c, 40)
+                ck_list(&c, true)
+                ck_want(&c, 41)
+                ck_take(&c, 59)
+                return
+            K_BREAK | K_CONTINUE:
+                ck_jump(&c)
+                return
+            K_RETURN:
+                if c.fun & A_FN == 0:
+                    ck_err(&c, "Illegal return statement", a, b)
+                ck_next(&c)
+                if not (c.nl or c.t == Q_END or ck_is(c, 59) or ck_is(c, 125)):
+                    ck_list(&c, true)
+                ck_semi(&c)
+                return
+            K_THROW:
+                ck_next(&c)
+                if c.nl:
+                    ck_err(&c, "Illegal newline after throw", a, b)
+                ck_list(&c, true)
+                ck_semi(&c)
+                return
+            K_TRY:
+                ck_next(&c)
+                ck_block(&c)
+                if not ck_isw(c, K_CATCH) and not ck_isw(c, K_FINALLY):
+                    x = c.a + 0
+                    y = c.b + 0
+                    ck_err(&c, "Missing catch or finally after try", x, y)
+                if ck_isw(c, K_CATCH):
+                    ck_next(&c)
+                    c.scopes.push(Names(false, {}))
+                    if ck_take(&c, 40):
+                        ck_bind(&c, D_CATCH)
+                        ck_want(&c, 41)
+                    ck_want(&c, 123)
+                    while c.t != Q_END and not ck_is(c, 125):
+                        ck_statement(&c, 0)
+                    c.scopes.pop()
+                    ck_want(&c, 125)
+                if ck_isw(c, K_FINALLY):
+                    ck_next(&c)
+                    ck_block(&c)
+                return
+            K_SWITCH:
+                ck_switch(&c)
+                return
+            K_WITH:
+                if c.strict:
+                    ck_err(&c, "Strict mode code may not include a with statement", a, b)
+                ck_next(&c)
+                ck_want(&c, 40)
+                ck_list(&c, true)
+                ck_want(&c, 41)
+                ck_statement(&c, 1)
+                return
+            K_DEBUGGER:
+                ck_next(&c)
+                ck_semi(&c)
+                return
+            K_IMPORT:
+                s = ck_spot(c)
+                ck_next(&c)
+                if not ck_is(c, 40) and not ck_is(c, 46):
+                    if not c.module:
+                        ck_err(&c, "Cannot use import statement outside a module", a, b)
+                    elif where != 0 or len(c.scopes) > 1:
+                        ck_back(&c, s)
+                        ck_unexpected(&c)
+                    ck_import(&c)
+                    return
+                ck_back(&c, s)
+            K_EXPORT:
+                if not c.module or where != 0 or len(c.scopes) > 1:
+                    ck_unexpected(&c)
+                ck_next(&c)
+                ck_export(&c)
+                return
+            _:
+                a = c.a + 0
+    word = c.t == Q_NAME
+    k = ck_list(&c, true)
+    if word and k == E_NAME and c.pe == b and ck_is(c, 58):
+        s = ck_word(c, a, b)
+        if s in c.labels:
+            ck_err(&c, f"Label '{s}' has already been declared", a, b)
+        ck_next(&c)
+        t = c.v if c.t == Q_NAME else 0
+        c.labels.push(s)
+        c.looped.push(t == K_FOR or t == K_WHILE or t == K_DO)
+        ck_statement(&c, 2 if where != 1 and t == K_FUNCTION else 0 if t == 0 or t > K_WITH and t != K_LET else 1)
+        if len(c.labels) > 0:
+            c.labels.pop()
+            c.looped.pop()
+        return
+    c.lone = a
+    c.lone_end = c.pe
+    ck_semi(&c)
+
+fn ck_jump(c: mut Check):
+    a = c.a + 0
+    b = c.b + 0
+    go = c.v == K_CONTINUE
+    ck_next(&c)
+    if c.t == Q_NAME and not c.nl and ck_named(c):
+        x = c.a + 0
+        y = c.b + 0
+        s = ck_word(c, x, y)
+        k = -1
+        for j, l in c.labels:
+            if l == s:
+                k = j
+        if k < 0:
+            ck_err(&c, f"Undefined label '{s}'", x, y)
+        elif go and not c.looped[k]:
+            ck_err(&c, f"Illegal continue statement: '{s}' does not denote an iteration statement", x, y)
+        ck_next(&c)
+    elif go and c.fun & A_LOOP == 0:
+        ck_err(&c, "Illegal continue statement: no surrounding iteration statement", a, b)
+    elif not go and c.fun & (A_LOOP | A_SWITCH) == 0:
+        ck_err(&c, "Illegal break statement", a, b)
+    ck_semi(&c)
+
+fn ck_switch(c: mut Check):
+    ck_next(&c)
+    ck_want(&c, 40)
+    ck_list(&c, true)
+    ck_want(&c, 41)
+    ck_want(&c, 123)
+    was = c.fun
+    c.fun |= A_SWITCH
+    c.scopes.push(Names(false, {}))
+    default_ = false
+    while c.t != Q_END and not ck_is(c, 125):
+        if ck_isw(c, K_CASE):
+            ck_next(&c)
+            ck_list(&c, true)
+        elif ck_isw(c, K_DEFAULT):
+            if default_:
+                a = c.a + 0
+                b = c.b + 0
+                ck_err(&c, "More than one default clause in switch statement", a, b)
+            default_ = true
+            ck_next(&c)
+        else:
+            ck_unexpected(&c)
+        ck_want(&c, 58)
+        while c.t != Q_END and not ck_is(c, 125) and not ck_isw(c, K_CASE) and not ck_isw(c, K_DEFAULT):
+            ck_statement(&c, 0)
+    c.scopes.pop()
+    c.fun = was
+    ck_want(&c, 125)
+
+fn ck_for(c: mut Check):
+    ck_next(&c)
+    waits = false
+    if c.t == Q_NAME and c.v == K_AWAIT:
+        if c.fun & A_ASYNC == 0 and not (c.module and c.fun & A_FN == 0):
+            x = c.a + 0
+            ck_err(&c, "Unexpected reserved word", x, x + 5)
+        waits = true
+        ck_next(&c)
+    ck_want(&c, 40)
+    c.scopes.push(Names(false, {}))
+    ready = false                                # the first of three parts is read
+    each = 0                                     # 1: in, 2: of
+    if ck_is(c, 59) and not waits:
+        ready = true
+    else:
+        a = c.a + 0
+        let_ = ck_is_let(&c)
+        if let_ or ck_isw(c, K_VAR) or ck_isw(c, K_CONST):
+            fixed = ck_isw(c, K_CONST)
+            var_ = ck_isw(c, K_VAR)
+            ck_next(&c)
+            a = c.a + 0
+            r = ck_vars(&c, D_VAR if var_ else D_LEX, fixed, true)
+            each = 1 if ck_isw(c, K_IN) else 2 if ck_isw(c, K_OF) else 0
+            if each != 0:
+                kind = "for-in" if each == 1 else "for-await-of" if waits else "for-of"
+                b = c.pe + 0
+                if r & 255 != 1:
+                    ck_err(&c, f"Invalid left-hand side in {kind} loop: Must have a single binding.", a, b)
+                elif r & 256 != 0 and (each == 2 or not var_ or c.strict or r & 512 != 0):
+                    ck_err(&c, f"{kind} loop variable declaration may not have an initializer.", a, b)
+        else:
+            m = ck_marks(c)
+            ck_unmark(&c)
+            k = ck_assign(&c, false)
+            each = 1 if ck_isw(c, K_IN) else 2 if ck_isw(c, K_OF) else 0
+            if each != 0:
+                if k == E_PAT:
+                    if c.pb >= 0:
+                        s = c.pb_said + ""
+                        x = c.pb + 0
+                        y = c.pbe + 0
+                        ck_err(&c, s, x, y)
+                else:
+                    ck_real(&c)
+                    ck_target(&c, k, a, "Invalid left-hand side in for-loop" if each == 2 or waits else "Invalid left-hand side in for-in loop")
+            else:
+                ck_real(&c)
+                while ck_take(&c, 44):
+                    ck_one(&c, false)
+            ck_unmark(&c)
+            ck_merge(&c, m)
+        if waits and each != 2:
+            ck_unexpected(&c)
+        if each != 0:
+            ck_next(&c)
+            if each == 1:
+                ck_list(&c, true)
+            else:
+                ck_one(&c, true)
+        else:
+            ready = true
+    if ready:
+        ck_want(&c, 59)
+        if not ck_is(c, 59):
+            ck_list(&c, true)
+        ck_want(&c, 59)
+        if not ck_is(c, 41):
+            ck_list(&c, true)
+    ck_want(&c, 41)
+    ck_loop(&c)
+    c.scopes.pop()
+
+# ------------------------------------------------ modules
+
+fn ck_from(c: mut Check):                        # from 'x' with { ... }
+    if not ck_isw(c, W_FROM):
+        ck_unexpected(&c)
+        return
+    ck_next(&c)
+    ck_source(&c)
+
+fn ck_source(c: mut Check):
+    if c.t != Q_STR:
+        ck_unexpected(&c)
+        return
+    ck_next(&c)
+    if ck_isw(c, K_WITH):
+        ck_next(&c)
+        ck_want(&c, 123)
+        while c.t != Q_END and not ck_is(c, 125):
+            ck_key(&c, false)
+            ck_want(&c, 58)
+            if c.t != Q_STR:
+                ck_unexpected(&c)
+            ck_next(&c)
+            if not ck_is(c, 125):
+                ck_want(&c, 44)
+        ck_want(&c, 125)
+    ck_semi(&c)
+
+fn ck_import(c: mut Check):                      # after `import`
+    if c.t == Q_STR:
+        ck_source(&c)
+        return
+    if c.t == Q_NAME:
+        ck_bind(&c, D_LEX)
+        if not ck_take(&c, 44):
+            ck_from(&c)
+            return
+    if ck_take(&c, 42):
+        if not ck_isw(c, W_AS):
+            ck_unexpected(&c)
+        ck_next(&c)
+        ck_bind(&c, D_LEX)
+    else:
+        ck_want(&c, 123)
+        while c.t != Q_END and not ck_is(c, 125):
+            at = ck_spot(c)
+            if c.t != Q_NAME and c.t != Q_STR:
+                ck_unexpected(&c)
+            ck_next(&c)
+            if ck_isw(c, W_AS):
+                ck_next(&c)
+                ck_bind(&c, D_LEX)
+            else:
+                here = ck_spot(c)
+                ck_back(&c, at)
+                ck_bind(&c, D_LEX)
+                if c.msg == "":
+                    ck_back(&c, here)
+            if not ck_is(c, 125):
+                ck_want(&c, 44)
+        ck_want(&c, 125)
+    ck_from(&c)
+
+fn ck_out(c: mut Check, name: str, a: int, b: int):         # a name that is exported
+    if c.outs.get(name, 0) != 0:
+        ck_err(&c, f"Duplicate export of '{name}'", a, b)
+    c.outs[name] = 1
+
+fn ck_export(c: mut Check):                      # after `export`
+    a = c.a + 0
+    b = c.b + 0
+    if ck_isw(c, K_DEFAULT):
+        ck_out(&c, "default", a, b)
+        ck_next(&c)
+        if ck_isw(c, K_FUNCTION):
+            ck_next(&c)
+            s = ck_spot(c)
+            ck_take(&c, 42)
+            nameless = ck_is(c, 40)
+            ck_back(&c, s)
+            ck_function(&c, false, 0 if nameless else D_LEX + 1)
+            return
+        if ck_isw(c, K_CLASS):
+            ck_next(&c)
+            ck_class(&c, c.t == Q_NAME and not ck_isw(c, K_EXTENDS))
+            return
+        if ck_isw(c, K_ASYNC):
+            s = ck_spot(c)
+            ck_next(&c)
+            if ck_isw(c, K_FUNCTION) and not c.nl:
+                ck_next(&c)
+                t = ck_spot(c)
+                ck_take(&c, 42)
+                nameless = ck_is(c, 40)
+                ck_back(&c, t)
+                ck_function(&c, true, 0 if nameless else D_LEX + 1)
+                return
+            ck_back(&c, s)
+        ck_one(&c, true)
+        ck_semi(&c)
+        return
+    if ck_take(&c, 42):
+        if ck_isw(c, W_AS):
+            ck_next(&c)
+            if c.t != Q_NAME and c.t != Q_STR:
+                ck_unexpected(&c)
+            x = c.a + 0
+            y = c.b + 0
+            s = ck_word(c, x, y)
+            ck_out(&c, s, x, y)
+            ck_next(&c)
+        ck_from(&c)
+        return
+    if ck_take(&c, 123):
+        names: [str] = []
+        spots: [int] = []
+        bad = -1
+        bad_end = 0
+        while c.t != Q_END and not ck_is(c, 125):
+            x = c.a + 0
+            y = c.b + 0
+            if c.t != Q_NAME and c.t != Q_STR:
+                ck_unexpected(&c)
+            if (c.t == Q_STR or not ck_named(c)) and bad < 0:
+                bad = x
+                bad_end = y
+            s = ck_word(c, x, y)
+            names.push(s)
+            spots.push(x)
+            ck_next(&c)
+            if ck_isw(c, W_AS):
+                ck_next(&c)
+                if c.t != Q_NAME and c.t != Q_STR:
+                    ck_unexpected(&c)
+                x = c.a + 0
+                y = c.b + 0
+                s = ck_word(c, x, y)
+                ck_next(&c)
+            ck_out(&c, s, x, y)
+            if not ck_is(c, 125):
+                ck_want(&c, 44)
+        ck_want(&c, 125)
+        if ck_isw(c, W_FROM):
+            ck_from(&c)
+            return
+        if bad >= 0 and c.msg == "":
+            s = c.src[bad..bad_end]
+            ck_err(&c, f"Unexpected token '{s}'", bad, bad_end)
+        for i, n in names:
+            c.want.push(n)
+            c.want_at.push(spots[i])
+        ck_semi(&c)
+        return
+    more = ck_isw(c, K_VAR) or ck_isw(c, K_CONST) or ck_isw(c, K_LET) or ck_isw(c, K_FUNCTION) or ck_isw(c, K_CLASS) or ck_isw(c, K_ASYNC)
+    if not more:
+        ck_unexpected(&c)
+        return
+    c.listing = true
+    ck_statement(&c, 0)
+    c.listing = false
+    if c.msg == "":
+        now = c.fresh
+        for name in now:
+            ck_out(&c, name, a, b)
+    c.fresh = []
+
+# What is wrong with a text, "" for nothing; from where to where. mode: 0 a script, 1 a module, 2 a CommonJS file, 3 a
+# function's body, 4 code for eval, | 8: strict from the start.
+fn ck_program(text_: str, mode: int) (str, int, int):
+    words = CK_WORDS.split(" ")
+    kind = mode & 7
+    fun = 0
+    if kind == 2 or kind == 3:
+        fun = A_FN | A_NEWT
+    elif kind == 4:
+        fun = A_NEWT | A_SUPERP | A_SUPERC | A_ANYPRIV
+    n = len(text_)
+    c = Check(text_ + "\x00\x00\x00\x00", n, words, ck_table(words), 0, Q_END, 0, 0, 0, 0, false, false, "", 0, 0, "", 0, 0, kind == 1 or mode & 8 != 0, kind == 1, fun, -1, 0, "", -1, 0, -1, 0, -1, 0, "", "", 0, false, -1, 0, -1, -1, -1, [Names(true, {})], [], [], [], [], [], {}, [], [], -1, 0, true, false, [], 0, false)
+    if kind == 2:
+        for s in ["exports", "require", "module", "__filename", "__dirname"]:
+            c.scopes[0].at[s] = D_PARAM
+    if c.src.byte(0) == 35 and c.src.byte(1) == 33:
+        while c.i < n and c.src.byte(c.i) != 10:
+            c.i += 1
+    ck_next(&c)
+    ck_directives(&c, false)
+    while c.t != Q_END and c.msg == "":
+        ck_statement(&c, 0)
+        if ck_is(c, 125):
+            ck_unexpected(&c)
+    if c.msg == "" and c.strict and c.octal >= 0:
+        s = c.octal_said + ""
+        a = c.octal + 0
+        b = c.octal_end + 0
+        ck_err(&c, s, a, b)
+    if c.msg == "":
+        want = c.want
+        for i, s in want:
+            if c.scopes[0].at.get(s, -1) < 0:
+                a = c.want_at[i]
+                ck_err(&c, f"Export '{s}' is not defined in module", a, a + len(s))
+                break
+    if c.given_up:
+        return "", 0, 0
+    return c.msg, c.at, c.till
+
+fn line_around(s: str, at: int) (int, int, int):     # the line a place is in: its number, where it starts and ends
+    line = 1
+    from_ = 0
+    for i in 0..min(at, len(s)):
+        if s.byte(i) == 10:
+            line += 1
+            from_ = i + 1
+    till = from_
+    while till < len(s) and s.byte(till) != 10 and s.byte(till) != 13:
+        till += 1
+    return line, from_, till
+
+fn ck_said(s: str) (str, int):                   # of a file that is a CommonJS or an ES module
+    a, x, _ = ck_program(s, 2)
+    if a == "":
+        return a, x
+    b, y, _ = ck_program(s, 1)
+    if b != "" and (a.starts_with("Cannot use import") or a == "Unexpected token 'export'"):
+        return b, y
+    return a if b != "" else "", x

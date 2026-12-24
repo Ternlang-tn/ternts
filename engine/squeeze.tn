@@ -423,6 +423,7 @@ fn pack_more(p: mut Packer, s: str, flush: int) str:
             if p.dict != "":
                 put_sum(&p, sum_of(Z_ZLIB, 1, p.dict))
     if s == "" and (p.over or flush != F_FINISH and rank(flush) <= rank(p.flushed)):
+        p.flushed = flush                        # (as zlib: after an empty write the same flush says its few bytes again)
         return taken_out(&p)
     p.flushed = flush
     if s != "":

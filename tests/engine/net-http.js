@@ -49,7 +49,7 @@ const R = (line, ...h) => [line + ' HTTP/1.1', 'Host: x', ...h, '', ''].join('\r
     log(n, await raw(s, t));
   log('ended early', await raw(s, R('POST /echo', 'Content-Length: 5') + 'he', { end: true })); log('ended in head', await raw(s, 'GET / HT', { end: true })); log('nothing', await raw(s, '', { end: true }));
   // expectations
-  log('expect', await raw(s, [R('POST /echo', 'Expect: 100-continue', 'Content-Length: 2'), 'ok'], { gap: 10 })); log('expect other', await raw(s, R('POST /echo', 'Expect: tea', 'Content-Length: 0')));
+  log('expect', await raw(s, [R('POST /echo', 'Expect: 100-continue', 'Content-Length: 2'), 'ok'], { gap: 10, quiet: 500 })); log('expect other', await raw(s, R('POST /echo', 'Expect: tea', 'Content-Length: 0')));
   s.on('checkContinue', (q, r) => { if (q.url === '/no') { r.writeHead(413); r.end(); } else { r.writeContinue(); q.resume(); r.end('checked'); } }); s.on('checkExpectation', (q, r) => { r.writeHead(400); r.end(q.headers.expect); });
   log('check', await raw(s, R('POST /yes', 'Expect: 100-continue', 'Content-Length: 2') + 'ok')); log('refused', await raw(s, R('POST /no', 'Expect: 100-continue', 'Content-Length: 2'))); log('check other', await raw(s, R('GET /', 'Expect: tea')));
   await new Promise((y) => s.close(y)); log('closed', s.listening);

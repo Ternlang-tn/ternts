@@ -1,0 +1,32 @@
+# A frame a WebSocket's client sends: the head, a mask, and the bytes changed by the mask.
+fn ws_frame(vm: mut Vm, kind: int, v: int, key: int) int:
+    if not is_bytes(&vm, v):
+        return UNDEF
+    n = vm.heap[addr(v) + O_EXTRA] * elem_size(elem_kind(vm, addr(v)))
+    head = 14 if n > 65535 else 8 if n > 125 else 6
+    o = new_bytes(&vm, head + n)
+    if vm.heap[addr(o) + O_EXTRA] != head + n:
+        return UNDEF                             # (no room for it: thrown)
+    s = vm.heap[addr(v) + O_DATA]
+    d = vm.heap[addr(o) + O_DATA]
+    vm.chars[d] = byte(128 | (kind & 15))
+    vm.chars[d + 1] = byte(128 | (127 if n > 65535 else 126 if n > 125 else n))
+    for i in 2..head - 4:
+        vm.chars[d + i] = byte((n >> ((head - 5 - i) * 8)) & 255)
+    k0 = (key >> 24) & 255
+    k1 = (key >> 16) & 255
+    k2 = (key >> 8) & 255
+    k3 = key & 255
+    vm.chars[d + head - 4] = byte(k0)
+    vm.chars[d + head - 3] = byte(k1)
+    vm.chars[d + head - 2] = byte(k2)
+    vm.chars[d + head - 1] = byte(k3)
+    d += head
+    for i in 0..n / 4:
+        vm.chars[d + i * 4] = byte(int(vm.chars[s + i * 4]) ^ k0)
+        vm.chars[d + i * 4 + 1] = byte(int(vm.chars[s + i * 4 + 1]) ^ k1)
+        vm.chars[d + i * 4 + 2] = byte(int(vm.chars[s + i * 4 + 2]) ^ k2)
+        vm.chars[d + i * 4 + 3] = byte(int(vm.chars[s + i * 4 + 3]) ^ k3)
+    for i in n / 4 * 4..n:
+        vm.chars[d + i] = byte(int(vm.chars[s + i]) ^ (key >> (24 - (i & 3) * 8)))
+    return o

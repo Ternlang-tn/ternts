@@ -160,6 +160,14 @@ fn is_object(vm: Vm, first: int, i: int) bool:
 fn js_error(vm: mut Vm, at: int, what: str):     # at a place in the window's text
     if vm.throwing:                              # (the first one counts)
         return
+    if vm.loop.on:                               # (in a package, whose files aren't looked through before they run)
+        said, x = ck_said(vm.src)
+        if said != "" and said != what:
+            js_error_at(&vm, x, said)
+            return
+    js_error_at(&vm, at, what)
+
+fn js_error_at(vm: mut Vm, at: int, what: str):
     line = 1
     for i in 0..min(at, len(vm.src)):
         if vm.src.byte(i) == 10:

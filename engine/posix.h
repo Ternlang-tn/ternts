@@ -51,16 +51,18 @@ static void *js_errname(int64_t e) {             // 16 bytes with zeros after th
 #include <net/if.h>
 #ifdef __APPLE__
 #include <copyfile.h>
+#include <sys/mount.h>
 #include <sys/event.h>
 #else
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
+#include <sys/vfs.h>
 #include <sys/syscall.h>
 #endif
 
 // ---------------------------------------------------------------- files
-enum { F_open_, F_close_, F_read_, F_write_, F_stat_, F_fstat_, F_readdir_, F_mkdir_, F_rmdir_, F_unlink_, F_rm_, F_rename_, F_link_, F_symlink_, F_readlink_, F_realpath_, F_access_, F_chmod_, F_fchmod_, F_chown_, F_fchown_, F_utimes_, F_futimes_, F_truncate_, F_ftruncate_, F_fsync_, F_fdatasync_, F_copyfile_, F_mkdtemp_, F_readfile_, F_writefile_ };
+enum { F_open_, F_close_, F_read_, F_write_, F_stat_, F_fstat_, F_readdir_, F_mkdir_, F_rmdir_, F_unlink_, F_rm_, F_rename_, F_link_, F_symlink_, F_readlink_, F_realpath_, F_access_, F_chmod_, F_fchmod_, F_chown_, F_fchown_, F_utimes_, F_futimes_, F_truncate_, F_ftruncate_, F_fsync_, F_fdatasync_, F_copyfile_, F_mkdtemp_, F_readfile_, F_writefile_, F_statfs_ };
 
 #define OK(call) ((call) < 0 ? -(int64_t)errno : 0)
 
@@ -283,6 +285,13 @@ static int64_t js_fs(int64_t op, const char *a, const char *b, int64_t n, int64_
         close(in);
         if (close(out) != 0 && !r) r = -errno;
         return r;
+    }
+    case F_statfs_: {
+        struct statfs f;
+        if (statfs(a, &f) != 0) return -errno;
+        double d[7] = { (double)f.f_type, (double)f.f_bsize, (double)f.f_blocks, (double)f.f_bfree, (double)f.f_bavail, (double)f.f_files, (double)f.f_ffree };
+        js_add(d, sizeof d);
+        return 0;
     }
     case F_mkdtemp_: {
         size_t len = strlen(a);

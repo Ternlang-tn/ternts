@@ -161,9 +161,16 @@ fn syscall(vm: mut Vm, op: int, at: int, n: int) int:
         # ------------------------------------------------ the loop
         S_KEEP:  # keep 3
             vm.loop.keep = len(vm.keep)
-            for v in [a0, a1, a2]:
+            for v in [a0, a1, a2, UNDEF]:
                 vm.keep.push(v)
             return UNDEF
+        S_MATCHED:  # matched 0
+            if len(vm.loop.matched) == 0:
+                return UNDEF
+            list = [vm.keep[vm.loop.keep + K_SAID]]
+            for x in vm.loop.matched:
+                list.push(int_v(x))
+            return array_v(&vm, list)
         S_TICK:  # nextTick 1
             add_tick(&vm, at, n)
             return UNDEF
@@ -430,6 +437,8 @@ fn syscall(vm: mut Vm, op: int, at: int, n: int) int:
             return plain_url(&vm, a0)
         S_SINCE:  # since 1
             return int_v(vm.loop.socks[id].p.since if id in vm.loop.socks else 0)
+        S_WSFRAME:  # wsFrame 3
+            return ws_frame(&vm, id, a1, whole_of(&vm, a2))
         S_UTF8LEN:  # size 1
             return int_v(utf8_size(&vm, a0))
         # ------------------------------------------------ jobs
