@@ -360,8 +360,11 @@ fn own(vm: mut Vm, v: int, key: int) (bool, int, int):
     if x == ASK_PROXY:
         return proxy_own(&vm, v, key)
     if x != HOLE:
-        frozen = vm.heap[o + O_META] & F_NOWRITE != 0
-        return true, x, (A_WRITE if key == K_LENGTH else A_ALL) if not frozen else A_ENUM
+        m = vm.heap[o + O_META]
+        a = A_WRITE if key == K_LENGTH else A_ALL
+        if m & 0xFF == C_ARRAY:
+            a = a & ~((A_CONFIG if m & F_SEALED != 0 else 0) | (A_WRITE if m & F_NOWRITE != 0 else 0))
+        return true, x, a
     s = vm.heap[o]
     k = find_key(&vm, s, key)
     if k < 0:
@@ -385,6 +388,69 @@ fn refuse(vm: mut Vm, what: str):                # a write that isn't allowed: a
     type_error(&vm, what)
     vm.refused = vm.sp
 
+# An object as an error says it: [object Array], #<Point>, function 'function f() {}'. Nothing of the script's is run.
+fn shown_as(vm: mut Vm, v: int) str:
+    if v >> 48 != G_OBJ:
+        t = to_text(&vm, v) if v >> 48 != G_SYM else "Symbol()"
+        return f"string '{t}'" if is_str(v) else f"boolean '{t}'" if v == TRUE or v == FALSE else f"symbol '{t}'" if v >> 48 == G_SYM else f"number '{t}'"
+    if is_list(vm, v):
+        return "[object Array]"
+    if class_of(vm, v) == C_BOX and is_str(vm.heap[(v & LOW48) + O_EXTRA]):
+        return "[object String]"
+    key = atom(&vm, "constructor")
+    p = v
+    while p >> 48 == G_OBJ and not is_proxy(vm, p):
+        o = p & LOW48
+        if vm.heap[o + O_META] & F_LAZY != 0:
+            make_props(&vm, o)
+        h = vm.heap[o]
+        k = find_key(&vm, h, key)
+        if k >= 0:
+            f = vm.heap[vm.heap[o + O_SLOTS] + (k & LOW32)] if (k >> 32) & A_GETSET == 0 else UNDEF
+            if not is_obj(f) or is_proxy(vm, f):
+                break
+            o = f & LOW48
+            if vm.heap[o + O_META] & F_LAZY != 0:
+                make_props(&vm, o)
+            h = vm.heap[o]
+            k = find_key(&vm, h, K_NAME)
+            name = vm.heap[vm.heap[o + O_SLOTS] + (k & LOW32)] if k >= 0 and (k >> 32) & A_GETSET == 0 else UNDEF
+            if is_str(name) and str_len(vm, name) > 0:
+                return f"#<{to_text(&vm, name)}>"
+            break
+        p = vm.heap[vm.heap[o] + H_PROTO]
+    return "[object Object]"
+
+fn thing(vm: mut Vm, v: int) str:                # with what kind of thing it is
+    if v >> 48 != G_OBJ:
+        return shown_as(&vm, v)
+    if is_callable(vm, v) and not is_proxy(vm, v):
+        p = vm.p_function
+        a = atom(&vm, "toString")
+        f = get(&vm, p, a)
+        t = call_fn(&vm, f, v, [])
+        return f"function '{to_text(&vm, t)}'"
+    return f"object '{shown_as(&vm, v)}'"
+
+fn read_only(vm: mut Vm, v: int, key: int):
+    refuse(&vm, f"Cannot assign to read only property '{key_text(&vm, key)}' of {thing(&vm, v)}")
+
+fn key_text(vm: mut Vm, key: int) str:           # a symbol as Symbol(what)
+    t = atom_text(&vm, key)
+    return f"Symbol({t})" if vm.atom_val[key] >> 48 == G_SYM and vm.atom_idx[key] != -2 else t
+
+const MOST_HOLES = 67108864
+
+fn may_add(vm: mut Vm, o: int, i: int) bool:     # may the array get an element i?
+    n = vm.heap[o + O_EXTRA]
+    if i >= n and vm.heap[o + O_META] & F_FROZEN != 0:
+        refuse(&vm, f"Cannot add property {i}, object is not extensible")
+        return false
+    if i > n + MOST_HOLES:
+        throw_error(&vm, "RangeError", "Invalid array length")
+        return false
+    return true
+
 fn forgive(vm: mut Vm):                          # after a write that threw, in the function that wrote
     if vm.refused == vm.sp and vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 5] & F_STRICT == 0:
         vm.throwing = false
@@ -397,6 +463,24 @@ fn set_as(vm: mut Vm, v: int, key: int, x: int, at: int):
     if v >> 48 != G_OBJ:
         if v == UNDEF or v == NULL:
             type_error(&vm, f"Cannot set properties of {spelled(&vm, v)} (setting '{atom_text(&vm, key)}')")
+            return
+        i = vm.atom_idx[key]
+        if is_str(v) and (key == K_LENGTH or i >= 0 and i < str_len(vm, v)):
+            read_only(&vm, v, key)
+            return
+        p = proto_for(vm, v)
+        while p >> 48 == G_OBJ and not is_proxy(vm, p):          # a prototype may have a setter
+            h = vm.heap[p & LOW48]
+            k = find_key(&vm, h, key)
+            if k >= 0:
+                if (k >> 32) & A_GETSET != 0:
+                    f = vm.heap[vm.heap[vm.heap[(p & LOW48) + O_SLOTS] + (k & LOW32)] + 1]
+                    if f != UNDEF:
+                        call_fn(&vm, f, v, [x])
+                        return
+                break
+            p = vm.heap[vm.heap[p & LOW48] + H_PROTO]
+        refuse(&vm, f"Cannot create property '{key_text(&vm, key)}' on {thing(&vm, v)}")
         return
     o = v & LOW48
     m = vm.heap[o + O_META]
@@ -406,14 +490,32 @@ fn set_as(vm: mut Vm, v: int, key: int, x: int, at: int):
         return
     if c == C_ARRAY:
         if m & F_NOWRITE != 0 and (key == K_LENGTH or vm.atom_idx[key] >= 0):
-            refuse(&vm, "Cannot assign to read only property of a frozen array")
+            i = vm.atom_idx[key]
+            if i >= vm.heap[o + O_EXTRA]:
+                refuse(&vm, f"Cannot add property {i}, object is not extensible")
+            else:
+                read_only(&vm, v, key)
             return
         if key == K_LENGTH:
-            array_len(&vm, o, int(to_num(&vm, x)))
+            n = to_num(&vm, x)
+            if vm.throwing:
+                return
+            if n != n or n < 0.0 or n > 4294967295.0 or n != float(int(n)):
+                throw_error(&vm, "RangeError", "Invalid array length")
+                return
+            if int(n) > vm.heap[o + O_EXTRA] + MOST_HOLES:
+                throw_error(&vm, "RangeError", "Invalid array length")     # (arrays here have room for their holes)
+                return
+            old = vm.heap[o + O_EXTRA]
+            if m & F_SEALED != 0 and int(n) < vm.heap[o + O_EXTRA]:
+                refuse(&vm, f"Cannot delete property '{old - 1}' of [object Array]")
+                return
+            array_len(&vm, o, int(n))
             return
         i = vm.atom_idx[key]
         if i >= 0:
-            array_set(&vm, o, i, x)
+            if may_add(&vm, o, i):
+                array_set(&vm, o, i, x)
             return
     elif c == C_FUNC and m & F_LAZY != 0 and (key == K_PROTOTYPE or key == K_NAME or key == K_LENGTH):
         make_props(&vm, o)
@@ -421,6 +523,12 @@ fn set_as(vm: mut Vm, v: int, key: int, x: int, at: int):
         if vm.atom_idx[key] < vm.heap[o + O_EXTRA]:
             i = vm.atom_idx[key]
             elem_set(&vm, o, i, x)
+        return
+    elif c == C_BYTES and key == K_LENGTH and elem_kind(vm, o) != E_BUFFER:
+        refuse(&vm, "Cannot set property length of [object Object] which has only a getter")
+        return
+    elif c == C_BOX and is_str(vm.heap[o + O_EXTRA]) and (key == K_LENGTH or vm.atom_idx[key] >= 0 and vm.atom_idx[key] < str_len(vm, vm.heap[o + O_EXTRA])):
+        read_only(&vm, v, key)
         return
     s = vm.heap[o]
     k = find_key(&vm, s, key)
@@ -432,10 +540,10 @@ fn set_as(vm: mut Vm, v: int, key: int, x: int, at: int):
             if f != UNDEF:
                 call_fn(&vm, f, v, [x])
             else:
-                refuse(&vm, f"Cannot set property {atom_text(&vm, key)} which has only a getter")
+                refuse(&vm, f"Cannot set property {key_text(&vm, key)} of {shown_as(&vm, v)} which has only a getter")
             return
         if a & A_WRITE == 0:
-            refuse(&vm, f"Cannot assign to read only property '{atom_text(&vm, key)}' of object")
+            read_only(&vm, v, key)
             return
         put(&vm, p, x)
         if at >= 0:
@@ -455,10 +563,10 @@ fn set_as(vm: mut Vm, v: int, key: int, x: int, at: int):
                 if f != UNDEF:
                     call_fn(&vm, f, v, [x])
                 else:
-                    refuse(&vm, f"Cannot set property {atom_text(&vm, key)} which has only a getter")
+                    refuse(&vm, f"Cannot set property {key_text(&vm, key)} of {shown_as(&vm, v)} which has only a getter")
                 return
             if (k >> 32) & A_WRITE == 0:
-                refuse(&vm, f"Cannot assign to read only property '{atom_text(&vm, key)}' of object")
+                read_only(&vm, v, key)
                 return
             break
         p = vm.heap[t + H_PROTO]
@@ -484,7 +592,8 @@ fn set_item(vm: mut Vm, v: int, k: int, x: int):
         o = v & LOW48
         m = vm.heap[o + O_META]
         if i >= 0 and m & 0xFF == C_ARRAY and m & F_NOWRITE == 0:
-            array_set(&vm, o, i, x)
+            if i < vm.heap[o + O_EXTRA] or may_add(&vm, o, i):
+                array_set(&vm, o, i, x)
             return
         if m & 0xFF == C_BYTES and i >= 0:
             elem_set(&vm, o, i, x)
@@ -505,8 +614,17 @@ fn remove_key(vm: mut Vm, v: int, key: int) bool:
         if i >= 0:
             if i < vm.heap[o + O_EXTRA]:
                 p = vm.heap[o + O_DATA] + i
+                if m & F_SEALED != 0 and vm.heap[p] != HOLE:
+                    refuse(&vm, f"Cannot delete property '{i}' of {shown_as(&vm, v)}")
+                    return false
                 put(&vm, p, HOLE)
             return true
+        if key == K_LENGTH:
+            refuse(&vm, f"Cannot delete property 'length' of {shown_as(&vm, v)}")
+            return false
+    if m & 0xFF == C_BOX and is_str(vm.heap[o + O_EXTRA]) and (key == K_LENGTH or vm.atom_idx[key] >= 0 and vm.atom_idx[key] < str_len(vm, vm.heap[o + O_EXTRA])):
+        refuse(&vm, f"Cannot delete property '{atom_text(&vm, key)}' of {shown_as(&vm, v)}")
+        return false
     if m & F_LAZY != 0:
         make_props(&vm, o)
     s = vm.heap[o]
@@ -514,7 +632,7 @@ fn remove_key(vm: mut Vm, v: int, key: int) bool:
     if k < 0:
         return true
     if (k >> 32) & A_CONFIG == 0:
-        refuse(&vm, f"Cannot delete property '{atom_text(&vm, key)}'")
+        refuse(&vm, f"Cannot delete property '{key_text(&vm, key)}' of {shown_as(&vm, v)}")
         return false
     drop_key(&vm, o, key)
     return true

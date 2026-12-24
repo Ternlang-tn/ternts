@@ -1,0 +1,26 @@
+// string_decoder, querystring, punycode, stream/consumers and constants, as Node has them.
+const { StringDecoder } = require('string_decoder'), qs = require('querystring'), consumers = require('stream/consumers'), { Readable } = require('stream');
+process.on('warning', (w) => console.log('warning', w.name, w.code, w.message)); const puny = require('punycode');
+const show = (name, f) => { let r; try { r = f(); } catch (e) { r = `${e.name} ${e.code} ${e.message}`; } console.log(name, r); };
+const bytes = Buffer.from('aé€😀zß'); for (const e of ['utf8', 'utf-8', 'ascii', 'latin1', 'binary', 'base64', 'base64url', 'hex', 'utf16le', 'UCS-2', undefined, null]) for (const n of [1, 2, 3, 5, 100]) {
+  const d = new StringDecoder(e), out = [], state = []; for (let i = 0; i < bytes.length; i += n) { out.push(d.write(bytes.subarray(i, i + n))); state.push(d.lastNeed + '/' + d.lastTotal); } out.push(d.end()); console.log(d.encoding, n, JSON.stringify(out.join('')), n > 1 && d.encoding !== 'utf16le' ? JSON.stringify(out) : '', d.encoding === 'utf8' ? state.join() : '');
+}
+const broken = new StringDecoder(); for (const l of [[0xe2, 0x82], [0x28], [0xff], [0xf0, 0x9f], [0x41], [0xe2], [0xe2, 0x82], [0xac], [0xc3]]) show('broken', () => [broken.write(Buffer.from(l)), broken.lastNeed, broken.lastTotal]); show('end', () => [broken.end(), broken.end(), broken.end(Buffer.from([0xc3]))]);
+show('made', () => new StringDecoder('utf16le')); for (const e of ['x', 5, {}]) show('no such', () => new StringDecoder(e)); show('not bytes', () => new StringDecoder().write(5)); show('text', () => new StringDecoder().write('é')); show('views', () => new StringDecoder().write(new Uint16Array([0x4141, 0x4242]))); show('of text()', () => { const d = new StringDecoder(); d.write(Buffer.from([0xe2])); return d.text(Buffer.from('xyz'), 1); }); show('lastChar', () => { const d = new StringDecoder(); d.write(Buffer.from([0xe2, 0x82])); return d.lastChar; });
+show('keys', () => Object.keys(StringDecoder.prototype));
+// querystring
+for (const s of ['a=1&b=2', 'a=1&a=2&a=3', 'a', '=b', 'a=', '&&a=1&&', 'a=1=2', 'a+b=c+d', '%E2%82%AC=%F0%9F%98%80', 'a=%zz', 'a=%', 'a=%E0%A4%A', 'a%20b=%41', 'hasOwnProperty=x&__proto__=1', '', '&', '%=1', 'a=b%2Bc+d%', 'x%3Dy=1%262']) show(JSON.stringify(s), () => qs.parse(s));
+show('other signs', () => qs.parse('a:1;b:2;c', ';', ':')); show('long signs', () => qs.parse('a==1&&b==2&&c=3', '&&', '==')); show('most', () => qs.parse('a=1&b=2&c=3', null, null, { maxKeys: 2 })); show('all', () => Object.keys(qs.parse('x&'.repeat(1500).replace(/x/g, () => Math.random()), null, null, { maxKeys: 0 })).length); show('thousand', () => Object.keys(qs.parse(Array.from({ length: 1500 }, (_, i) => 'k' + i).join('&'))).length);
+show('decode', () => qs.parse('a=%41+b&c', null, null, { decodeURIComponent: (s) => `<${s}>` })); show('decode throws', () => qs.parse('a=%41+b', null, null, { decodeURIComponent() { throw new Error('no'); } })); show('not text', () => [qs.parse(5), qs.parse(null)]);
+for (const o of [{ a: 1, b: 'x y', c: true, d: null, e: undefined, f: NaN, g: 5n, h: [1, 'é', []], i: [], j: {}, k: 1e21, l: Infinity }, { 'é&=': "a!'()*~-._b" }, 'text', null, [1, 2]]) show('stringify', () => qs.stringify(o)); show('signs', () => qs.stringify({ a: [1, 2], b: 3 }, ';', ':')); show('encode', () => qs.stringify({ a: 1, b: '' }, null, null, { encodeURIComponent: (s) => `<${s}>` })); show('half', () => qs.escape('\ud800')); show('escape', () => [qs.escape(5), qs.escape({}), qs.unescape('%41%zz'), qs.unescapeBuffer('a%20b+%4').toString()]);
+show('same', () => [qs.encode === qs.stringify, qs.decode === qs.parse, Object.keys(qs)]); const { escape } = qs; qs.escape = (s) => `[${s}]`; show('replaced', () => qs.stringify({ a: 'b', c: 1 })); qs.escape = escape;
+// punycode
+for (const s of ['mañana', 'bücher', '☃-⌘', '他们为什么不说中文', 'abc', '', '😀', 'Bahn-Hof ü']) show(s, () => { const e = puny.encode(s); return [e, puny.decode(e) === s, puny.toASCII(s + '.com')]; });
+show('to unicode', () => [puny.toUnicode('xn--maana-pta.com'), puny.toUnicode('джумла@xn--p-8sbkgc5ag7bhce.xn--ba-lmcq'), puny.toASCII('джумла@джpумлатест.bрфa'), puny.toASCII('mañana。com'), puny.toUnicode('example.com')]); show('ucs2', () => [puny.ucs2.decode('a😀\ud800b'), puny.ucs2.encode([97, 0x1f600])]); for (const s of ['é-', 'a-!', '99999999', 'ls8h=']) show('wrong', () => puny.decode(s)); console.log(puny.version, Object.keys(puny));
+// constants
+const all = require('constants'), os = require('os'); console.log(Object.isFrozen(all), all.ENOENT, all.SIGINT === os.constants.signals.SIGINT, all.O_RDONLY, all.S_IFMT, all.PRIORITY_LOW, all.RTLD_LAZY, all.UV_FS_COPYFILE_EXCL);
+(async () => {
+  const of = (...l) => Readable.from(l), b = Buffer.from('é€');
+  console.log(await consumers.text(of(b.subarray(0, 1), b.subarray(1, 3), b.subarray(3))), await consumers.text(of('a', 'b')), await consumers.json(of('{"a":', '1}')), await consumers.buffer(of(b, b)), await consumers.arrayBuffer(of(b)), (await consumers.blob(of(b))).size, await consumers.text(new Blob(['web']).stream()));
+  await consumers.json(of('{')).catch((e) => console.log(e.name)); await consumers.text(new Readable({ read() { this.destroy(new Error('broken')); } })).catch((e) => console.log(e.message));
+})();

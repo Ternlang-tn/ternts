@@ -1,0 +1,1 @@
+for (const f of ['toFixed','toPrecision','toExponential']) for (const a of [-1,0,101,100,NaN,undefined,'2',Infinity]) for (const x of [1.5,NaN,1e22]) { let r; try { r = x[f](a) } catch (e) { r = e.name+e.message } console.log(f,a,x,r) }

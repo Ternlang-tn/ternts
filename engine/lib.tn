@@ -24,6 +24,12 @@ fn iarg(vm: mut Vm, at: int, n: int, i: int, or_: int) int:      # a whole numbe
         return 0
     return int(max(min(x, 4.0e15), -4.0e15))
 
+const MOST_DEEP = 5000                   # what JSON.stringify goes into
+
+fn whole_of(vm: mut Vm, v: int) int:             # a value as a whole number that fits
+    x = to_num(&vm, v)
+    return int(max(min(x, 9007199254740991.0), -9007199254740991.0)) if x == x else 0
+
 fn sarg(vm: mut Vm, at: int, n: int, i: int) int:                # a string value
     v = arg(vm, at, n, i)
     return to_str(&vm, v)
@@ -244,7 +250,7 @@ fn iter_next(vm: mut Vm, it: int) (bool, int):
         n = vm.heap[addr(over) + O_EXTRA]
         if class_of(vm, over) != C_ARRAY and class_of(vm, over) != C_BYTES:
             l = get(&vm, over, K_LENGTH)
-            n = int(to_num(&vm, l))
+            n = whole_of(&vm, l)
         if i < n:
             put_raw(&vm, o + O_EXTRA, (i + 1) | (kind << 40))
             if kind == I_KEYS:
@@ -423,7 +429,7 @@ fn freeze(vm: mut Vm, o: int, how: int):         # 0: no new keys, 1: sealed, 2:
     if vm.heap[p + O_META] & F_LAZY != 0:
         make_props(&vm, p)
     s = fresh_dict(&vm, p)
-    m = vm.heap[p + O_META] | F_FROZEN | (F_NOWRITE if how == 2 else 0)
+    m = vm.heap[p + O_META] | F_FROZEN | (F_NOWRITE if how == 2 else 0) | (F_SEALED if how > 0 and vm.heap[p + O_META] & 0xFF == C_ARRAY else 0)
     put_raw(&vm, p + O_META, m)
     if how == 0:
         return
@@ -450,7 +456,7 @@ fn is_frozen(vm: mut Vm, o: int, how: int) bool:
     m = vm.heap[p + O_META]
     if m & F_FROZEN == 0:
         return false
-    if m & 0xFF == C_ARRAY and vm.heap[p + O_EXTRA] > 0 and m & F_NOWRITE == 0:
+    if m & 0xFF == C_ARRAY and vm.heap[p + O_EXTRA] > 0 and m & (F_NOWRITE if how == 2 else F_SEALED) == 0:
         return false
     s = vm.heap[p]
     for k in keys_of(vm, p):
@@ -795,9 +801,8 @@ fn json_write(vm: mut Vm, holder: int, key: int, v0: int, f: int, only: [int], g
     if is_callable(vm, v):
         return false
     vm.depth += 1
-    if vm.depth > 2000:
-        vm.depth = 0
-        type_error(&vm, "Converting circular structure to JSON")
+    if vm.depth > MOST_DEEP:
+        throw_error(&vm, "RangeError", "Maximum call stack size exceeded")
         return false
     deep = pad + gap
     if is_list(vm, v):
@@ -882,11 +887,7 @@ fn to_fixed(x: float, digits: int) str:
         frac = d[len(d) - digits..]
     frac += "0".repeat(digits - len(frac))
     r = whole + ("." + frac if digits > 0 else "")
-    zero = true
-    for ch in r:
-        if ch != "0" and ch != ".":
-            zero = false
-    return "-" + r if x < 0.0 and not zero else r
+    return "-" + r if x < 0.0 else r
 
 fn radix_text(x: float, base: int) str:
     n = int(abs(x))
@@ -1351,17 +1352,31 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             o = new_of(&vm, p, C_BOUND)
             rest = array_v(&vm, vm.stack[at + 1..at + n] if n > 1 else [])
             d = alloc(&vm, 3)
-            vm.heap[d] = this
-            vm.heap[d + 1] = a0
-            vm.heap[d + 2] = rest
+            if class_of(vm, this) == C_BOUND:      # bound again: only more arguments
+                e = vm.heap[addr(this) + O_DATA]
+                all = items_of(vm, vm.heap[e + 2])
+                for v in items_of(vm, rest):
+                    all.push(v)
+                rest = array_v(&vm, all)
+                e = vm.heap[addr(this) + O_DATA]
+                x = vm.heap[e]
+                put(&vm, d, x)
+                x = vm.heap[e + 1]
+                put(&vm, d + 1, x)
+            else:
+                vm.heap[d] = this
+                vm.heap[d + 1] = a0
+            put(&vm, d + 2, rest)
             put_raw(&vm, addr(o) + O_DATA, d)
             nm = get(&vm, this, K_NAME)
-            s = "bound " + to_text(&vm, nm)
-            v = str_v(&vm, s)
+            v = str_v(&vm, "bound ")
+            if is_str(nm):
+                v = concat(&vm, v, nm)
             define(&vm, addr(o), K_NAME, v, A_CONFIG)
             l = get(&vm, this, K_LENGTH)
-            k = int(to_num(&vm, l)) - max(n - 1, 0)
-            define(&vm, addr(o), K_LENGTH, small(max(k, 0)), A_CONFIG)
+            x = num_of(l) if is_num(l) else 0.0
+            x = max((math.floor(x) if x > 0.0 else 0.0) - float(max(n - 1, 0)), 0.0) if x == x else 0.0
+            define(&vm, addr(o), K_LENGTH, num_v(x), A_CONFIG)
             return o
         N_FNSTR:  # Function.prototype.toString 0
             if is_obj(this) and class_of(vm, this) == C_FUNC:
@@ -1454,7 +1469,9 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
         N_ARRAY:  # Array 1
             a = new_array(&vm, 2)
             if n == 1 and is_num(a0):
-                array_len(&vm, addr(a), int(num_of(a0)))
+                set(&vm, a, K_LENGTH, a0)
+                if vm.throwing:
+                    return UNDEF
             else:
                 for i in 0..n:
                     x = vm.stack[at + i]
@@ -1474,22 +1491,15 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
         N_LIKE:  # $.like 1
             return array_v(&vm, list_like(&vm, a0))
         N_PUSH:  # Array.prototype.push 1
-            if not is_obj(this) or class_of(vm, this) != C_ARRAY:
-                l = get(&vm, this, K_LENGTH)
-                k = int(to_num(&vm, l)) if l != UNDEF else 0
-                for i in 0..n:
-                    x = vm.stack[at + i]
-                    set_item(&vm, this, small(k + i), x)
-                set(&vm, this, K_LENGTH, small(k + n))
-                return small(k + n)
-            if vm.heap[addr(this) + O_META] & F_FROZEN != 0:
-                type_error(&vm, "Cannot add property, object is not extensible")
-                return UNDEF
+            if not is_whole(vm, this):
+                return by_rule(&vm, "push", this, vm.stack[at..at + n])
             for i in 0..n:
                 x = vm.stack[at + i]
                 array_push(&vm, this, x)
             return int_v(vm.heap[addr(this) + O_EXTRA])
         N_POP:  # Array.prototype.pop 0
+            if not is_whole(vm, this):
+                return by_rule(&vm, "pop", this, vm.stack[at..at + n])
             o = addr(this)
             k = vm.heap[o + O_EXTRA]
             if k == 0:
@@ -1498,6 +1508,8 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             put_raw(&vm, o + O_EXTRA, k - 1)
             return x if x != HOLE else UNDEF
         N_SHIFT:  # Array.prototype.shift 0
+            if not is_whole(vm, this):
+                return by_rule(&vm, "shift", this, vm.stack[at..at + n])
             o = addr(this)
             k = vm.heap[o + O_EXTRA]
             if k == 0:
@@ -1510,6 +1522,8 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             put_raw(&vm, o + O_EXTRA, k - 1)
             return x if x != HOLE else UNDEF
         N_UNSHIFT:  # Array.prototype.unshift 1
+            if not is_whole(vm, this):
+                return by_rule(&vm, "unshift", this, vm.stack[at..at + n])
             o = addr(this)
             k = vm.heap[o + O_EXTRA]
             array_room(&vm, o, k + n)
@@ -1529,7 +1543,8 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
                 xs = list_like(&vm, this)
                 a = clamp(iarg(&vm, at, n, 0, 0), len(xs))
                 b = clamp(iarg(&vm, at, n, 1, len(xs)), len(xs))
-                return array_v(&vm, xs[a..max(a, b)])
+                r = array_v(&vm, xs[a..max(a, b)])
+                return kin(&vm, this, r, max(b - a, 0))
             o = addr(this)
             k = vm.heap[o + O_EXTRA]
             a = clamp(iarg(&vm, at, n, 0, 0), k)
@@ -1540,8 +1555,10 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             for i in 0..b - a:
                 vm.heap[to + i] = vm.heap[e + a + i]
             vm.heap[addr(r) + O_EXTRA] = b - a
-            return r
+            return kin(&vm, this, r, b - a)
         N_SPLICE:  # Array.prototype.splice 2
+            if not is_whole(vm, this):
+                return by_rule(&vm, "splice", this, vm.stack[at..at + n])
             o = addr(this)
             k = vm.heap[o + O_EXTRA]
             a = clamp(iarg(&vm, at, n, 0, 0), k)
@@ -1565,17 +1582,31 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
                 y = vm.stack[at + 2 + j]
                 put(&vm, e + a + j, y)
             put_raw(&vm, o + O_EXTRA, k + more - drop)
-            return r
+            return kin(&vm, this, r, drop)
         N_CONCAT:  # Array.prototype.concat 1
-            r = array_v(&vm, list_like(&vm, this))
-            for i in 0..n:
-                x = vm.stack[at + i]
-                if is_list(vm, x):
-                    for y in items_of(vm, x):
+            r = array_v(&vm, [])
+            for i in -1..n:
+                x = vm.stack[at + i] if i >= 0 else boxed(&vm, this)
+                y = x
+                while is_proxy(vm, y):
+                    y = proxy_target(vm, y)
+                spread = is_list(vm, y)
+                if is_obj(x):
+                    k = vm.sym_spread
+                    v = get(&vm, x, k)
+                    if v != UNDEF and not vm.throwing:
+                        spread = truthy(vm, v)
+                if vm.throwing:
+                    return UNDEF
+                if spread:
+                    o = addr(x)
+                    for y in (vm.heap[vm.heap[o + O_DATA]..vm.heap[o + O_DATA] + vm.heap[o + O_EXTRA]] if is_list(vm, x) else list_like(&vm, x)):    # (holes stay)
                         array_push(&vm, r, y)
                 else:
                     array_push(&vm, r, x)
-            return r
+            return kin(&vm, this, r, 0)
+        N_KIN:  # $.kin 3
+            return kin(&vm, a0, a1, iarg(&vm, at, n, 2, 0))
         N_JOIN:  # Array.prototype.join 1
             sep = str_v(&vm, ",") if a0 == UNDEF else to_str(&vm, a0)
             r = vm.one[256]
@@ -1612,16 +1643,20 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
                 i -= 1
             return small(-1)
         N_REVERSE:  # Array.prototype.reverse 0
+            if not is_whole(vm, this):
+                return by_rule(&vm, "reverse", this, vm.stack[at..at + n])
             xs = items_of(vm, this).reversed()
             for i in 0..len(xs):
                 array_set(&vm, addr(this), i, xs[i])
             return this
         N_FILL:  # Array.prototype.fill 1
-            if class_of(vm, this) == C_BYTES:
+            if is_obj(this) and class_of(vm, this) == C_BYTES:
                 k = vm.heap[addr(this) + O_EXTRA]
                 for i in clamp(iarg(&vm, at, n, 1, 0), k)..clamp(iarg(&vm, at, n, 2, k), k):
                     elem_set(&vm, addr(this), i, a0)
                 return this
+            if not is_whole(vm, this):
+                return by_rule(&vm, "fill", this, vm.stack[at..at + n])
             k = vm.heap[addr(this) + O_EXTRA]
             for i in clamp(iarg(&vm, at, n, 1, 0), k)..clamp(iarg(&vm, at, n, 2, k), k):
                 array_set(&vm, addr(this), i, a0)
@@ -1633,6 +1668,9 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
         N_AENTRIES:  # Array.prototype.entries 0
             return new_iter(&vm, this, I_PAIRS)
         N_ITNEXT:  # $.iter_next 0
+            if not is_obj(this) or class_of(vm, this) != C_ITER:
+                type_error(&vm, "next method called on incompatible receiver")
+                return UNDEF
             done, v = iter_next(&vm, this)
             return iter_result(&vm, done, v)
         # ------------------------------------------------ generators
@@ -1716,7 +1754,8 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
                 x = vm.stack[at + i]
                 c = to_i32(&vm, x)
                 if c < 0 or c > 0x10FFFF:
-                    throw_error(&vm, "RangeError", "Invalid code point")
+                    t = to_text(&vm, x)
+                    throw_error(&vm, "RangeError", f"Invalid code point {t}")
                     return UNDEF
                 if c >= 0x10000:
                     us.push(0xD800 + ((c - 0x10000) >> 10))
@@ -1809,12 +1848,19 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             if k < 0:
                 throw_error(&vm, "RangeError", f"Invalid count value: {k}")
                 return UNDEF
+            if vm.throwing or str_len(vm, s) == 0:
+                return vm.one[256]
+            if k > MOST_TEXT / str_len(vm, s):
+                t = to_text(&vm, a0)
+                throw_error(&vm, "RangeError", f"Invalid count value: {t}" if t == "Infinity" else "Invalid string length")
+                return UNDEF
             r = vm.one[256]
             while k > 0:
                 if k & 1 == 1:
                     r = concat(&vm, r, s)
-                s = concat(&vm, s, s)
                 k = k >> 1
+                if k > 0:
+                    s = concat(&vm, s, s)
             return r
         N_PADS | N_PADE:  # String.prototype.padStart 2, String.prototype.padEnd 2
             s = to_str(&vm, this)
@@ -1822,9 +1868,12 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             fill = str_v(&vm, " ") if a1 == UNDEF else to_str(&vm, a1)
             if want <= 0 or str_len(vm, fill) == 0:
                 return s
+            if want + str_len(vm, s) > MOST_TEXT:
+                throw_error(&vm, "RangeError", "Invalid string length")
+                return UNDEF
             r = fill
             while str_len(vm, r) < want:
-                r = concat(&vm, r, fill)
+                r = concat(&vm, r, r if str_len(vm, r) * 2 <= MOST_TEXT else fill)
             r = sub_str(&vm, r, 0, want)
             return concat(&vm, r, s) if id == N_PADS else concat(&vm, s, r)
         N_SPLIT:  # $.split 2
@@ -1906,7 +1955,15 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
                     return UNDEF
         N_NUMSTR | N_BIGSTR:  # Number.prototype.toString 1, BigInt.prototype.toString 1
             v = unboxed(vm, this)
+            if id == N_NUMSTR and not is_num(v) or id == N_BIGSTR and v >> 48 != G_BIG:
+                type_error(&vm, "Number.prototype.toString requires that 'this' be a Number" if id == N_NUMSTR else "BigInt.prototype.toString requires that 'this' be a BigInt")
+                return UNDEF
             base = iarg(&vm, at, n, 0, 10)
+            if vm.throwing:
+                return UNDEF
+            if base < 2 or base > 36:
+                throw_error(&vm, "RangeError", "toString() radix argument must be between 2 and 36")
+                return UNDEF
             if v >> 48 == G_BIG:
                 return str_v(&vm, big_text(big_of(vm, v), base))
             if base == 10 or not is_num(v):
@@ -1914,9 +1971,35 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             return str_v(&vm, radix_text(num_of(v), base))
         N_FIXED:  # Number.prototype.toFixed 1
             v = unboxed(vm, this)
-            return str_v(&vm, to_fixed(num_of(v), iarg(&vm, at, n, 0, 0)))
+            if not is_num(v):
+                type_error(&vm, "Number.prototype.toFixed requires that 'this' be a Number")
+                return UNDEF
+            k = iarg(&vm, at, n, 0, 0)
+            if vm.throwing:
+                return UNDEF
+            if k < 0 or k > 100:
+                throw_error(&vm, "RangeError", "toFixed() digits argument must be between 0 and 100")
+                return UNDEF
+            x = abs(num_of(v))
+            if x < 1.0e21 and x > 0.0 and (x < 1.0e-6 or x >= 9007199254740992.0 or x != math.floor(x) and k > 15 - (len(str(int(x))) if x >= 1.0 else 0)):
+                return from_library(&vm, "exactly", [v, small(k)])       # more digits than tell it from its neighbours
+            return str_v(&vm, to_fixed(num_of(v), k))
         N_NUMVAL:  # Number.prototype.valueOf 0
             return unboxed(vm, this)
+        N_ENCODEPART | N_ENCODEURI | N_ESCAPE | N_DECODEPART | N_DECODEURI | N_UNESCAPE:  # encodeURIComponent 1, encodeURI 1, escape 1, decodeURIComponent 1, decodeURI 1, unescape 1
+            s = to_str(&vm, a0)
+            if vm.throwing:
+                return UNDEF
+            match id:
+                N_ENCODEPART | N_ENCODEURI:
+                    return uri_encode(&vm, s, URI_FREE if id == N_ENCODEPART else URI_KEPT, false)
+                N_ESCAPE:
+                    return uri_encode(&vm, s, URI_ESCAPE, true)
+                N_UNESCAPE:
+                    return uri_unescape(&vm, s)
+                _:
+                    return uri_decode(&vm, s, id == N_DECODEURI)
+            return UNDEF
         N_PARSEINT:  # parseInt 2
             s = to_text(&vm, a0).trim()
             base = iarg(&vm, at, n, 1, 0)
@@ -2068,6 +2151,14 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
                 define(&vm, addr(h), 0, a0, A_ALL)
             vm.depth = 0
             yes = json_write(&vm, h, 0, a0, a1 if is_callable(vm, a1) else UNDEF, only, gap, "", &out)
+            if vm.depth > MOST_DEEP and vm.throwing:      # around in a circle?
+                vm.depth = 0
+                e = vm.error
+                vm.throwing = false
+                from_library(&vm, "circle", [a0])
+                if not vm.throwing:
+                    vm.throwing = true
+                    vm.error = e
             vm.depth = 0
             return str_v(&vm, out) if yes and not vm.throwing else UNDEF
         # ------------------------------------------------ Map, Set
@@ -2126,6 +2217,9 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             return new_symbol(&vm, d)
         N_SYMDESC:  # $.symbol_text 0
             v = unboxed(vm, this)
+            if v >> 48 != G_SYM:
+                type_error(&vm, "Symbol.prototype.description requires that 'this' be a Symbol")
+                return UNDEF
             return symbol_text(vm, v)
         N_ERROR:  # Error 1
             p = vm.p_error
@@ -2198,8 +2292,14 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
                     return concat(&vm, x, y)
             return from_library(&vm, "replace_text", [this, a0, a1])
         N_RXFLAGS:  # $.regex_flags 0
+            if not is_obj(this) or class_of(vm, this) != C_REGEXP:
+                type_error(&vm, "Receiver is not a RegExp")
+                return UNDEF
             return flags_v(&vm, this)
         N_RXSOURCE:  # $.regex_source 0
+            if not is_obj(this) or class_of(vm, this) != C_REGEXP:
+                type_error(&vm, "Receiver is not a RegExp")
+                return UNDEF
             return vm.heap[addr(this) + O_EXTRA]
         # ------------------------------------------------ bytes
         N_BYTES:  # $.bytes 1
@@ -2218,6 +2318,8 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
                 vm.chars[p + i] = byte(x)
             return o
         N_LENOF:  # $.length_of 1
+            if not is_bytes(&vm, a0):
+                return UNDEF
             return small(vm.heap[addr(a0) + O_EXTRA])
         N_TYPED:  # $.typed 5
             # kind, prototype, the bytes it is a view of (or undefined: new ones), their first, how many elements
@@ -2225,6 +2327,11 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             kind = as_int(a0)
             from_ = iarg(&vm, at, n, 3, 0)
             k = iarg(&vm, at, n, 4, 0)
+            if vm.throwing:
+                return UNDEF
+            if is_obj(a2) and (not is_bytes(&vm, a2) or from_ < 0 or k < 0 or from_ + k * elem_size(kind) > vm.heap[addr(a2) + O_EXTRA] * elem_size(elem_kind(vm, addr(a2)))):
+                throw_error(&vm, "RangeError", "Invalid typed array length")
+                return UNDEF
             o = new_of(&vm, a1, C_BYTES)
             m = vm.heap[addr(o) + O_META] | (kind << E_SHIFT)
             put_raw(&vm, addr(o) + O_META, m)
@@ -2238,7 +2345,12 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             put_raw(&vm, addr(o) + O_EXTRA, k)
             return o
         N_COPYIN:  # $.copy_in 3
+            if not is_bytes(&vm, a0):
+                return UNDEF
             to = iarg(&vm, at, n, 2, 0)
+            if to < 0:
+                throw_error(&vm, "RangeError", "offset is out of bounds")
+                return UNDEF
             if is_obj(a1) and class_of(vm, a1) == C_BYTES and copy_same(&vm, addr(a0), to, addr(a1)):
                 return a0
             xs = list_like(&vm, a1)
@@ -2246,6 +2358,8 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
                 elem_set(&vm, addr(a0), to + i, xs[i])
             return a0
         N_BLIT:  # $.blit 5
+            if not is_bytes(&vm, a0):
+                return UNDEF
             if not (is_obj(arg(vm, at, n, 2)) and class_of(vm, arg(vm, at, n, 2)) == C_BYTES):
                 type_error(&vm, "these aren't bytes")
                 return UNDEF
@@ -2255,18 +2369,28 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             blit(&vm, addr(a0), as_int(a1), src, x, y)
             return a0
         N_COMPAREBYTES:  # $.compare_bytes 2
+            if not is_bytes(&vm, a0) or not is_bytes(&vm, a1):
+                return UNDEF
             return small(compare_bytes(vm, addr(a0), addr(a1)))
         N_FINDBYTES:  # $.find_bytes 3
+            if not is_bytes(&vm, a0) or not is_bytes(&vm, a1):
+                return UNDEF
             return small(find_bytes(vm, addr(a0), addr(a1), as_int(arg(vm, at, n, 2))))
         N_LATIN:  # $.latin 1
+            if not is_bytes(&vm, a0):
+                return UNDEF
             p = vm.heap[addr(a0) + O_DATA]
             k = vm.heap[addr(a0) + O_EXTRA]
             return one_byte_str(&vm, p, k)
         N_UNLATIN:  # $.unlatin 1
             return low_bytes(&vm, a0)
         N_HEX:  # $.hex 1
+            if not is_bytes(&vm, a0):
+                return UNDEF
             return hex_text(&vm, addr(a0))
         N_BASE64:  # $.base64 1
+            if not is_bytes(&vm, a0):
+                return UNDEF
             return base64_text(&vm, addr(a0))
         N_UTF8:  # $.utf8 1
             s = to_text(&vm, a0)
@@ -2274,6 +2398,8 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
         N_UNUTF8:  # $.text 1
             return str_v(&vm, utf8_clean(bytes_text(vm, a0)))
         N_SUBBYTES:  # $.sub_bytes 3
+            if not is_bytes(&vm, a0):
+                return UNDEF
             p = proto_of(vm, addr(a0))
             kind = elem_kind(vm, addr(a0))
             k = vm.heap[addr(a0) + O_EXTRA]
@@ -2522,7 +2648,7 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             vm.mono_low = mono_now(vm) + ms
             return UNDEF
         N_SLEEP:  # $.sleep 1
-            task.sleep(int(to_num(&vm, a0)) + 1)
+            task.sleep(whole_of(&vm, a0) + 1)
             return UNDEF
         N_DATED:  # $.dated 1
             # A Date's class, which Object.prototype.toString and libraries asking it go by.
@@ -2531,7 +2657,7 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             return UNDEF
         N_SECURE:  # $.random 1
             vm.diced = true
-            return bytes_of(&vm, crypto.random_bytes(int(to_num(&vm, a0))))
+            return bytes_of(&vm, crypto.random_bytes(whole_of(&vm, a0)))
         N_CRYPT:  # $.crypt 2
             return crypt(&vm, at, n)
         N_CRYPTED:  # $.crypted 1
@@ -2608,7 +2734,7 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             k = to_text(&vm, a0)
             x = bytes_text(vm, a1) if is_obj(a1) else to_text(&vm, a1)
             lv = vm.stack[at + 2]
-            level = int(to_num(&vm, lv)) if n > 2 and lv != UNDEF else 6
+            level = whole_of(&vm, lv) if n > 2 and lv != UNDEF else 6
             level = 6 if level < 0 else level
             return bytes_of(&vm, compress.gzip(x, level) if k == "gzip" else compress.zlib(x, level) if k == "zlib" else compress.deflate(x, level))
         N_EXPAND:  # $.expand 3
@@ -2616,7 +2742,7 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             k = to_text(&vm, a0)
             x = bytes_text(vm, a1)
             limit = vm.stack[at + 2]
-            most = int(to_num(&vm, limit))
+            most = whole_of(&vm, limit)
             r = compress.gunzip_max(x, most) if k == "gzip" else compress.unzlib_max(x, most) if k == "zlib" else compress.unzstd_max(x, most) if k == "zstd" else compress.inflate_max(x, most)
             match r:
                 Ok(out):
@@ -2702,6 +2828,8 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
                 return UNDEF
             return shared_at(&vm, a0, x, as_int(a1))
         N_EMPTY:  # $.empty 1
+            if not is_bytes(&vm, a0):
+                return UNDEF
             empty_bytes(&vm, addr(a0))
             return UNDEF
         N_MEM:  # $.memory 0
@@ -2726,6 +2854,26 @@ fn sym_name(vm: mut Vm, v: int) str:
     d = symbol_text(vm, v)
     return "" if d == UNDEF else text(&vm, d)
 
+fn is_whole(vm: Vm, v: int) bool:                # an array whose elements are its own to move about
+    return is_obj(v) and vm.heap[(v & LOW48) + O_META] & (0xFF | F_FROZEN) == C_ARRAY
+
+fn by_rule(vm: mut Vm, name: str, this: int, args: [int]) int:       # as the standard says it, step by step: prelude.js
+    k = str_v(&vm, name)
+    a = array_v(&vm, args)
+    return from_library(&vm, "by_rule", [k, this, a])
+
+# What an array's own method made, as the kind of array that it is: one of a class's (or a Proxy's), if that's what it came from.
+fn kin(vm: mut Vm, this: int, r: int, n: int) int:
+    if not is_obj(this) or class_of(vm, this) == C_ARRAY and proto_of(vm, addr(this)) == vm.p_array or class_of(vm, this) != C_ARRAY and not is_proxy(vm, this):
+        return r
+    return from_library(&vm, "adopt", [this, r, small(n)])
+
+fn is_bytes(vm: mut Vm, v: int) bool:
+    if is_obj(v) and class_of(vm, v) == C_BYTES:
+        return true
+    type_error(&vm, "argument must be a buffer")
+    return false
+
 fn list_like(vm: mut Vm, v: int) [int]:          # an array's, a string's or an array-like's elements
     if is_obj(v) and class_of(vm, v) == C_ARRAY:
         return items_of(vm, v)
@@ -2735,7 +2883,7 @@ fn list_like(vm: mut Vm, v: int) [int]:          # an array's, a string's or an 
     l = get(&vm, v, K_LENGTH)
     if l == UNDEF or vm.throwing:
         return out
-    k = int(to_num(&vm, l))
+    k = whole_of(&vm, l)
     for i in 0..k:
         x = get_item(&vm, v, small(i))
         out.push(x)
@@ -2752,7 +2900,7 @@ fn flags_v(vm: mut Vm, r: int) int:
 fn last_index(vm: mut Vm, r: int) int:
     k = vm.a_last
     v = get(&vm, r, k)
-    return int(to_num(&vm, v))
+    return whole_of(&vm, v)
 
 fn vm_exec(vm: Vm) int:
     return vm.a_exec
@@ -2782,9 +2930,11 @@ fn exec_as(vm: mut Vm, r: int, s0: int, all: bool) int:     # null, or what it f
     return match_result(&vm, id, s, caps) if all else TRUE
 
 fn rx_replace(vm: mut Vm, r: int, s0: int, w0: int) int:
-    if not is_obj(r) or class_of(vm, r) != C_REGEXP:
-        type_error(&vm, "Receiver is not a RegExp")
+    e = get(&vm, r, vm_exec(vm)) if is_obj(r) else UNDEF
+    if vm.throwing:
         return UNDEF
+    if not is_native(vm, e, N_EXEC) or class_of(vm, r) != C_REGEXP:
+        return from_library(&vm, "replace_by", [r, s0, w0])
     s = to_str(&vm, s0)
     w = w0
     if not vm.throwing and not is_callable(vm, w):

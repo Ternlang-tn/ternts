@@ -53,6 +53,8 @@ extern "unix.h":
         ai_addr, ai_next: ptr
     fn c_getaddrinfo(host: str, service: ptr, hints: mut Info, out: mut ptr) int = "getaddrinfo"
     fn c_freeaddrinfo(l: ptr) = "freeaddrinfo"
+    fn js_family(k: int) int
+    fn js_name_info(at: str, n: int, out: mut [byte], size: int) int
 
 extern "string.h":
     fn c_put(to: ptr, s: str, n: int) ptr = "memcpy"
@@ -452,8 +454,8 @@ fn name_of(fd: int, peer: bool) Place:
     return place_at(s)
 
 # getaddrinfo, on a pool thread: "4 1.2.3.4\n6 ::1", in the system's order.
-fn look_up(host: str) str:
-    hints = Info(0, 0, 1, 0, null, null)
+fn look_up(host: str, family: int, flags: int) str:
+    hints = Info(flags, js_family(family), 1, 0, null, null)
     l = null
     if c_getaddrinfo(host, null, &hints, &l) != 0:
         return ""
@@ -468,6 +470,15 @@ fn look_up(host: str) str:
         at = i.ai_next
     c_freeaddrinfo(l)
     return out
+
+fn name_info(host: str, port: int) (int, str):   # the other way: an address's name, and its port's
+    at = packed(Place(host, port, 6 if ":" in host else 4))
+    out = [byte(0)] * 1100
+    r = js_name_info(at, len(at), &out, len(out))
+    n = 0
+    while out[n] != byte(0):
+        n += 1
+    return r, out[0..n].to_str()
 
 # ---------------------------------------------------------------- opening
 

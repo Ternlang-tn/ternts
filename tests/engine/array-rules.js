@@ -1,0 +1,13 @@
+// Names, receivers and results of the standard's methods away from the usual path
+
+const t = (n, f) => { try { console.log(n, f()); } catch (e) { console.log(n, e.name, e.message); } }, AP = Array.prototype;
+t('splice obj', () => { const o = { length: 3, 0: 'a', 1: 'b', 2: 'c' }; const r = AP.splice.call(o, 1, 1, 'x', 'y'); return JSON.stringify([o, r]); });
+t('splice num', () => JSON.stringify(AP.splice.call(5, 0, 1))); t('splice null', () => AP.splice.call(null, 0, 1)); t('splice frozen', () => Object.freeze([1, 2]).splice(0, 1));
+for (const m of ['pop', 'shift', 'reverse', 'sort', 'unshift', 'push', 'fill', 'copyWithin']) { t(m + ' obj', () => { const o = { length: 2, 0: 'b', 1: 'a' }; const r = AP[m].call(o, m === 'sort' ? undefined : 1); return JSON.stringify([o, r === o ? 'o' : r]); }); t(m + ' frozen', () => AP[m].call(Object.freeze([2, 1]), m === 'sort' ? undefined : 1)); t(m + ' null', () => AP[m].call(null)); t(m + ' str', () => AP[m].call('ab', m === 'sort' ? undefined : 1)); }
+t('with out', () => [1].with(5, 1)); t('concat spread', () => JSON.stringify([1].concat({ length: 2, 0: 'a', 1: 'b', [Symbol.isConcatSpreadable]: true }, Object.assign([7, 8], { [Symbol.isConcatSpreadable]: false }))));
+t('concat obj', () => JSON.stringify(AP.concat.call({ a: 1 }, [2]))); t('holes', () => { const r = [1, , 3].slice(0); return 1 in r; }); t('holes concat', () => 1 in [1, , 3].concat([])); t('sort holes', () => { const r = [3, , 1].sort(); return [r.length, 2 in r].join(); });
+t('from this', () => { function C(n) { this.n = n; } const r = Array.from.call(C, { length: 2, 0: 'a', 1: 'b' }); return JSON.stringify(r) + (r instanceof C); }); t('of this', () => { function C(n) { this.n = n; } return JSON.stringify(Array.of.call(C, 5, 6)); }); t('of undefined', () => JSON.stringify(Array.of.call(undefined, 5)));
+t('own ctor', () => { const a = [1, 2]; a.constructor = undefined; return a.map((x) => x).length; }); t('split limit', () => 'a1b2c'.split(/(\d)/, 3).join('|'));
+class N extends RegExp { exec(s) { const m = super.exec(s); return m && Object.assign(m, { groups: { q: 'Q' } }); } } t('groups', () => 'abc'.replace(new N('(b)'), "<$<q>$1$&$`$'$$$2$01>"));
+t('replace fn args', () => 'xaybz'.replace(new N('([ab])', 'g'), (...a) => JSON.stringify(a))); t('exec bad', () => { const r = /a/; r.exec = () => 5; return r.test('a'); }); t('exec bad replace', () => { const r = /a/; r.exec = () => 5; return 'a'.replace(r, 'b'); });
+t('lastIndex search', () => { const r = /b/g; r.lastIndex = 2; return ['abc'.search(r), r.lastIndex].join(); }); t('replace obj', () => RegExp.prototype[Symbol.replace].call({ flags: '', exec: () => null }, 'abc', 'x'));

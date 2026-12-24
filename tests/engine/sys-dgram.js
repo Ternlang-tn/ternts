@@ -29,7 +29,7 @@ async function main() {
   let got = [];
   a.on('message', (m) => { got.push(+m); });
   for (let i = 0; i < 100; i++) b.send(String(i), port);
-  await new Promise((y) => setTimeout(y, 200));
+  for (let i = 0; i < 100 && got.length < 100; i++) await new Promise((y) => setTimeout(y, 50));
   out(got.length, got[0], got[99]);
   a.removeAllListeners('message');
 

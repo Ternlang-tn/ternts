@@ -1,0 +1,154 @@
+# encodeURIComponent, encodeURI and escape, and what undoes them.
+const URI_FREE = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()"
+const URI_KEPT = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'();/?:@&=+$,#"
+const URI_SIGNS = ";/?:@&=+$,#"          # decodeURI leaves these as they were written
+const URI_ESCAPE = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789@*_+-./"
+const URI_HEX = "0123456789ABCDEF"
+
+fn uri_wrong(vm: mut Vm) int:
+    throw_error(&vm, "URIError", "URI malformed")
+    return UNDEF
+
+fn uri_byte(vm: mut Vm, o: int, b: int) int:     # %XX at o
+    vm.chars[o] = byte(37)
+    vm.chars[o + 1] = byte(URI_HEX.byte(b >> 4))
+    vm.chars[o + 2] = byte(URI_HEX.byte(b & 15))
+    return o + 3
+
+# `free`: what stays; `old`: escape's way, %XX of a unit and %uXXXX.
+fn uri_encode(vm: mut Vm, s: int, free: str, old: bool) int:
+    p = flat(&vm, s)
+    n = vm.heap[p + 1]
+    ok = [false] * 128
+    for i in 0..len(free):
+        ok[free.byte(i)] = true
+    i = 0
+    if vm.heap[p] == S_ONE:
+        at = vm.heap[p + 2]
+        while i < n and int(vm.chars[at + i]) < 128 and ok[int(vm.chars[at + i])]:
+            i += 1
+        if i == n:
+            return s
+    i = 0
+    start = vm.ctop
+    o = start
+    while i < n:
+        c = unit(vm, p, i)
+        i += 1
+        if c < 128 and ok[c]:
+            vm.chars[o] = byte(c)
+            o += 1
+        elif old:
+            if c < 256:
+                o = uri_byte(&vm, o, c)
+            else:
+                vm.chars[o] = byte(37)
+                vm.chars[o + 1] = byte(117)
+                for k in 0..4:
+                    vm.chars[o + 2 + k] = byte(URI_HEX.byte((c >> (12 - k * 4)) & 15))
+                o += 6
+        else:
+            if c & 0xF800 == 0xD800:
+                d = unit(vm, p, i) if c < 0xDC00 and i < n else 0
+                if d & 0xFC00 != 0xDC00:
+                    return uri_wrong(&vm)
+                i += 1
+                c = 0x10000 + ((c - 0xD800) << 10) + (d - 0xDC00)
+            if c < 128:
+                o = uri_byte(&vm, o, c)
+            elif c < 0x800:
+                o = uri_byte(&vm, o, 192 | (c >> 6))
+            elif c < 0x10000:
+                o = uri_byte(&vm, o, 224 | (c >> 12))
+            else:
+                o = uri_byte(&vm, o, 240 | (c >> 18))
+                o = uri_byte(&vm, o, 128 | ((c >> 12) & 63))
+            if c >= 0x800:
+                o = uri_byte(&vm, o, 128 | ((c >> 6) & 63))
+            if c >= 128:
+                o = uri_byte(&vm, o, 128 | (c & 63))
+    vm.ctop = o
+    return str_cell(&vm, S_ONE, o - start, start)
+
+fn uri_hex(vm: Vm, p: int, i: int, digits: int) int:     # so many hex digits' value, or -1
+    if i + digits > vm.heap[p + 1]:
+        return -1
+    x = 0
+    for k in i..i + digits:
+        c = unit(vm, p, k)
+        d = c - 48 if c >= 48 and c < 58 else (c | 32) - 87 if (c | 32) >= 97 and (c | 32) < 103 else -1
+        if d < 0:
+            return -1
+        x = x << 4 | d
+    return x
+
+fn uri_plain(vm: Vm, p: int) int:                # where the first % is, or -1
+    for i in 0..vm.heap[p + 1]:
+        if unit(vm, p, i) == 37:
+            return i
+    return -1
+
+fn uri_unescape(vm: mut Vm, s: int) int:
+    p = flat(&vm, s)
+    if uri_plain(vm, p) < 0:
+        return s
+    n = vm.heap[p + 1]
+    out: [int] = []
+    i = 0
+    while i < n:
+        c = unit(vm, p, i)
+        i += 1
+        if c == 37:
+            x = uri_hex(vm, p, i + 1, 4) if i < n and unit(vm, p, i) == 117 else -1
+            if x >= 0:
+                c = x
+                i += 5
+            else:
+                x = uri_hex(vm, p, i, 2)
+                if x >= 0:
+                    c = x
+                    i += 2
+        out.push(c)
+    return units_v(&vm, out)
+
+fn uri_decode(vm: mut Vm, s: int, signs: bool) int:
+    p = flat(&vm, s)
+    if uri_plain(vm, p) < 0:
+        return s
+    n = vm.heap[p + 1]
+    out: [int] = []
+    i = 0
+    while i < n:
+        c = unit(vm, p, i)
+        i += 1
+        if c != 37:
+            out.push(c)
+            continue
+        c = uri_hex(vm, p, i, 2)
+        i += 2
+        if c < 0:
+            return uri_wrong(&vm)
+        if c < 128:
+            if signs and chr(c) in URI_SIGNS:
+                for k in i - 3..i:
+                    out.push(unit(vm, p, k))
+            else:
+                out.push(c)
+            continue
+        more = 1 if c >= 0xC2 and c < 0xE0 else 2 if c >= 0xE0 and c < 0xF0 else 3 if c >= 0xF0 and c < 0xF5 else 0
+        if more == 0:
+            return uri_wrong(&vm)
+        c = c & (63 >> more)
+        for k in 0..more:
+            d = uri_hex(vm, p, i + 1, 2) if i < n and unit(vm, p, i) == 37 else -1
+            if d < 0 or d & 192 != 128:
+                return uri_wrong(&vm)
+            c = c << 6 | (d & 63)
+            i += 3
+        if more == 2 and (c < 0x800 or c & 0xF800 == 0xD800) or more == 3 and (c < 0x10000 or c > 0x10FFFF):
+            return uri_wrong(&vm)
+        if c >= 0x10000:
+            out.push(0xD800 + ((c - 0x10000) >> 10))
+            c = 0xDC00 + ((c - 0x10000) & 1023)
+        out.push(c)
+    return units_v(&vm, out)

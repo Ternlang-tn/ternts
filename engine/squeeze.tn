@@ -1,0 +1,500 @@
+# Deflate (raw, zlib, gzip) made piece by piece, as zlib does: what is written comes out when a block is full or when a
+# flush asks for it. (Whole buffers with nothing special asked for go to std's compress.) Brotli is in brotli.tn, on the
+# same matches and the same bits.
+import binary
+import os
+
+const F_PARTIAL = 1                  # zlib's flushes
+const F_SYNC = 2
+const F_FULL = 3
+const F_FINISH = 4
+const F_BLOCK = 5
+
+const HASH_BITS = 15
+const NEAR_END = 262                 # with less than this ahead, more input could make a longer match
+# by level: a match this long is searched after less, this long isn't bettered by waiting, this long ends the search; tries
+const GOOD = [0, 4, 4, 4, 4, 8, 8, 8, 32, 32]
+const LAZY = [0, 0, 0, 0, 4, 16, 16, 32, 128, 258]
+const NICE = [0, 8, 16, 32, 16, 32, 128, 128, 258, 258]
+const TRIES = [0, 4, 8, 32, 16, 32, 128, 256, 1024, 4096]
+
+struct Packer:
+    kind, level, window, strategy, room: int     # room: this many matches and letters make a block
+    buf: str                         # the window and what isn't packed yet
+    at, start, hashed: int           # packed up to; where the block began; known to the hash up to
+    head, prev: [int]                # the last place of each hash; each place's one before
+    took: [int]                      # the block: a letter, or length << 16 | distance
+    out: [byte]
+    acc, held: int                   # bits on their way out, the first lowest
+    sum, total: int
+    begun, over: bool
+    flushed: int                     # the last flush, if nothing came since; or -1
+    dict: str
+    lits, dists: [int]               # how often each is in the block
+    b: Squeezer
+
+fn new_packer(kind: int, level: int, window: int, strategy: int, memory: int, dict: str) Packer:
+    l = 6 if level < 0 else level
+    w = 1 << (9 if window == 8 and kind != Z_BROTLI else window)
+    p = Packer(kind, l, w, strategy, (1 << (memory + 6)) - 1, "", 0, 0, 0, [-1] * (1 << HASH_BITS), [0] * w if kind != Z_BROTLI else [0] * 4096, [], [], 0, 0, 1 if kind == Z_ZLIB else 0, 0, false, false, -1, dict, [0] * 286, [0] * 30, new_squeezer())
+    if dict != "":
+        p.buf = dict[max(0, len(dict) - w + NEAR_END)..]
+        p.at = len(p.buf)
+        p.start = p.at
+        n = p.at
+        hash_to(&p, n)
+    return p
+
+# ---------------------------------------------------------------- bits
+
+fn put_bits(p: mut Packer, x: int, n: int):      # 32 at most
+    a = p.acc | (x << p.held)
+    h = p.held + n
+    while h >= 8:
+        p.out.push(byte(a & 255))
+        a = a >> 8
+        h -= 8
+    p.acc = a
+    p.held = h
+
+fn whole_byte(p: mut Packer):
+    if p.held > 0:
+        p.out.push(byte(p.acc & 255))
+    p.acc = 0
+    p.held = 0
+
+# The lengths of a Huffman code for symbols so often used, none longer than `limit`.
+fn code_lengths(count: [int], n: int, limit: int) [int]:
+    lens = [0] * n
+    used: [int] = []
+    for i in 0..n:
+        if count[i] > 0:
+            used.push(i)
+    m = len(used)
+    if m == 0:
+        return lens
+    if m == 1:
+        lens[used[0]] = 1
+        return lens
+    least = 1
+    while true:
+        # Sorted by count (and symbol below it), then the two smallest joined again and again: the joined ones come in order.
+        keys: [int] = []
+        for s in used:
+            keys.push((max(count[s], least) << 16) | s)
+        keys = keys.sorted()
+        weight = [0] * (2 * m)
+        up = [0] * (2 * m)
+        for i in 0..m:
+            weight[i] = keys[i] >> 16
+        a = 0
+        b = m
+        for k in m..2 * m - 1:
+            for z in 0..2:
+                x = 0
+                if a < m and (b >= k or weight[a] <= weight[b]):
+                    x = a
+                    a += 1
+                else:
+                    x = b
+                    b += 1
+                weight[k] += weight[x]
+                up[x] = k
+        deep = [0] * (2 * m)
+        most = 0
+        i = 2 * m - 3
+        while i >= 0:
+            deep[i] = deep[up[i]] + 1
+            if i < m:
+                lens[keys[i] & 0xFFFF] = deep[i]
+                most = max(most, deep[i])
+            i -= 1
+        if most <= limit:
+            return lens
+        least *= 2                               # (rare ones made less rare: a flatter tree)
+    return lens
+
+# The codes that go with lengths, their bits turned round: code << 8 | length.
+fn codes_for(lens: [int]) [int]:
+    count = [0] * 17
+    for l in lens:
+        count[l] += 1
+    count[0] = 0
+    next_ = [0] * 18
+    for l in 1..17:
+        next_[l + 1] = (next_[l] + count[l]) << 1
+    out: [int] = []
+    for l in lens:
+        c = next_[l]
+        next_[l] = c + 1
+        r = 0
+        for z in 0..l:
+            r = (r << 1) | ((c >> z) & 1)
+        out.push((r << 8) | l)
+    return out
+
+# ---------------------------------------------------------------- matches
+
+fn hash_to(p: mut Packer, end: int):             # places before `end` that have four bytes are known from now on
+    stop = min(end, len(p.buf) - 3)
+    while stop > len(p.prev) and len(p.prev) < p.b.most:
+        more_places(&p)
+    i = p.hashed
+    mask = len(p.prev) - 1
+    short = 0xFFFFFF if p.kind != Z_BROTLI else 0xFFFFFFFF
+    while i < stop:
+        h = (((binary.u32le(p.buf, i) & short) * 0x9E3779B1) & 0xFFFFFFFF) >> (32 - HASH_BITS)
+        p.prev[i & mask] = p.head[h]
+        p.head[h] = i
+        i += 1
+    p.hashed = max(p.hashed, i)
+
+fn same_run(s: str, a: int, b: int, most: int) int:      # how many bytes are the same from a and from b on
+    n = 0
+    while n + 8 <= most:
+        x = binary.u64le(s, a + n) ^ binary.u64le(s, b + n)
+        if x != 0:
+            while x & 255 == 0:
+                x = x >> 8
+                n += 1
+            return n
+        n += 8
+    while n < most and s.byte(a + n) == s.byte(b + n):
+        n += 1
+    return n
+
+# The longest match for what is at `at`, longer than `least`: length << 32 | distance, or 0.
+fn longest(p: mut Packer, at: int, least: int, tries: int, nice: int) int:
+    size = len(p.buf)
+    most = min(258 if p.kind != Z_BROTLI else 65535, size - at)
+    if most < 4 or most <= least:
+        return 0
+    hash_to(&p, at + 1)
+    mask = len(p.prev) - 1
+    far = at - (p.window - NEAR_END if p.kind != Z_BROTLI else min(p.window, len(p.prev)) - 16)
+    best = least
+    dist = 0
+    c = p.prev[at & mask]
+    left = tries
+    end = p.buf.byte(at + best)
+    while c >= 0 and c >= far and left > 0:
+        if p.buf.byte(c + best) == end:
+            n = same_run(p.buf, c, at, most)
+            if n > best:
+                best = n
+                dist = at - c
+                if n >= nice or n >= most:
+                    break
+                end = p.buf.byte(at + best)
+        d = p.prev[c & mask]
+        if d >= c:
+            break
+        c = d
+        left -= 1
+    return 0 if dist == 0 else (best << 32) | dist
+
+# What is behind the window goes.
+fn slide(p: mut Packer):
+    keep_ = len(p.prev)
+    by = min(p.at / keep_ - 1, p.start / keep_) * keep_      # (whole windows, so that prev's places stay)
+    if by < keep_ * 2:
+        return
+    p.buf = p.buf[by..]
+    p.at -= by
+    p.start -= by
+    p.b.from_ -= by
+    p.b.base += by
+    p.hashed -= by
+    for i in 0..len(p.head):
+        p.head[i] = max(p.head[i] - by, -1)
+    for i in 0..len(p.prev):
+        p.prev[i] = max(p.prev[i] - by, -1)
+
+# ---------------------------------------------------------------- blocks
+
+const LEN_CODE = coded(LEN_BASE, 259)            # which code a length has; a distance up to 256, and above by its upper bits
+const DIST_CODE = coded(DIST_BASE, 32769)
+
+fn coded(base: [int], n: int) [byte]:
+    out = [byte(0)] * n
+    k = 0
+    for i in 0..n:
+        while k + 1 < len(base) and base[k + 1] <= i:
+            k += 1
+        out[i] = byte(k)
+    return out
+
+fn letter(p: mut Packer, c: int):
+    p.took.push(c)
+    p.lits[c] += 1
+
+fn pair(p: mut Packer, length: int, dist: int):
+    p.took.push((length << 16) | dist)
+    p.lits[257 + int(LEN_CODE[length])] += 1
+    p.dists[int(DIST_CODE[dist])] += 1
+
+const PLAIN_LENS: [int] = plain_lens()
+
+fn plain_lens() [int]:
+    out: [int] = []
+    for i in 0..288:
+        out.push(8 if i < 144 or i >= 280 else 9 if i < 256 else 7)
+    return out
+
+fn put_stored(p: mut Packer, last: bool):
+    i = p.start
+    while true:
+        n = min(65535, p.at - i)
+        put_bits(&p, 1 if last and i + n == p.at else 0, 3)
+        whole_byte(&p)
+        put_bits(&p, n | ((n ^ 0xFFFF) << 16), 32)
+        for k in i..i + n:
+            p.out.push(byte(p.buf.byte(k)))
+        i += n
+        if i >= p.at:
+            break
+
+fn end_block(p: mut Packer, last: bool):         # in the way that takes the least room
+    bit = 1 if last else 0
+    if p.level == 0:
+        put_stored(&p, last)
+    else:
+        p.lits[256] += 1
+        ll = code_lengths(p.lits, 286, 15)
+        dl = code_lengths(p.dists, 30, 15)
+        nl = 286
+        while nl > 257 and ll[nl - 1] == 0:
+            nl -= 1
+        nd = 30
+        while nd > 1 and dl[nd - 1] == 0:
+            nd -= 1
+        both = ll[0..nl]
+        both.extend(dl[0..nd])
+        runs = run_lengths(both)
+        rc = [0] * 19
+        for r in runs:
+            rc[r & 31] += 1
+        if rc.filter(fn(x) x > 0).len() == 1:        # (a code of one symbol isn't allowed here)
+            rc[0 if rc[0] == 0 else 1] = 1
+        rl = code_lengths(rc, 19, 7)
+        nr = 19
+        while nr > 4 and rl[LENS_ORDER[nr - 1]] == 0:
+            nr -= 1
+        extra = 0
+        for i in 0..29:
+            extra += p.lits[257 + i] * LEN_BITS[i]
+        for i in 0..30:
+            extra += p.dists[i] * DIST_BITS[i]
+        dyn = 17 + nr * 3 + extra
+        for r in runs:
+            dyn += rl[r & 31] + (2 if r & 31 == 16 else 3 if r & 31 == 17 else 7 if r & 31 == 18 else 0)
+        fixed = 3 + extra
+        for i in 0..286:
+            dyn += p.lits[i] * ll[i]
+            fixed += p.lits[i] * PLAIN_LENS[i]
+        for i in 0..30:
+            dyn += p.dists[i] * dl[i]
+            fixed += p.dists[i] * 5
+        size = p.at - p.start
+        if p.strategy != 4 and (size + 5 * (size / 65535 + 1)) * 8 <= min(dyn, fixed):
+            put_stored(&p, last)
+        elif p.strategy == 4 or fixed <= dyn:
+            put_bits(&p, bit | 2, 3)
+            put_codes(&p, codes_for(PLAIN_LENS), codes_for([5] * 30))
+        else:
+            put_bits(&p, bit | 4, 3)
+            put_bits(&p, (nl - 257) | ((nd - 1) << 5) | ((nr - 4) << 10), 14)
+            for i in 0..nr:
+                put_bits(&p, rl[LENS_ORDER[i]], 3)
+            rcodes = codes_for(rl)
+            for r in runs:
+                c = rcodes[r & 31]
+                put_bits(&p, c >> 8, c & 255)
+                if r & 31 >= 16:
+                    put_bits(&p, r >> 5, 2 if r & 31 == 16 else 3 if r & 31 == 17 else 7)
+            put_codes(&p, codes_for(ll), codes_for(dl))
+    p.lits = [0] * 286
+    p.dists = [0] * 30
+    p.took = []
+    p.start = p.at
+
+fn put_codes(p: mut Packer, lc: [int], dc: [int]):
+    took = p.took
+    p.took = []
+    for t in took:
+        if t < 256:
+            c = lc[t]
+            put_bits(&p, c >> 8, c & 255)
+            continue
+        n = t >> 16
+        d = t & 0xFFFF
+        i = int(LEN_CODE[n])
+        c = lc[257 + i]
+        put_bits(&p, (c >> 8) | ((n - LEN_BASE[i]) << (c & 255)), (c & 255) + LEN_BITS[i])
+        i = int(DIST_CODE[d])
+        c = dc[i]
+        put_bits(&p, (c >> 8) | ((d - DIST_BASE[i]) << (c & 255)), (c & 255) + DIST_BITS[i])
+    put_bits(&p, lc[256] >> 8, lc[256] & 255)
+
+# Code lengths as the header has them: 16 repeats the last one 3 to 6 times, 17 and 18 are 3 to 10 and 11 to 138 zeros;
+# how many more is above the lowest five bits.
+fn run_lengths(lens: [int]) [int]:
+    out: [int] = []
+    i = 0
+    while i < len(lens):
+        l = lens[i]
+        n = 1
+        while i + n < len(lens) and lens[i + n] == l:
+            n += 1
+        i += n
+        if l != 0:
+            out.push(l)
+            n -= 1
+        while n >= 3:
+            k = min(n, 6 if l != 0 else 138)
+            out.push(16 | ((k - 3) << 5) if l != 0 else 17 | ((k - 3) << 5) if k < 11 else 18 | ((k - 11) << 5))
+            n -= k
+        for z in 0..n:
+            out.push(l)
+    return out
+
+# ---------------------------------------------------------------- packing
+
+fn pack_some(p: mut Packer, end: int):           # up to `end`, or a little over it
+    size = len(p.buf)
+    if p.level == 0:
+        while p.at < end:
+            n = min(end - p.at, 65535 - (p.at - p.start))
+            p.at += n
+            if p.at - p.start == 65535 and p.at < size:
+                end_block(&p, false)
+        return
+    good = GOOD[p.level]
+    lazy = LAZY[p.level]
+    nice = NICE[p.level]
+    tries = TRIES[p.level]
+    while p.at < end:
+        at = p.at
+        m = 0
+        if p.strategy == 3:                      # (runs only)
+            n = same_run(p.buf, at - 1, at, min(258, size - at)) if at > 0 else 0
+            m = (n << 32) | 1 if n >= 3 else 0
+        elif p.strategy != 2:
+            m = longest(&p, at, 2, tries, nice)
+        n = m >> 32
+        if n == 3 and m & 0xFFFFFFFF > 4096 or n <= 5 and p.strategy == 1:
+            n = 0
+        if n < 3:
+            letter(&p, p.buf.byte(at))
+            p.at = at + 1
+        else:
+            while n < lazy and at + 1 < size:        # does waiting for one more letter give a longer one?
+                m2 = longest(&p, at + 1, n, tries / 4 if n >= good else tries, nice)
+                if m2 == 0:
+                    break
+                letter(&p, p.buf.byte(at))
+                at += 1
+                m = m2
+                n = m >> 32
+            pair(&p, n, m & 0xFFFFFFFF)
+            p.at = at + n
+            if lazy == 0 and n > nice:           # (the fast ones don't look at all of it)
+                p.hashed = max(p.hashed, p.at)
+        if len(p.took) >= p.room:
+            end_block(&p, false)
+
+# The next piece of input, and what is to come out: gives that.
+fn pack_more(p: mut Packer, s: str, flush: int) str:
+    if p.kind == Z_BROTLI:
+        return squeeze_more(&p, s, flush)
+    if not p.begun:
+        p.begun = true
+        if p.kind == Z_GZIP:
+            for x in [31, 139, 8, 0, 0, 0, 0, 0, 2 if p.level == 9 else 4 if p.level < 2 or p.strategy >= 2 else 0, 19 if os.name() == "macos" else 10 if os.name() == "windows" else 3]:
+                p.out.push(byte(x))
+        elif p.kind == Z_ZLIB:
+            bits = 8
+            while 1 << bits < p.window:
+                bits += 1
+            h = ((8 | ((bits - 8) << 4)) << 8) | ((0 if p.level < 2 or p.strategy >= 2 else 1 if p.level < 6 else 2 if p.level == 6 else 3) << 6) | (32 if p.dict != "" else 0)
+            h += 31 - h % 31
+            p.out.push(byte(h >> 8))
+            p.out.push(byte(h & 255))
+            if p.dict != "":
+                put_sum(&p, sum_of(Z_ZLIB, 1, p.dict))
+    if s == "" and (p.over or flush != F_FINISH and rank(flush) <= rank(p.flushed)):
+        return taken_out(&p)
+    p.flushed = flush
+    if s != "":
+        p.sum = sum_of(p.kind, p.sum, s)
+        p.total += len(s)
+        p.buf += s
+    if flush == 0:
+        pack_some(&p, len(p.buf) - NEAR_END)
+    else:
+        pack_some(&p, len(p.buf))
+        if flush == F_FINISH:
+            end_block(&p, true)
+            whole_byte(&p)
+            if p.kind == Z_GZIP:
+                x = p.sum
+                put_bits(&p, x, 32)
+                x = p.total & 0xFFFFFFFF
+                put_bits(&p, x, 32)
+            elif p.kind == Z_ZLIB:
+                x = p.sum
+                put_sum(&p, x)
+            p.over = true
+        else:
+            if p.at > p.start:
+                end_block(&p, false)
+            if flush == F_PARTIAL:
+                put_bits(&p, 2, 10)              # an empty block of fixed codes
+            elif flush != F_BLOCK:
+                put_bits(&p, 0, 3)
+                whole_byte(&p)
+                put_bits(&p, 0xFFFF0000, 32)
+            if flush == F_FULL:                  # who comes in here needs nothing from before
+                p.head = [-1] * len(p.head)
+                p.hashed = p.at
+    slide(&p)
+    return taken_out(&p)
+
+fn rank(flush: int) int:
+    return -1 if flush < 0 else flush * 2 - (9 if flush > 4 else 0)
+
+fn put_sum(p: mut Packer, x: int):
+    for i in 0..4:
+        p.out.push(byte((x >> (24 - i * 8)) & 255))
+
+fn taken_out(p: mut Packer) str:
+    s = p.out.to_str()
+    p.out = []
+    return s
+
+fn sum_of(kind: int, was: int, s: str) int:
+    n = len(s)
+    i = 0
+    if kind == Z_GZIP:
+        c = was ^ 0xFFFFFFFF
+        while i + 4 <= n:
+            c = c ^ binary.u32le(s, i)
+            c = CRC[768 + (c & 255)] ^ CRC[512 + ((c >> 8) & 255)] ^ CRC[256 + ((c >> 16) & 255)] ^ CRC[c >> 24]
+            i += 4
+        while i < n:
+            c = CRC[(c ^ s.byte(i)) & 255] ^ (c >> 8)
+            i += 1
+        return c ^ 0xFFFFFFFF
+    if kind != Z_ZLIB:
+        return was
+    a = was & 0xFFFF
+    b = was >> 16
+    while i < n:
+        m = min(n, i + 65536)
+        for k in i..m:
+            a += s.byte(k)
+            b += a
+        i = m
+        a = a % 65521
+        b = b % 65521
+    return (b << 16) | a

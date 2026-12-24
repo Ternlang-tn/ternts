@@ -50,6 +50,7 @@ struct Unpacker:
     copy, distance: int              # of the copy that is under way
     tabs: [int]                      # Huffman tables, one after the other
     dist_at: int
+    dict: str                        # what zlib's "dictionary" is, or ""
     b: Brotli
 
 struct Brotli:
@@ -64,9 +65,19 @@ struct Brotli:
     data: str                        # the standard's (brotli_data.tn)
     transforms: [int]                # where each one is in it
 
-fn new_unpacker(kind: int) Unpacker:
+fn new_unpacker(kind: int, dict: str) Unpacker:
     b = Brotli(0, false, [16, 15, 11, 4], 0, [], [], [], [], [], [], 0, 0, [], [], [], [], [], [], "", [])
-    return Unpacker(kind, U_BLOCK if kind == Z_RAW else U_HEAD, "", 0, 0, 0, [byte(0)] * 32768, 0, 0, 1 if kind == Z_ZLIB else 0, 0, 32768, "", false, false, 0, 0, 0, [], 0, b)
+    u = Unpacker(kind, U_BLOCK if kind == Z_RAW else U_HEAD, "", 0, 0, 0, [byte(0)] * 32768, 0, 0, 1 if kind == Z_ZLIB else 0, 0, 32768, "", false, false, 0, 0, 0, [], 0, dict, b)
+    if kind == Z_RAW:
+        put_dict(&u)
+    return u
+
+fn put_dict(u: mut Unpacker):                    # it's as if it had been before the first byte
+    n = min(len(u.dict), 32768)
+    for i in 0..n:
+        u.out[i] = byte(u.dict.byte(len(u.dict) - n + i))
+    u.n = n
+    u.summed = n
 
 # ---------------------------------------------------------------- bits
 
@@ -185,7 +196,12 @@ fn unpack_piece(u: mut Unpacker) int:
         p = u.pos
         b = u.bits
         h = u.held
+        n = u.n
+        head = u.state == U_HEAD
         ok = brotli_step(&u, end) if u.kind == Z_BROTLI else inflate_step(&u, end)
+        if head and u.n != n:                    # (a dictionary: it's behind the window's edge, not a part of what comes out)
+            start += u.n - n
+            end += u.n - n
         if u.error != "":
             return start
         if not ok:
@@ -348,7 +364,15 @@ fn head_step(u: mut Unpacker) bool:
         if a >> 4 > 7:
             return wrong(&u, "invalid window size")
         if b & 32 != 0:
-            return wrong(&u, "Missing dictionary")
+            if u.dict == "":
+                return wrong(&u, "Missing dictionary")
+            x = bits_of(&u, 32)
+            if x < 0:
+                return false
+            y = sum_of(Z_ZLIB, 1, u.dict)
+            if x != (y >> 24) | ((y >> 8) & 0xFF00) | ((y & 0xFF00) << 8) | ((y & 255) << 24):
+                return wrong(&u, "Bad dictionary")
+            put_dict(&u)
         u.state = U_BLOCK
         return true
     if a != 31 or b != 139:
@@ -587,7 +611,9 @@ const BR_CELL_COPY = [0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16]
 const BR_WORDS = [0, 0, 0, 0, 10, 10, 11, 11, 10, 10, 10, 10, 10, 9, 9, 8, 7, 7, 8, 7, 7, 6, 6, 5, 5]     # bits of how many there are of each length
 const BR_CONTEXTS = 122784
 const BR_TRANSFORMS = 124832
-const BR_BAD = "Decompression failed"
+fn br_bad(why: int) str:                         # by Google's decoder's numbers for what is wrong; zlib.js has their names
+    return f"brotli {why}"
+
 
 fn brotli_data() str:
     match compress.inflate(crypto.base64_decode(BROTLI_DATA)):
@@ -643,7 +669,7 @@ fn window_step(u: mut Unpacker) bool:
             if x < 0:
                 return false
             if x == 1:
-                return wrong(&u, BR_BAD)
+                return wrong(&u, br_bad(13))
             w = 17 if x == 0 else 8 + x
     u.window = 1 << w
     u.state = U_META
@@ -679,7 +705,7 @@ fn read_code(u: mut Unpacker, size: int) int:
             if s < 0:
                 return -1
             if s >= size or s in named:
-                return -2
+                return -4 if s >= size else -5
             named.push(s)
         if k == 1:
             return one_symbol(&u, named[0])
@@ -715,7 +741,7 @@ fn read_code(u: mut Unpacker, size: int) int:
             only = BR_LENS_ORDER[i]
         i += 1
     if space < 0 or codes != 1 and space != 0:
-        return -2
+        return -6
     t: [int] = []
     if codes == 1:
         for z in 0..32:
@@ -757,14 +783,14 @@ fn read_code(u: mut Unpacker, size: int) int:
             again = (again - 2) << x
         again += y + 3
         if s + again - old > size:
-            return -2
+            return -7
         for z in old..again:
             lens[s] = what
             s += 1
         if what > 0:
             space -= (again - old) << (15 - what)
     if space != 0:
-        return -2
+        return -7
     at, left = huffman(&u.tabs, lens, 0, size, BR_ROOT)
     return at
 
@@ -813,7 +839,7 @@ fn context_map(u: mut Unpacker, size: int) (int, [int]):
             return -1, []
         i += (1 << s) + x
         if i > size:
-            return -2, []
+            return -8, []
     x = bits_of(&u, 1)
     if x < 0:
         return -1, []
@@ -832,11 +858,11 @@ fn context_map(u: mut Unpacker, size: int) (int, [int]):
     return trees, map
 
 fn short_or_bad(u: mut Unpacker, x: int) bool:
-    return wrong(&u, BR_BAD) if x == -2 else false
+    return wrong(&u, br_bad(0 - x)) if x <= -2 else false
 
 fn at_end(u: mut Unpacker) bool:                 # what is left of the last byte must be zeros
     u.state = U_OVER
-    return to_byte(&u) == 0 or wrong(&u, BR_BAD)
+    return to_byte(&u) == 0 or wrong(&u, br_bad(15))
 
 fn meta_step(u: mut Unpacker) bool:
     if u.last:
@@ -865,9 +891,11 @@ fn meta_step(u: mut Unpacker) bool:
                 return false
             size = size | (y << (i * 8))
             if i > 0 and i == n - 1 and y == 0:
-                return wrong(&u, BR_BAD)
-        if x != 0 or to_byte(&u) != 0:
-            return wrong(&u, BR_BAD)
+                return wrong(&u, br_bad(3))
+        if x != 0:
+            return wrong(&u, br_bad(2))
+        if to_byte(&u) != 0:
+            return wrong(&u, br_bad(14))
         u.left = 0 if n == 0 else size + 1
         u.last = last == 1
         u.state = U_SKIP
@@ -879,14 +907,14 @@ fn meta_step(u: mut Unpacker) bool:
             return false
         size = size | (y << (i * 4))
         if i > 3 and i == k + 3 and y == 0:
-            return wrong(&u, BR_BAD)
+            return wrong(&u, br_bad(1))
     if last == 0:
         x = bits_of(&u, 1)
         if x < 0:
             return false
         if x == 1:
             if to_byte(&u) != 0:
-                return wrong(&u, BR_BAD)
+                return wrong(&u, br_bad(14))
             u.left = size + 1
             u.state = U_STORED
             return true
@@ -983,7 +1011,7 @@ fn switch_block(u: mut Unpacker, g: int) int:
     if t >= u.b.types[g]:
         t -= u.b.types[g]
     if t >= u.b.types[g]:
-        return -2
+        return -31
     u.b.prev[g] = was
     u.b.cur[g] = t
     u.b.count[g] = n
@@ -1009,7 +1037,7 @@ fn command_step(u: mut Unpacker) bool:
     u.copy = BR_COPY_BASE[c] + y
     u.b.near = s < 128
     if u.b.insert > u.left:
-        return wrong(&u, BR_BAD)
+        return wrong(&u, br_bad(9))
     u.left -= u.b.insert
     u.state = U_LITERALS
     return true
@@ -1087,7 +1115,7 @@ fn distance_step(u: mut Unpacker) bool:
     if not u.b.near:
         u.b.count[2] -= 1
     if d <= 0 or u.copy > u.left and d <= min(u.n, u.window - 16):
-        return wrong(&u, BR_BAD)
+        return wrong(&u, br_bad(16 if d <= 0 else 10))
     far = min(u.n, u.window - 16)
     if d > far:
         return word_step(&u, d - far - 1)
@@ -1102,14 +1130,14 @@ fn distance_step(u: mut Unpacker) bool:
 fn word_step(u: mut Unpacker, which: int) bool:  # a word of the dictionary, transformed
     size = u.copy
     if size < 4 or size > 24:
-        return wrong(&u, BR_BAD)
+        return wrong(&u, br_bad(12))
     at = 0
     for l in 4..size:
         at += l << BR_WORDS[l]
     at += (which & ((1 << BR_WORDS[size]) - 1)) * size
     t = which >> BR_WORDS[size]
     if t >= len(u.b.transforms):
-        return wrong(&u, BR_BAD)
+        return wrong(&u, br_bad(11))
     p = u.b.transforms[t]
     kind = u.b.data.byte(p)
     start = u.n
@@ -1147,7 +1175,7 @@ fn word_step(u: mut Unpacker, which: int) bool:  # a word of the dictionary, tra
         n += 1
     u.left -= n - start
     if u.left < 0:
-        return wrong(&u, BR_BAD)
+        return wrong(&u, br_bad(10))
     u.n = n
     u.copy = 0
     u.state = U_COMMAND if u.left > 0 else U_META

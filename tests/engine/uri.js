@@ -1,0 +1,6 @@
+// encodeURIComponent and its relatives, right and wrong.
+const t = (f) => { try { return f(); } catch (e) { return `${e.name}: ${e.message}`; } };
+for (const s of ['a b', 'é€😀', "-_.!~*'();/?:@&=+$,#[]{}|\\^`\"<>%", '\ud800', 'a\udc00', '\ud83d\ude00', '\ud83dx', 'é', '\u07ff\u0800\uffff', '']) console.log(JSON.stringify(s), t(() => encodeURIComponent(s)), t(() => encodeURI(s)), t(() => escape(s)));
+for (const s of ['%41%20%e9', '%C3%A9%E2%82%AC%F0%9F%98%80', '%2F%3f%23%26', '%', '%4', '%zz', '%ff', '%C3', '%C3%28', '%C3x', '%ED%A0%80', '%F4%90%80%80', '%F0%8F%BF%BF', '%E0%9F%BF', '%u20AC%u00e9%uD83D', '%u12', '%C0%80', 'plain é€', '€%41', '%E2%82', '%80', '%00']) console.log(s, JSON.stringify([t(() => decodeURIComponent(s)), t(() => decodeURI(s)), unescape(s)]));
+console.log(encodeURIComponent.length, encodeURI.name, escape(undefined), encodeURIComponent(null), t(() => encodeURIComponent(Symbol())), encodeURIComponent({ toString: () => 'ö' }));
+const all = Array.from({ length: 0x800 }, (_, i) => String.fromCodePoint(i * 0x20 >= 0xd800 && i * 0x20 < 0xe000 ? 65 : i * 0x20 + i % 32)).join(''); console.log(decodeURIComponent(encodeURIComponent(all)) === all, unescape(escape(all)) === all, encodeURIComponent(all).length);

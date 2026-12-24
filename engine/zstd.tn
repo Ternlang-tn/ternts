@@ -1,0 +1,37 @@
+# Zstandard's streams: the C library's own (zst.h).
+extern "zst.h":
+    fn js_zstd_new(pack: int) int
+    fn js_zstd_free(h: int, pack: int)
+    fn js_zstd_set(h: int, pack: int, key: int, value: int) int
+    fn js_zstd_size(h: int, n: int) int
+    fn js_zstd_dict(h: int, pack: int, d: str, n: int) int
+    fn js_zstd_run(h: int, pack: int, s: str, at: int, n: int, out: mut [byte], cap: int, op: int, now: mut [int]) int
+    fn js_zstd_why(code: int) ptr
+    fn js_zstd_why_len(code: int) int
+
+const ZSTD_PIECE = 65536
+
+struct Zstd:
+    h, pack: int
+    input: str
+    at, op: int
+    idle: bool                       # all of the input is taken and nothing waits to come out
+    error: int
+
+# The next piece of what comes out, or "": there's no more for now.
+fn zstd_piece(z: mut Zstd) str:
+    out = [byte(0)] * ZSTD_PIECE
+    now = [0, 0, 0]
+    while not z.idle:
+        z.error = js_zstd_run(z.h, z.pack, z.input, z.at, len(z.input), &out, ZSTD_PIECE, z.op, &now)
+        if z.error != 0:
+            return ""
+        still = now[0] == z.at and now[1] == 0
+        z.at = now[0]
+        if z.pack == 1:
+            z.idle = z.at == len(z.input) and (now[2] == 0 or z.op == 0)
+        else:
+            z.idle = z.at == len(z.input) and now[1] < ZSTD_PIECE or still
+        if now[1] > 0:
+            return out[0..now[1]].to_str()
+    return ""

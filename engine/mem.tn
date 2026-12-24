@@ -70,6 +70,7 @@ const F_FROZEN = 512                 # not extensible
 const F_PROTO = 1024                 # something inherits from it: changing its keys moves the epoch
 const F_NOWRITE = 2048               # Object.freeze on an array's elements
 const F_CLASS = 4096                 # a class: needs `new`
+const F_SEALED = 4096                # an array whose elements can't be deleted
 const F_ARGS = 8192                  # an array that is a function's `arguments`
 
 # Shapes: [parent, key, attributes, count, prototype, table, dictionary?, keys by slot]
@@ -166,7 +167,7 @@ struct Vm:
     type_vals: [int]
     pc: int                          # where the running function is, for error traces
     int_atoms: [int]
-    sym_iter, sym_prim, sym_inst, sym_tag, sym_async, sym_species, sym_replace: int
+    sym_iter, sym_prim, sym_inst, sym_tag, sym_async, sym_species, sym_replace, sym_spread: int
     out: str
     random: int
     regs: [Prog]
@@ -286,7 +287,7 @@ fn new_vm() Vm:
     return vm_with([0] * 268435456, [byte(0)] * (TEXT + SHARE), [0] * 1048576, [0] * 262144)
 
 fn vm_with(heap: [int], chars: [byte], stack: [int], frames: [int]) Vm:       # (such big arrays are free only while nothing of their size was given back)
-    return Vm(heap, FIRST, 0, [], 0, [], Mark(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), [], false, [], [], [], 0, 0, false, false, chars, 0, stack, 0, frames, 0, [], [], [], [0] * 32768, [], 1, [], [], [-1] * 8192, 0, [], {}, [], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, UNDEF, [], [], [], [], "", -1, 0, 1, [], 0, 0, 0, [], [], [], [], [], [], [], 0, false, false, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, [], 0, [-1] * 4096, 0, 0, 0, 0, 0, 0, 0, "", 88172645463325252, [], {}, {}, {}, 0, {}, false, 0, 16, FIRST + 524288, 4194304, [], 0, false, false, [], [], [], 0, 0, 0, 0, [], os.cwd(), false, [], {}, [], false, 0.0, 0.0, 0.0, no_lock(), new_jit(), no_addon(), no_crypt(1), no_share(), [], nothing_kept(), no_loop(), not_asked(), 0, false)
+    return Vm(heap, FIRST, 0, [], 0, [], Mark(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), [], false, [], [], [], 0, 0, false, false, chars, 0, stack, 0, frames, 0, [], [], [], [0] * 32768, [], 1, [], [], [-1] * 8192, 0, [], {}, [], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, UNDEF, [], [], [], [], "", -1, 0, 1, [], 0, 0, 0, [], [], [], [], [], [], [], 0, false, false, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, [], 0, [-1] * 4096, 0, 0, 0, 0, 0, 0, 0, 0, "", 88172645463325252, [], {}, {}, {}, 0, {}, false, 0, 16, FIRST + 524288, 4194304, [], 0, false, false, [], [], [], 0, 0, 0, 0, [], os.cwd(), false, [], {}, [], false, 0.0, 0.0, 0.0, no_lock(), new_jit(), no_addon(), no_crypt(1), no_share(), [], nothing_kept(), no_loop(), not_asked(), 0, false)
 
 # ---------------------------------------------------------------- values
 
@@ -468,6 +469,8 @@ fn sub_str(vm: mut Vm, v: int, a: int, b: int) int:      # a view: nothing is co
     off = vm.heap[p + 2] + a * kind
     return str_cell(&vm, kind, n, off)
 
+const MOST_TEXT = 536870888                # units in a string
+
 fn concat(vm: mut Vm, a: int, b: int) int:
     p = a & LOW48
     q = b & LOW48
@@ -477,6 +480,9 @@ fn concat(vm: mut Vm, a: int, b: int) int:
         return b
     if m == 0:
         return a
+    if n + m > MOST_TEXT:
+        throw_error(&vm, "RangeError", "Invalid string length")
+        return vm.one[256]
     two = vm.heap[p] == S_TWO or vm.heap[p] == S_JOIN2 or vm.heap[q] == S_TWO or vm.heap[q] == S_JOIN2
     if n + m < 24 and not two and vm.heap[p] == S_ONE and vm.heap[q] == S_ONE:
         off = vm.ctop

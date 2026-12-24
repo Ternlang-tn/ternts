@@ -16,7 +16,7 @@ extern "unix.h":
     fn c_isatty(fd: int) int = "isatty"
 
 extern "unix.h":
-    fn c_kill(pid: int, sig: int) int = "kill"
+    fn c_kill(pid: int, sig: int) int = "js_kill"
 
 extern "unix.h":
     struct Span = "struct js_span":
@@ -186,7 +186,8 @@ fn syscall(vm: mut Vm, op: int, at: int, n: int) int:
                 js_unwatch(id)
             return UNDEF
         S_KILL:  # kill 2
-            return small(c_kill(id, as_int(a1)))
+            r = c_kill(id, as_int(a1))
+            return UNDEF if r == 0 else str_v(&vm, errno_name(0 - r))
         S_DIE:  # die 1
             os.flush()                           # of a signal, as if it had never been caught
             js_unwatch(id)
@@ -353,10 +354,62 @@ fn syscall(vm: mut Vm, op: int, at: int, n: int) int:
             return raw_lines(&vm, a0)
         S_FIELD:  # field 2
             return small(check_field(&vm, a0, a1))
-        S_UNPACKER:  # unpacker 1
+        S_UNPACKER:  # unpacker 2
             vm.loop.ids += 1
-            vm.loop.unpackers[vm.loop.ids] = new_unpacker(as_int(a0))
+            vm.loop.unpackers[vm.loop.ids] = new_unpacker(as_int(a0), payload(&vm, a1, true) if a1 != UNDEF else "")
             return int_v(vm.loop.ids)
+        S_PACKER:  # packer 6
+            dict = arg(vm, at, n, 5)
+            d = payload(&vm, dict, true) if dict != UNDEF else ""
+            vm.loop.ids += 1
+            vm.loop.packers[vm.loop.ids] = new_packer(as_int(a0), as_int(a1), as_int(a2), as_int(arg(vm, at, n, 3)), as_int(arg(vm, at, n, 4)), d)
+            return int_v(vm.loop.ids)
+        S_PACK:  # pack 3
+            s = pack_more(&vm.loop.packers[id], payload(&vm, a1, true), as_int(a2))
+            return bytes_of(&vm, s) if s != "" else NULL
+        S_PACKHOW:  # packHow 3
+            vm.loop.packers[id].level = 6 if as_int(a1) < 0 else as_int(a1)
+            vm.loop.packers[id].strategy = as_int(a2)
+            return UNDEF
+        S_PACKEND:  # packEnd 1
+            vm.loop.packers.remove(id)
+            return UNDEF
+        S_UNPACKLEFT:  # unpackLeft 1
+            return int_v(len(vm.loop.unpackers[id].input) - vm.loop.unpackers[id].pos + vm.loop.unpackers[id].held / 8)
+        S_ZSTD:  # zstd 1
+            z = Zstd(js_zstd_new(id), id, "", 0, 0, true, 0)
+            vm.loop.ids += 1
+            vm.loop.zstds[vm.loop.ids] = z
+            return int_v(vm.loop.ids)
+        S_ZSTDSET:  # zstdSet 3
+            # a parameter, or -1: how much there will be, -2: the dictionary
+            z = vm.loop.zstds[id]
+            if as_int(a1) == -2:
+                d = payload(&vm, a2, true)
+                return int_v(js_zstd_dict(z.h, z.pack, d, len(d)))
+            x = int(to_num(&vm, a2))
+            return int_v(js_zstd_size(z.h, x) if as_int(a1) == -1 else js_zstd_set(z.h, z.pack, as_int(a1), x))
+        S_ZSTDRUN:  # zstdRun 3
+            # bytes and what is wanted, or undefined: more; the next piece, null: no more, or a number: why it failed
+            if a1 != UNDEF:
+                vm.loop.zstds[id].input = payload(&vm, a1, true)
+                vm.loop.zstds[id].at = 0
+                vm.loop.zstds[id].op = as_int(a2)
+                vm.loop.zstds[id].idle = false
+            s = zstd_piece(&vm.loop.zstds[id])
+            if vm.loop.zstds[id].error != 0:
+                return int_v(vm.loop.zstds[id].error)
+            return bytes_of(&vm, s) if s != "" else NULL
+        S_ZSTDWHY:  # zstdWhy 1
+            why = string_at(js_zstd_why(id), js_zstd_why_len(id))
+            return str_v(&vm, why)
+        S_ZSTDEND:  # zstdEnd 1
+            if id in vm.loop.zstds:
+                js_zstd_free(vm.loop.zstds[id].h, vm.loop.zstds[id].pack)
+                vm.loop.zstds.remove(id)
+            return UNDEF
+        S_CRC:  # crc 2
+            return num_v(float(sum_of(Z_GZIP, int(to_num(&vm, a1)), payload(&vm, a0, true))))
         S_UNPACK:  # unpack 2
             if a1 != UNDEF:
                 more_input(&vm.loop.unpackers[id], payload(&vm, a1, true))
@@ -380,16 +433,19 @@ fn syscall(vm: mut Vm, op: int, at: int, n: int) int:
         S_UTF8LEN:  # size 1
             return int_v(utf8_size(&vm, a0))
         # ------------------------------------------------ jobs
-        S_LOOKUP:  # lookup 2
-            h = to_text(&vm, a1)
-            job(&vm, id, false, fn() (0, look_up(h)))
-            return UNDEF
-        S_DNS:  # dns 3
+        S_LOOKUP:  # lookup 4
             h = to_text(&vm, a1)
             t = as_int(a2)
-            to = inbox(vm)
-            task.spawn(fn() ask_dns(to, id, h, t))
+            flags = as_int(vm.stack[at + 3])
+            job(&vm, id, false, fn() (0, look_up(h, t, flags)))
             return UNDEF
+        S_NAMEINFO:  # nameInfo 3
+            h = to_text(&vm, a1)
+            t = as_int(a2)
+            job(&vm, id, false, fn() name_info(h, t))
+            return UNDEF
+        S_IP6:  # ip6 1
+            return bytes_of(&vm, ip_bytes(to_text(&vm, a0)))
         S_FILE:  # file 6
             a = to_text(&vm, a2)
             b = payload(&vm, arg(vm, at, n, 3), false)
@@ -541,72 +597,3 @@ fn tls_context(cert: str, key: str) int:
     return s.ctx
 
 # One question to the name servers: each answer on a line, as text.
-fn ask_dns(to: Inbox, id: int, name: str, kind: int) int:
-    b = net.dns_query(name, kind, 5000)
-    if len(b) < 12:
-        tell(to, Event(E_DONE, id, -1, ""))
-        return 0
-    code = b.byte(3) % 16
-    o = 12
-    for i in 0..b.byte(4) * 256 + b.byte(5):
-        o = dns_name(b, o).1 + 4
-    out = ""
-    for i in 0..b.byte(6) * 256 + b.byte(7):
-        if o < 12 or o >= len(b):
-            break
-        o = dns_name(b, o).1
-        if o < 0 or o + 10 > len(b):
-            break
-        t = b.byte(o) * 256 + b.byte(o + 1)
-        size = b.byte(o + 8) * 256 + b.byte(o + 9)
-        o += 10
-        if o + size > len(b):
-            break
-        if t == kind:
-            out += ("\n" if out != "" else "") + dns_text(b, o, size, t)
-        o += size
-    tell(to, Event(E_DONE, id, code, out))
-    return 0
-
-fn dns_text(b: str, o: int, size: int, t: int) str:
-    match t:
-        1:
-            return f"{b.byte(o)}.{b.byte(o + 1)}.{b.byte(o + 2)}.{b.byte(o + 3)}"
-        28:
-            return ip6_text(b[o..o + 16])
-        15:
-            return str(b.byte(o) * 256 + b.byte(o + 1)) + " " + dns_name(b, o + 2).0
-        33:
-            return f"{b.byte(o) * 256 + b.byte(o + 1)} {b.byte(o + 2) * 256 + b.byte(o + 3)} {b.byte(o + 4) * 256 + b.byte(o + 5)} {dns_name(b, o + 6).0}"
-        16:
-            out = ""
-            i = o
-            while i < o + size:
-                out += b[i + 1..min(i + 1 + b.byte(i), o + size)] + "\t"
-                i += 1 + b.byte(i)
-            return out
-        _:
-            return dns_name(b, o).0
-
-fn dns_name(b: str, o0: int) (str, int):         # and where it ends; it may go on elsewhere
-    out = ""
-    o = o0
-    end = -1
-    for hops in 0..200:
-        if o < 0 or o >= len(b):
-            return "", -1
-        c = b.byte(o)
-        if c == 0:
-            return out, o + 1 if end < 0 else end
-        if c >= 192:
-            if o + 1 >= len(b):
-                return "", -1
-            if end < 0:
-                end = o + 2
-            o = (c - 192) * 256 + b.byte(o + 1)
-            continue
-        if o + 1 + c > len(b):
-            return "", -1
-        out += ("." if out != "" else "") + b[o + 1..o + 1 + c]
-        o += 1 + c
-    return "", -1

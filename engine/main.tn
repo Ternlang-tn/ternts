@@ -117,6 +117,8 @@ fn base_vm(raw: bool) Vm:
                 vm.sym_species = addr(s)
             "replace":
                 vm.sym_replace = addr(s)
+            "isConcatSpreadable":
+                vm.sym_spread = addr(s)
             _:
                 pass
     more = {"p_function": vm.p_function, "p_symbol": vm.p_symbol, "p_regexp": vm.p_regexp, "p_map": vm.p_map, "p_set": vm.p_set, "p_weakmap": vm.p_weakmap, "p_weakset": vm.p_weakset, "p_promise": vm.p_promise, "p_gen": vm.p_gen, "p_iter": vm.p_iter, "p_bytes": vm.p_bytes, "p_bigint": vm.p_bigint, "global": vm.global}
