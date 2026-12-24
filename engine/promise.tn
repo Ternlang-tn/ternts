@@ -211,6 +211,19 @@ fn then(vm: mut Vm, p: int, a: int, b: int) int:
         if vm.throwing:
             return UNDEF
         return from_library(&vm, "then", [p, a, b])
+    if vm.loop.hooked:
+        s = hold_on(&vm, p)
+        hold_on(&vm, a)
+        hold_on(&vm, b)
+        from_library(&vm, "announce", [])
+        vm.free = s
+        p1 = vm.stack[s]
+        a1 = vm.stack[s + 1]
+        b1 = vm.stack[s + 2]
+        return then_one(&vm, p1, a1, b1)
+    return then_one(&vm, p, a, b)
+
+fn then_one(vm: mut Vm, p: int, a: int, b: int) int:
     q = new_promise(&vm)
     r = react(&vm, R_THEN, p, a, b, q)
     when(&vm, p, r)
@@ -255,6 +268,12 @@ fn go_on(vm: mut Vm, s: int, mode0: int, v0: int, clean: bool):
             return
         p = promise_of(&vm, x)
         if not vm.throwing:
+            if vm.loop.hooked:
+                h = hold_on(&vm, p)
+                from_library(&vm, "announce", [])
+                p = vm.stack[h]
+                q = vm.stack[s + 1]
+                vm.free = h
             g = vm.stack[s]
             r = react(&vm, R_AWAIT, p, g, q, UNDEF)
             when(&vm, p, r)
@@ -280,7 +299,9 @@ fn run_job(vm: mut Vm, f: int, x: int):
         was = context(&vm)
         hold_on(&vm, was)
         set_context(&vm, cx)
+        tell_hooks(&vm, true)
         run_reaction(&vm, s)
+        tell_hooks(&vm, false)
         was = vm.stack[s + 1]
         set_context(&vm, was)
     vm.free = s

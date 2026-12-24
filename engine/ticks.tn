@@ -6,6 +6,9 @@ fn add_tick(vm: mut Vm, at: int, n: int):
     if not is_callable(vm, f):
         from_library(&vm, "bad_callback", [f])
         return
+    if vm.loop.hooked:
+        from_library(&vm, "announce", [f])
+        f = vm.stack[at]
     cx = context(&vm)
     vm.ticks.push(f)
     vm.ticks.push(cx)
@@ -19,7 +22,18 @@ fn context(vm: mut Vm) int:
         return HOLE
     d = vm.dollar
     k = atom(&vm, "ctx")
+    if vm.loop.hooked:                           # what announce() in hooks.js has just made for this one
+        g = atom(&vm, "given")
+        cx = get(&vm, d, g)
+        if cx != UNDEF:
+            set(&vm, d, g, UNDEF)
+            return cx
     return get(&vm, d, k)
+
+# While a hook of async_hooks' is on: a context has been entered, or left.
+fn tell_hooks(vm: mut Vm, begins: bool):
+    if vm.loop.hooked and not vm.throwing:
+        from_library(&vm, "entered" if begins else "left", [])
 
 fn set_context(vm: mut Vm, cx: int):
     if vm.loop.carries:
@@ -30,17 +44,19 @@ fn set_context(vm: mut Vm, cx: int):
 fn run_ticks(vm: mut Vm):                        # these and those they add
     i = 0
     while i < len(vm.ticks) and not vm.dying:
-        f = vm.ticks[i]
         cx = vm.ticks[i + 1]
+        set_context(&vm, cx)
+        tell_hooks(&vm, true)
+        f = vm.ticks[i]
         n = vm.ticks[i + 2] & LOW32
         args = vm.ticks[i + 3..i + 3 + n]
         i += 3 + n
         if i > 4096:                             # (what has run needn't be kept)
             vm.ticks = vm.ticks[i..]
             i = 0
-        set_context(&vm, cx)
         vm.clean = true
         call_fn(&vm, f, UNDEF, args)
+        tell_hooks(&vm, false)
         if vm.throwing:
             vm.ticks = vm.ticks[i..]
             i = 0

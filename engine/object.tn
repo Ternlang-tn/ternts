@@ -191,9 +191,10 @@ fn own_special(vm: mut Vm, o: int, key: int) int:        # an array's length and
             if m & F_LAZY != 0 and (key == K_LENGTH or key == K_NAME or key == K_PROTOTYPE):
                 make_props(&vm, o)
         C_BYTES:
-            if key == K_LENGTH:
+            bare = elem_kind(vm, o) == E_BUFFER     # (an ArrayBuffer shows none of its bytes)
+            if key == K_LENGTH and not bare:
                 return int_v(vm.heap[o + O_EXTRA])
-            i = vm.atom_idx[key]
+            i = vm.atom_idx[key] if not bare else -1
             if i >= 0 and i < vm.heap[o + O_EXTRA]:
                 return elem_get(&vm, o, i)
         C_BOX:
@@ -542,6 +543,11 @@ fn define_accessor(vm: mut Vm, v: int, key: int, getter: int, setter: int, attrs
     vm.heap[p + 1] = s if s != HOLE else UNDEF
     define_item(&vm, v, key, p, (attrs & (A_ENUM | A_CONFIG)) | A_GETSET)
 
+# The library's own notes on an object are hidden names that begin with a "%".
+fn our_own(vm: Vm, k: int) bool:
+    v = vm.atom_val[k]
+    return v >> 48 == G_STR and str_len(vm, v) > 1 and vm.atom_idx[k] == -1 and unit(vm, v & LOW48, 0) == 37
+
 # An object's own keys as atoms: indexes in order, then names, then (with `symbols`) symbols.
 fn own_keys(vm: mut Vm, v: int, hidden: bool, symbols: bool) [int]:
     o = v & LOW48
@@ -558,7 +564,7 @@ fn own_keys(vm: mut Vm, v: int, hidden: bool, symbols: bool) [int]:
             if hidden:
                 out.push(K_LENGTH)
         C_BYTES:
-            for i in 0..vm.heap[o + O_EXTRA]:
+            for i in 0..(0 if elem_kind(vm, o) == E_BUFFER else vm.heap[o + O_EXTRA]):
                 a = int_atom(&vm, i)
                 out.push(a)
         C_BOX:
@@ -581,7 +587,7 @@ fn own_keys(vm: mut Vm, v: int, hidden: bool, symbols: bool) [int]:
         if k < 0 or k == K_INIT:
             continue
         a = find_key(&vm, s, k) >> 32
-        if a & A_ENUM == 0 and not hidden:
+        if a & A_ENUM == 0 and (not hidden or our_own(vm, k)):
             continue
         if is_sym_atom(vm, k):
             if symbols and vm.atom_idx[k] != -2:

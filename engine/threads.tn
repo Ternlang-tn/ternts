@@ -270,6 +270,7 @@ fn end_workers(engine: int):                     # all that this engine has star
 # The program ends, or a worker does: nothing runs in this engine any more.
 fn exit_engine(vm: mut Vm, code: int):
     if vm.engine == 0:
+        js_tty_reset()
         if js_thread_count() > 0:                # they mustn't run while the process is taken down
             for id in workers_of(0):
                 stop_worker(id)

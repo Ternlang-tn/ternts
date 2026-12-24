@@ -75,6 +75,7 @@ struct Loop:
     watching: bool                   # a task waits for signals
     addons: bool                     # a task waits for add-ons' threads
     carries: bool                    # somebody uses AsyncLocalStorage, so promises' callbacks get $.ctx back
+    hooked: bool                     # and async_hooks (hooks.js) hears of each
     idle: bool                       # nothing has run since memory was last tidied
     worker: int                      # this worker's number (threads.tn); 0: the main thread
     code: int                        # and what it ended with
@@ -116,7 +117,7 @@ const ON_CALL = 23
 const IDLE_MS = 400                  # quiet for so long: tidy up, once
 
 fn no_loop() Loop:
-    return Loop(0, [], [], false, 0, "", 0, {}, {}, {}, false, false, false, false, 0, 0, 0, 0, 0, 0, "", 0, {})
+    return Loop(0, [], [], false, 0, "", 0, {}, {}, {}, false, false, false, false, false, 0, 0, 0, 0, 0, 0, "", 0, {})
 
 # From any thread: has the engine run JavaScript's $.called(id, n, s) soon. Whoever will post keeps the program
 # alive meanwhile with $.hold(), and lets go with $.release().

@@ -1243,6 +1243,10 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
                 type_error(&vm, "Cannot convert undefined or null to object")
             return p
         N_SETPROTO:  # Object.setPrototypeOf 2
+            if not is_obj(a1) and a1 != NULL:
+                shown = to_text(&vm, a1)
+                type_error(&vm, "Object prototype may only be an Object or null: " + shown)
+                return UNDEF
             while is_proxy(vm, a0):
                 a0 = proxy_target(vm, a0)
             if is_obj(a0):
@@ -1667,7 +1671,11 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             return start_async(&vm, a0, direct)
         N_CARRIES:  # $.carries 0
             vm.loop.carries = true
+            if n > 0:
+                vm.loop.hooked = a0 == TRUE
             return UNDEF
+        N_ABOUT:  # $.about 1
+            return parts_of(&vm, a0)
         N_CLASSOF:  # $.class 1
             return small(class_of(vm, a0)) if is_obj(a0) else small(-1)
         # ------------------------------------------------ String
@@ -2019,8 +2027,12 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
         N_JSTR:  # JSON.stringify 3
             gap = ""
             g = arg(vm, at, n, 2)
+            if is_obj(g) and class_of(vm, g) == C_BOX:
+                g = vm.heap[addr(g) + O_EXTRA]
             if is_num(g):
-                gap = " ".repeat(min(int(num_of(g)), 10))
+                x = num_of(g)
+                if x >= 1.0:                     # (NaN isn't)
+                    gap = " ".repeat(10 if x > 10.0 else int(x))
             elif is_str(g):
                 gap = text(&vm, g)
             only: [int] = []

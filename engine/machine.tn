@@ -1,0 +1,7 @@
+# Terminals, the machine and the user: what tty.js and system.js ask (machine.h has the numbers of the questions).
+extern "machine.h":
+    fn js_machine(what: int, a: int, b: int, s: str) str
+    fn js_tty_reset()
+
+fn machine(what: int, a: int, b: int, s: str) str:
+    return js_machine(what, a, b, s)

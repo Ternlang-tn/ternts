@@ -1,0 +1,7 @@
+// [b'q', b'\x03', (30, 100), b'\x1b[A', b'x']
+const tty = require('tty'), { stdin, stdout, stderr } = process; const kind = (s) => [s.constructor.name, s.isTTY, s.fd, s instanceof tty.ReadStream || s instanceof tty.WriteStream];
+console.log(kind(stdin), kind(stdout), kind(stderr), tty.isatty(0), tty.isatty(1), tty.isatty(99), stdout.columns, stdout.rows, stdout.getWindowSize(), stdout.getColorDepth(), stdout.hasColors(), stdout.hasColors(256), stdout.hasColors(2 ** 24), stdout.hasColors({ TERM: 'dumb' }), stdin.isRaw);
+console.log(Object.getOwnPropertyNames(tty.WriteStream.prototype).filter((k) => !/^_(write|writev|final)$/.test(k)).sort().join(), Object.getOwnPropertyNames(tty.ReadStream.prototype).join(), { colour: [1, 'two', null, undefined, Symbol('x')] });
+for (const e of [{ COLORTERM: 'truecolor' }, { TERM: 'xterm' }, { TERM: 'nothing' }, { TMUX: '1' }, { CI: '1', GITHUB_ACTIONS: '1' }, { CI: '1' }, { FORCE_COLOR: '2' }, { FORCE_COLOR: '0' }, { NO_COLOR: '1', TERM: 'xterm' }, { TERM_PROGRAM: 'iTerm.app', TERM_PROGRAM_VERSION: '3.4' }, { TERM: 'xterm-kitty' }]) process.stdout.write(stdout.getColorDepth(e) + ' ');
+stdout.on('resize', () => console.log('resize', stdout.columns, stdout.rows)); stdin.setRawMode(true); console.log(stdin.isRaw); stdin.on('data', (x) => { console.log(x); if (String(x) === 'x') { stdin.setRawMode(false); stdin.pause(); console.log('done', stdin.isRaw); } });
+stdout.write('ab'); stdout.cursorTo(0); stdout.moveCursor(1, 0); stdout.clearLine(1); stdout.clearScreenDown(() => console.log('ready'));

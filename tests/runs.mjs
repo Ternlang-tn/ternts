@@ -38,7 +38,8 @@ await test('signals reach the program', async () => {
 });
 
 // Three at a time: some of them measure time.
-const at = path.join(ROOT, 'tests/engine'), names = fs.readdirSync(at).filter((n) => n.endsWith('.js')).sort();
+const at = path.join(ROOT, 'tests/engine'), like24 = process.versions.node.startsWith('24.'), names = like24 ? fs.readdirSync(at).filter((n) => n.endsWith('.js')).sort() : [];
+if (!like24) result.skipped.push('engine tests (they are compared with Node 24)');
 const output = (cmd, args) => new Promise((done) => { const c = spawn(cmd, args, { cwd: at, env, stdio: ['ignore', 'pipe', 'ignore'] }); let s = ''; const t = setTimeout(() => c.kill('SIGKILL'), 60000); c.stdout.on('data', (x) => { s += x; }); c.on('close', (n) => { clearTimeout(t); done(s + '\nexit ' + n); }); });
 await Promise.all([0, 1, 2].map(async () => {
   for (let n; (n = names.shift());) await test('engine/' + n, async () => {

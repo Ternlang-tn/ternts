@@ -1,0 +1,24 @@
+# What util.inspect asks that JavaScript can't: what is behind a proxy, and what an iterator has left. $.about(x) is
+# [target, handler] of a proxy, [kind, a set's?, value...] of a built-in iterator (kinds: lib.tn), undefined of anything else.
+
+fn parts_of(vm: mut Vm, v: int) int:
+    if is_proxy(vm, v):
+        return array_v(&vm, [vm.heap[addr(v) + O_DATA], vm.heap[addr(v) + O_EXTRA]])
+    if not is_obj(v) or class_of(vm, v) != C_ITER:
+        return UNDEF
+    over = vm.heap[addr(v) + O_DATA]
+    kind = vm.heap[addr(v) + O_EXTRA] >> 40
+    i = vm.heap[addr(v) + O_EXTRA] & 0xFFFFFFFFFF
+    all = [small(kind), bool_v(is_obj(over) and class_of(vm, over) == C_SET)]
+    if kind < I_MKEYS or kind > I_MPAIRS or over == UNDEF:
+        return array_v(&vm, all)
+    t = vm.heap[addr(over) + O_DATA]
+    while i < vm.heap[t + 1]:
+        e = vm.heap[t + 4] + i * 4
+        i += 1
+        if vm.heap[e] != HOLE:
+            if kind != I_MVALUES:
+                all.push(vm.heap[e])
+            if kind != I_MKEYS:
+                all.push(vm.heap[e + 2])
+    return array_v(&vm, all)

@@ -220,6 +220,9 @@ fn syscall(vm: mut Vm, op: int, at: int, n: int) int:
             return UNDEF
         S_SELF:  # self 0
             return array_v(&vm, [int_v(os.getpid()), int_v(c_getppid()), int_v(c_getuid()), int_v(c_getgid()), bool_v(c_isatty(0) != 0), bool_v(c_isatty(1) != 0), bool_v(c_isatty(2) != 0)])
+        S_MACHINE:  # machine 4
+            name = to_text(&vm, arg(vm, at, n, 3)) if arg(vm, at, n, 3) != UNDEF else ""
+            return str_v(&vm, machine(id, iarg(&vm, at, n, 1, 0), iarg(&vm, at, n, 2, 0), name))
         S_USAGE:  # usage 0
             u = Usage(Span(0, 0), Span(0, 0), 0)
             c_getrusage(0, &u)
