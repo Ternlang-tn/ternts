@@ -322,15 +322,17 @@ fn open_session(h: mut Host):                    # the one whose config, plugins
     if h.dir == "":
         start(&h)
         return
-    t0 = time.now()
-    while not find_session(&h):
-        if h.turn == NOT_ASKED and time.now() - t0 < 30.0 and not take_turn(&h):
-            time.sleep(30)                       # another checkout is at it
-            h.now_ = {}
-            continue
-        if h.turn != MINE or not find_session(&h):   # (it may just have been done)
-            start(&h)
+    if find_session(&h):
         return
+    t0 = time.now()
+    d = turn_at(h)
+    while not take_turn(&h) and time.now() - t0 < 30.0 and fs.exists(d):
+        time.sleep(30)                           # another checkout is at it
+    h.now_ = {}
+    if not find_session(&h):                     # (else that one had the same)
+        start(&h)
+    if h.turn == MINE:
+        next_turn(&h, d)
 
 fn find_session(h: mut Host) bool:
     d = h.dir + "/open/" + h.first

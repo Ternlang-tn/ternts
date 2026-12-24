@@ -179,14 +179,16 @@ fn plugged(p: Plugins, path: str) Plugged:
     if not p.alone:
         return p.host.update(fn(h) both(&h, path))   # (nothing asked in between: what a virtual module may depend on)
     since = time.now()
-    r, base, then = p.host.update(fn(h) known_or_done(&h, path, since, -1))
+    r, base, then, next = p.host.update(fn(h) known_or_done(&h, path, since, -1, false))
     heard = then
-    while r.err == engine.ASK and len(base) == 0:    # another checkout is finding it out
-        time.sleep(40)
-        waits, now = p.host.update(fn(h) still(&h, since, then, heard))
-        if not waits:
-            r, base, _ = p.host.update(fn(h) known_or_done(&h, path, since, then))
+    while next != engine.GO:                     # another checkout is finding it out
+        if next == engine.WAIT:
+            time.sleep(40)
+        next, now = p.host.update(fn(h) still(&h, since, then, heard))
+        if next != engine.WAIT:
             heard = now
+            mine = next == engine.GO
+            r, base, _, next = p.host.update(fn(h) known_or_done(&h, path, since, then, mine))
     if len(base) == 0:
         return r
     i = p.free.recv()
@@ -196,24 +198,28 @@ fn plugged(p: Plugins, path: str) Plugged:
 
 const CREW = 4                                   # copies of the engine, each with some of the files; more memory otherwise
 
-# Is there nothing new since `heard`, and something to wait for? And how much was heard by now.
-fn still(h: mut engine.Host, since: float, then: int, heard: int) (bool, int):
-    return engine.wait_for(&h, since, then) and h.news == heard, h.news
+# What to do now about a file that waits, and how much was heard from other checkouts by now (`heard`: when it last looked).
+fn still(h: mut engine.Host, since: float, then: int, heard: int) (int, int):
+    next = engine.wait_for(&h, since, then)
+    return engine.NEWS if next == engine.WAIT and h.news != heard else next, h.news
 
-# A file's source if it's known, or found out here; or what a copy of the engine that does it starts from.
-# (`then`: how much was heard from other checkouts when it was first asked; -1: that's now)
-fn known_or_done(h: mut engine.Host, path: str, since: float, then0: int) (Plugged, [engine.Host], int):
+# A file's source if it's known, or found out here; or what a copy of the engine that does it starts from; or
+# whether to wait. (`then`: how much was heard when it was first asked, -1: that's now; `mine`: waiting is over)
+fn known_or_done(h: mut engine.Host, path: str, since: float, then0: int, mine: bool) (Plugged, [engine.Host], int, int):
     then = h.news if then0 < 0 else then0
     h.away = true
     r = both(&h, path)
     h.away = false
-    if r.err != engine.ASK or engine.wait_for(&h, since, then):
-        return r, [], then
+    if r.err != engine.ASK:
+        return r, [], then, engine.GO
+    next = engine.GO if mine else engine.wait_for(&h, since, then)
+    if next != engine.GO:
+        return r, [], then, next
     if not engine.crew(&h):
         r = both(&h, path)
         engine.tell(&h, false)
-        return r, [], then
-    return r, [engine.copied(h)], then
+        return r, [], then, engine.GO
+    return r, [engine.copied(h)], then, engine.GO
 
 fn crew_member(c: mut engine.Host, base: engine.Host, path: str) engine.News:
     if len(c.vm) == 0:
