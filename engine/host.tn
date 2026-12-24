@@ -174,7 +174,9 @@ fn is_now(h: mut Host, key: str) str:            # what looking again would give
         "E":
             v = short_hash(os.env(p, "\x01"))
         "V":
-            v = short_hash("\n".join(env_names(p)))
+            v = short_hash("\n".join(env_names(p).filter(fn(x) may_know(h.lock, x))))
+        "N":
+            v = is_refused(&h.lock, p)
         _:
             a = p.split("\0")
             r = run_in(a[2], a[3..], a[1], a[0])
@@ -187,7 +189,8 @@ fn holds(h: mut Host, seen: str) bool:           # is everything it saw still so
     t = unpack(seen)
     for i in 0..len(t) / 2:
         k = show_root(h, t[i * 2])
-        if is_now(&h, k) != show_root(h, t[i * 2 + 1]):
+        v = is_now(&h, k)
+        if v != show_root(h, t[i * 2 + 1]) or not may_see(&h.lock, k, v):
             return false
     return true
 

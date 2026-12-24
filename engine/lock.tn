@@ -7,6 +7,7 @@
 # There is no network (prelude.js). Nothing needs to be set: the config is the project's own, and is read before any
 # plugin runs. The checks are made here and not in JavaScript, which plugins could change.
 import fs
+import json
 import os
 import re
 
@@ -114,6 +115,18 @@ fn may_read(l: mut Lock, p: str) bool:
             if at != "" and within(r, at) and fs.exists(at + "/package.json") and not within(l.home, at):
                 l.roots.push(at)
                 ok = true
+    if not ok:                                   # ... by its own name
+        d = folder(r)
+        while d != "" and not fs.exists(d + "/package.json"):
+            d = folder(d)
+        if d != "" and not within(l.home, d):
+            name = ""
+            if json.parse(fs.read(d + "/package.json")) is Ok(v):
+                name = v.field("name").str_or("")
+            for x in [l.cwd, l.roots[0]]:
+                if not ok and name != "" and not name.contains("..") and fs.realpath(x + "/node_modules/" + name) == d:
+                    l.roots.push(d)
+                    ok = true
     l.fine[p] = ok
     return ok
 
@@ -200,6 +213,31 @@ fn may_run(l: Lock, cmd: str, args: [str], dir: str) bool:
             return false
     return is_written(l, cmd)
 
+# Answers are shared between checkouts (host.tn, turns.tn): one is good here only if this checkout's plugins might
+# have looked at all it came from, whoever did. `key` as in trace.tn, `value` what it is now.
+fn may_see(l: mut Lock, key: str, value: str) bool:
+    if not l.on:
+        return true
+    p = key[2..]
+    match key[..1]:
+        "R" | "L" | "P" | "S":
+            if value == "0" or value == "" or within(p, l.roots[0]) and not p.contains("/..") or p.contains("/node_modules/") and not p.contains("/.."):
+                return true
+            return may_read(&l, p)
+        "E":
+            return may_know(l, p) or os.env(p, "\x01") == "\x01"
+        "C":
+            a = p.split("\0")
+            return may_run(l, a[2], a[3..], a[0])
+        _:
+            return true
+
+fn is_refused(l: mut Lock, p: str) str:          # "r path" or "w path"
+    f = p[2..]
+    if p.starts_with("w"):
+        return "no" if not may_write(&l, f) else "yes"
+    return "no" if path_kind(f) != 0 and not may_read(&l, f) else "yes"
+
 fn kept_from(vm: mut Vm, key: str, what: str):      # says so, once
     if key in vm.lock.said:
         return
@@ -225,6 +263,8 @@ fn read_ok(vm: mut Vm, p: str) bool:
     q = full_path(vm, p)
     if may_read(&vm.lock, q):
         return true
+    if vm.tracing:
+        vm.seen["N r " + q] = "no"
     kept_from(&vm, "R " + q, f"wanted to read {q}: plugins get the project's files only")
     return false
 
@@ -234,6 +274,8 @@ fn write_ok(vm: mut Vm, p: str) bool:
     q = full_path(vm, p)
     if may_write(&vm.lock, q):
         return true
+    if vm.tracing:
+        vm.seen["N w " + q] = "no"
     kept_from(&vm, "W " + q, f"wanted to write {q}: plugins can't")
     return false
 
