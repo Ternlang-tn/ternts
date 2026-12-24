@@ -15,7 +15,7 @@ extern "jit.h":
     fn jit_in_tests() bool = "js_jit_in_tests"
     fn jit_room() int = "js_jit_room"
     fn jit_unroom(at: int) = "js_jit_unroom"
-    fn jit_fill(at: int, shared: bool, mem: int, stack: [int], nstack: int, heap: [int], nheap: int, frames: [int], ic: [int], finfo: [int], code: [int], consts: [int], wide: [int], chars: [byte], one: [int], bits: [int], mark: int, notes: bool, limit: int, epoch: int, global: int, shapes: [int], cmark: int, fp: int, sp: int, top: int, deep: int, pc: int) = "js_jit_fill"
+    fn jit_fill(at: int, shared: bool, mem: int, stack: [int], nstack: int, heap: [int], nheap: int, frames: [int], ic: [int], finfo: [int], code: [int], consts: [int], wide: [int], chars: [byte], one: [int], bits: [int], mark: int, notes: bool, limit: int, epoch: int, global: int, shapes: [int], cmark: int, types: [int], fp: int, sp: int, top: int, deep: int, pc: int) = "js_jit_fill"
     fn jit_same(at: int, stack: [int], heap: [int], frames: [int], ic: [int], finfo: [int], code: [int], consts: [int], wide: [int], chars: [byte], one: [int], bits: [int], nstack: int, nheap: int, mark: int, notes: bool, cmark: int, global: int, shapes: [int]) bool = "js_jit_same"
     fn jit_now(at: int, fp: int, sp: int, top: int, deep: int, limit: int, epoch: int) = "js_jit_now"
     fn jit_fp(at: int) int = "js_jit_fp"
@@ -55,6 +55,7 @@ const C_PC = 26
 const C_STACKEND = 27
 const C_FRAMEEND = 28
 const C_HASH = 29
+const C_TYPES = 30
 
 # registers
 const FP = 1
@@ -231,7 +232,7 @@ fn refill(vm: Vm, at: int, fp: int, again: bool):       # again: machine code wa
     if again and at == vm.jit.room and jit_same(at, vm.stack, vm.heap, vm.frames, vm.ic, vm.finfo, vm.code, vm.consts, vm.wide_ic, vm.chars, vm.one, vm.slot_bits, len(vm.stack), len(vm.heap), vm.mark, vm.gen or vm.mark == 0, vm.cmark, vm.global & LOW48, vm.jit.shapes):
         jit_now(at, fp, vm.sp, vm.top, vm.deep, limit, vm.epoch)
         return
-    jit_fill(at, at != vm.jit.room, vm.jit.mem, vm.stack, len(vm.stack), vm.heap, len(vm.heap), vm.frames, vm.ic, vm.finfo, vm.code, vm.consts, vm.wide_ic, vm.chars, vm.one, vm.slot_bits, vm.mark, vm.gen or vm.mark == 0, limit, vm.epoch, vm.global & LOW48, vm.jit.shapes, vm.cmark, fp, vm.sp, vm.top, vm.deep, vm.pc)
+    jit_fill(at, at != vm.jit.room, vm.jit.mem, vm.stack, len(vm.stack), vm.heap, len(vm.heap), vm.frames, vm.ic, vm.finfo, vm.code, vm.consts, vm.wide_ic, vm.chars, vm.one, vm.slot_bits, vm.mark, vm.gen or vm.mark == 0, limit, vm.epoch, vm.global & LOW48, vm.jit.shapes, vm.cmark, vm.type_vals, fp, vm.sp, vm.top, vm.deep, vm.pc)
 
 # Whether step() may do an operation. Others go on in the interpreter.
 fn steps(op: int) bool:
@@ -276,13 +277,25 @@ fn step(vm: mut Vm, at: int, p: int) int:
                     return ~p
                 refill(vm, at, fp, true)
                 return machine_at(vm, pc) if not vm.throwing else 0
-            if v >> 48 != G_OBJ or vm.heap[(v & LOW48) + O_META] & 0xFF != C_NATIVE or op == OP_CALL and by_call(vm, b):
+            if v >> 48 != G_OBJ or vm.heap[(v & LOW48) + O_META] & 0xFF != C_NATIVE:
                 return ~p
+            id = vm.heap[(v & LOW48) + O_DATA]
+            if op == OP_CALL and (id == N_CALL or id == N_APPLY and c == 2) and by_call(vm, b):
+                if wants_collect(vm):
+                    return ~p
+                k = called_through(&vm, b, c, id == N_CALL)
+                if k < 0:
+                    return ~p
+                vm.pc = pc
+                if push_frame(&vm, pc, fp, a, b, k, 0, UNDEF):
+                    fp = b + 2
+                    pc = vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8]
+                refill(vm, at, fp, true)
+                return machine_at(vm, pc) if not vm.throwing else 0
             if op == OP_CALLF:
                 vm.stack[b + 1] = UNDEF
             vm.free = n
             vm.pc = pc
-            id = vm.heap[(v & LOW48) + O_DATA]
             t = vm.stack[b + 1]
             vm.clean = true
             x = native(&vm, id, t, b + 2, c, v, v if op == OP_NEW else UNDEF)
@@ -1431,7 +1444,7 @@ fn scope_of(j: mut As, d: int):                  # d = where the running functio
 # Ones left to the interpreter whenever they are met.
 fn done_here(op: int) bool:
     match op:
-        OP_ENTER | OP_SETG | OP_DEF | OP_PUSH | OP_PUSHALL | OP_ASSIGN | OP_CLASS | OP_CALLV | OP_NEWV | OP_SUPER | OP_SUPERV | OP_SGET | OP_THROW | OP_TRY | OP_ENDTRY | OP_KEYS | OP_REST | OP_OBJREST | OP_CAT | OP_TYPEOF:
+        OP_ENTER | OP_SETG | OP_DEF | OP_PUSH | OP_PUSHALL | OP_ASSIGN | OP_CLASS | OP_CALLV | OP_NEWV | OP_SUPER | OP_SUPERV | OP_SGET | OP_THROW | OP_TRY | OP_ENDTRY | OP_KEYS | OP_REST | OP_OBJREST | OP_CAT:
             return false
         OP_POW | OP_INSTOF | OP_DEL | OP_YIELD | OP_YSTAR | OP_SLICE | OP_REGEX | OP_ANEXT | OP_ADONE | OP_SWITCH | OP_EVAL | OP_WITH | 109:
             return false
@@ -1686,6 +1699,46 @@ fn write_op(vm: mut Vm, j: mut As, id: int):
             on = label(&j)
             const_test(&j, vm, x, b & 0xFFFF, to if op == OP_JSEQC else on, on if op == OP_JSEQC else to, bad)
             here(&j, on)
+        OP_TYPEOF:                               # x10: which of vm.type_vals (type_name)
+            what = known(j, b)
+            x = xr(&j, b)
+            if what == KN_INT or what == KN_DBL:
+                imm(&j, 10, 5)
+            elif what == KN_BOOL:
+                imm(&j, 10, 4)
+            else:
+                bad = slow(&j, &vm)
+                have = label(&j)
+                thing = label(&j)
+                asr(&j, 9, x, 48)
+                imm(&j, 10, 0)
+                cmp_i(&j, 9, G_STR)
+                b_if(&j, EQ, have)
+                imm(&j, 10, 5)
+                cmp_i(&j, 9, G_INT)
+                b_if(&j, EQ, have)
+                cmp_i(&j, 9, G_OBJ)
+                b_if(&j, EQ, thing)
+                imm(&j, 10, 3)
+                undef(&j, 11)
+                cmp(&j, x, 11)
+                b_if(&j, EQ, have)
+                b_to(&j, bad)                    # (doubles, null, true ...)
+                here(&j, thing)
+                add_x(&j, 9, OBJS, x, 3)
+                ldr(&j, 9, 9, O_META)
+                field(&j, 9, 9, 0, 8)
+                imm(&j, 10, 1)
+                cmp_i(&j, 9, C_FUNC)
+                b_if(&j, EQ, have)
+                imm(&j, 10, 2)
+                cmp_i(&j, 9, C_ARRAY)
+                b_if(&j, HI, bad)
+                here(&j, have)
+            ldr(&j, 9, 0, C_TYPES)
+            r = new_x(&j)
+            ldx(&j, r, 9, 10)
+            set_x(&j, a, r, 0)
         OP_SEQC | OP_SNEC:
             bad = slow(&j, &vm)
             x = xr(&j, b)

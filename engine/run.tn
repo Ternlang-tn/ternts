@@ -82,6 +82,23 @@ fn getter_here(vm: mut Vm, v: int, key: int, a: int, n: int, pc: mut int, fp: mu
 fn by_call(vm: Vm, b: int) bool:
     return runs_here(vm, vm.stack[b + 1])
 
+# The stack of f.call(it, ...) or f.apply(it, array) at b made that of f(...): how many arguments, or -1 and it is as it was.
+fn called_through(vm: mut Vm, b: int, c: int, call: bool) int:
+    f = vm.stack[b + 1]
+    t = vm.stack[b + 2] if c > 0 else UNDEF
+    n = max(c - 1, 0)
+    if call:
+        for i in b + 2..b + 2 + n:
+            vm.stack[i] = vm.stack[i + 1]
+    else:
+        x = vm.stack[b + 3]
+        n = spread_at(&vm, b, x)
+        if n < 0:
+            return -1
+    vm.stack[b] = f
+    vm.stack[b + 1] = t
+    return n
+
 fn new_arguments(vm: mut Vm, n: int, f: int, strict: bool) int:
     if vm.jit.stale or vm.jit.shapes[5] == UNDEF:    # (the library is still being made)
         first_shapes(&vm)
@@ -579,6 +596,14 @@ fn quick_op(vm: mut Vm, w: int, fp: int) int:
             vm.stack[a] = x
             return 0
         OP_IN:
+            i = vm.stack[b]
+            v = vm.stack[fp + c]
+            if i >> 48 == G_INT and v >> 48 == G_OBJ and vm.heap[(v & LOW48) + O_META] & 0xFF == C_ARRAY:
+                i = as_int(i)
+                if i < 0 or i >= vm.heap[(v & LOW48) + O_EXTRA] or vm.heap[vm.heap[(v & LOW48) + O_DATA] + i] == HOLE:
+                    return -1
+                vm.stack[a] = TRUE
+                return 0
             k = known_key(vm, vm.stack[b])
             y = quick_has(vm, vm.stack[fp + c], k)
             if y != -1:
@@ -1327,18 +1352,8 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                         inlined = (vm.heap[o + O_DATA] == N_CALL or vm.heap[o + O_DATA] == N_APPLY and c == 2) and op == OP_CALL and by_call(vm, b)
                         n = max(c - 1, 0)
                         if inlined:              # f.call(...) and f.apply(it, array): f, in this loop
-                            f = vm.stack[b + 1]
-                            t = vm.stack[b + 2] if c > 0 else UNDEF
-                            if vm.heap[o + O_DATA] == N_CALL:
-                                for i in b + 2..b + 2 + n:
-                                    vm.stack[i] = vm.stack[i + 1]
-                            else:
-                                x = vm.stack[b + 3]
-                                n = spread_at(&vm, b, x)
-                                inlined = n >= 0
-                            if inlined:
-                                vm.stack[b] = f
-                                vm.stack[b + 1] = t
+                            n = called_through(&vm, b, c, vm.heap[o + O_DATA] == N_CALL)
+                            inlined = n >= 0
                         if inlined:
                             vm.pc = pc
                             if push_frame(&vm, pc, fp, a, b, n, 0, UNDEF):

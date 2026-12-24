@@ -487,6 +487,13 @@ fn concat(vm: mut Vm, a: int, b: int) int:
         throw_error(&vm, "RangeError", "Invalid string length")
         return vm.one[256]
     two = vm.heap[p] == S_TWO or vm.heap[p] == S_JOIN2 or vm.heap[q] == S_TWO or vm.heap[q] == S_JOIN2
+    if m < 64 and vm.heap[p] == S_ONE and vm.heap[q] == S_ONE and vm.heap[p + 2] + n == vm.ctop:      # a was made just now: longer in its place
+        off = vm.heap[p + 2]
+        x = vm.heap[q + 2]
+        end = vm.ctop
+        copy_chars(&vm, end, x, m)
+        vm.ctop += m
+        return str_cell(&vm, S_ONE, n + m, off)
     if n + m < 24 and not two and vm.heap[p] == S_ONE and vm.heap[q] == S_ONE:
         off = vm.ctop
         vm.ctop += n + m
@@ -585,6 +592,24 @@ fn is_ascii(vm: Vm, p: int, n: int) bool:
     for i in p..p + n:
         x = x | int(vm.chars[i])
     return x < 128
+
+# A whole number's digits into the text at `at`: where they end.
+fn put_int(vm: mut Vm, at: int, v: int) int:
+    x = v
+    i = at
+    if x < 0:
+        vm.chars[i] = byte(45)
+        i += 1
+        x = 0 - x
+    n = 1
+    y = x
+    while y > 9:
+        y = y / 10
+        n += 1
+    for k in 0..n:
+        vm.chars[i + n - 1 - k] = byte(48 + x % 10)
+        x = x / 10
+    return i + n
 
 fn copy_chars(vm: mut Vm, to: int, from_: int, n: int):          # (they don't overlap)
     for i in 0..n:

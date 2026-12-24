@@ -291,6 +291,8 @@ fn find_str(vm: mut Vm, hay: int, needle: int, start: int) int:
     if narrow and first > 255:
         return -1
     off = vm.heap[p + 2]
+    both = narrow and vm.heap[q] == S_ONE
+    there = vm.heap[q + 2]
     i = start
     while i + m <= n:
         if narrow:
@@ -299,6 +301,9 @@ fn find_str(vm: mut Vm, hay: int, needle: int, start: int) int:
             if i + m > n:
                 return -1
         k = 0
+        if both:
+            while k < m and vm.chars[off + i + k] == vm.chars[there + k]:
+                k += 1
         while k < m and unit(vm, p, i + k) == unit(vm, q, k):
             k += 1
         if k == m:
@@ -755,6 +760,143 @@ fn json_quote_v(vm: mut Vm, v: int, out: mut str):
             utf8(&out, c)
     out += "\""
 
+# Where in an array's elements from `from_` to `to` v is, or -1. all: as includes() has it, NaN and holes too.
+fn find_value(vm: mut Vm, o: int, from_: int, to: int, v: int, all: bool) int:
+    t = v >> 48
+    word = t == G_INT or t == G_OBJ or t == G_SYM or t == G_SPC       # the same word, or for an int a double that is worth as much
+    for i in from_..to:
+        x = vm.heap[vm.heap[o + O_DATA] + i] if i < vm.heap[o + O_EXTRA] else HOLE
+        if x == HOLE:                            # (what it inherits there, if anything)
+            k = int_atom(&vm, i)
+            if not all and not has(&vm, T_OBJ | o, k):
+                continue
+            x = get(&vm, T_OBJ | o, k)
+            if vm.throwing:
+                return -1
+        if x == v and (v != NAN or all):
+            return i
+        if word:
+            if t == G_INT and is_dbl(x) and num_of(x) == num_of(v):
+                return i
+        elif x >> 48 == t or is_dbl(x) or is_dbl(v):
+            if same(&vm, x, v) or all and x == NAN and v == NAN:
+                return i
+    return -1
+
+const JSON_QUICK = 1 << 20
+
+# Plain values' JSON straight into the engine's text, from `at` on (which is vm.ctop at first). False when there is more to it:
+# json_write() does all of it then. Nothing here runs a script.
+fn json_quick(vm: mut Vm, v: int, at: mut int, end: int, deep: int) bool:
+    match v >> 48:
+        G_INT:
+            if at + 12 > end:
+                return false
+            at = put_int(&vm, at, as_int(v))
+            return true
+        G_STR:
+            return json_quick_text(&vm, v, &at, end)
+        G_SPC:
+            if v != NULL and v != TRUE and v != FALSE:
+                return false
+            json_quick_word(&vm, "null" if v == NULL else "true" if v == TRUE else "false", &at)
+            return at < end
+        G_OBJ:
+            pass
+        G_SYM | G_BIG:
+            return false
+        _:
+            x = num_of(v)
+            json_quick_word(&vm, num_text(x) if x - x == 0.0 else "null", &at)
+            return at < end
+    o = v & LOW48
+    m = vm.heap[o + O_META]
+    if deep > 100 or m & 0xFF > C_ARRAY or not no_tojson(&vm, v):
+        return false
+    if m & 0xFF == C_ARRAY:
+        if m & F_ARGS != 0:
+            return false
+        vm.chars[at] = byte(91)
+        at += 1
+        for i in 0..vm.heap[o + O_EXTRA]:
+            if i > 0:
+                vm.chars[at] = byte(44)
+                at += 1
+            x = vm.heap[vm.heap[o + O_DATA] + i]
+            if not json_quick(&vm, x, &at, end, deep + 1):
+                return false
+        vm.chars[at] = byte(93)
+        at += 1
+        return at < end
+    if plain_keys(vm, vm.heap[o]) < 0:
+        return false
+    vm.chars[at] = byte(123)
+    at += 1
+    some = false
+    n = vm.heap[vm.heap[o] + H_COUNT]
+    ks: [int] = []
+    if n > 6:
+        ks = keys_of(vm, o)
+    for i in 0..n:
+        x = vm.heap[vm.heap[o + O_SLOTS] + i]
+        if x == UNDEF:
+            continue
+        k = 0
+        if n > 6:
+            k = ks[i]
+        else:                                    # (a few steps cost less than an array)
+            s = vm.heap[o]
+            for z in i + 1..n:
+                s = vm.heap[s]
+            k = vm.heap[s + H_KEY]
+        if some:
+            vm.chars[at] = byte(44)
+            at += 1
+        some = true
+        name = vm.atom_val[k]
+        if not json_quick_text(&vm, name, &at, end):
+            return false
+        vm.chars[at] = byte(58)
+        at += 1
+        if not json_quick(&vm, x, &at, end, deep + 1):
+            return false
+    vm.chars[at] = byte(125)
+    at += 1
+    return at < end
+
+fn json_quick_word(vm: mut Vm, s: str, at: mut int):
+    for i in 0..len(s):
+        vm.chars[at + i] = byte(s.byte(i))
+    at += len(s)
+
+fn json_quick_text(vm: mut Vm, v: int, at: mut int, end: int) bool:
+    p = v & LOW48
+    n = vm.heap[p + 1]
+    if at + n + 8 > end:
+        return false
+    vm.chars[at] = byte(34)
+    at += 1
+    if vm.heap[p] >= S_JOIN1:                    # joined text is made one piece at vm.ctop: right where it belongs
+        vm.ctop = at
+        flat(&vm, v)
+    if vm.heap[p] != S_ONE:
+        return false
+    off = vm.heap[p + 2]
+    if off != at and vm.ctop > at:                # (something else is there now)
+        return false
+    bad = 0
+    for i in 0..n:
+        c = int(vm.chars[off + i])
+        bad = bad | (1 if c < 32 or c == 34 or c == 92 else 0)
+    if bad != 0:
+        return false
+    if off != at:
+        copy_chars(&vm, at, off, n)
+    at += n
+    vm.chars[at] = byte(34)
+    at += 1
+    return true
+
 # Writes v; false when it has no JSON (undefined, a function).
 fn json_write(vm: mut Vm, holder: int, key: int, v0: int, f: int, only: [int], gap: str, pad: str, out: mut str) bool:
     v = v0
@@ -809,7 +951,7 @@ fn json_write(vm: mut Vm, holder: int, key: int, v0: int, f: int, only: [int], g
             if gap != "":
                 out += "\n" + deep
             x = get_item(&vm, v, small(i))
-            k = int_atom(&vm, i) if f != UNDEF else 0
+            k = int_atom(&vm, i) if f != UNDEF or is_obj(x) else 0
             if not json_write(&vm, v, k, x, f, only, gap, deep, &out):
                 out += "null"
             if vm.throwing:
@@ -1461,13 +1603,6 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             if i < 0 or i >= str_len(vm, s):
                 return vm.one[256] if id == N_CHARAT else UNDEF
             return sub_str(&vm, s, i, i + 1)
-        N_SINDEX | N_SINCL:  # String.prototype.indexOf 1, String.prototype.includes 1
-            s = to_str(&vm, this)
-            if id == N_SINCL and is_obj(a0) and no_pattern(&vm, a0, "includes"):
-                return UNDEF
-            t = to_str(&vm, a0)
-            i = find_str(&vm, s, t, max(iarg(&vm, at, n, 1, 0), 0))
-            return small(i) if id == N_SINDEX else bool_v(i >= 0)
         N_STARTS | N_ENDS:  # String.prototype.startsWith 1, String.prototype.endsWith 1
             s = to_str(&vm, this)
             if is_obj(a0) and no_pattern(&vm, a0, "startsWith" if id == N_STARTS else "endsWith"):
@@ -1484,18 +1619,6 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
                 if unit(vm, p, i + k) != unit(vm, q, k):
                     return FALSE
             return TRUE
-        N_SSLICE | N_SUBSTRING | N_SUBSTR:  # String.prototype.slice 2, String.prototype.substring 2, String.prototype.substr 2
-            s = to_str(&vm, this)
-            m = str_len(vm, s)
-            a = iarg(&vm, at, n, 0, 0)
-            b = iarg(&vm, at, n, 1, m)
-            if id == N_SUBSTRING:
-                a = min(max(a, 0), m)
-                b = min(max(b, 0), m)
-                return sub_str(&vm, s, min(a, b), max(a, b))
-            a = clamp(a, m)
-            b = clamp(b, m) if id == N_SSLICE else min(a + max(b, 0), m)
-            return sub_str(&vm, s, a, b)
         N_MIN | N_MAX:  # Math.min 2, Math.max 2
             best = math.from_bits(0x7FF0000000000000 if id == N_MIN else 0xFFF0000000000000)
             for i in 0..n:                       # (all are made numbers, whatever the first ones are)
@@ -1672,8 +1795,68 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
         N_ISODATE:  # $.iso_date 1
             x = to_num(&vm, a0)
             return str_v(&vm, iso_date(int(x)))
-        N_DATED:  # $.dated 1
+        N_RXTEST:  # $.rx_test 1
+            e = get(&vm, this, vm_exec(vm)) if is_obj(this) else UNDEF
+            if vm.throwing:
+                return UNDEF
+            if is_native(vm, e, N_EXEC) and class_of(vm, this) == C_REGEXP:
+                return bool_v(exec_as(&vm, this, a0, false) != NULL)
+            return from_library(&vm, "test_by", [this, a0])
+        N_ARRAY:  # Array 1
+            if n == 1 and target == f and a0 >> 48 == G_INT and as_int(a0) >= 0 and as_int(a0) <= 1000:
+                k = as_int(a0)
+                a = new_array(&vm, k)
+                e = vm.heap[addr(a) + O_DATA]
+                for i in 0..k:
+                    vm.heap[e + i] = HOLE
+                vm.heap[addr(a) + O_EXTRA] = k
+                return a
+            a = new_array(&vm, 2)
+            if n == 1 and is_num(a0):
+                set(&vm, a, K_LENGTH, a0)
+                if vm.throwing:
+                    return UNDEF
+            else:
+                for i in 0..n:
+                    x = vm.stack[at + i]
+                    array_push(&vm, a, x)
+            if target != UNDEF and target != f:
+                p = get(&vm, target, K_PROTOTYPE)
+                set_proto(&vm, addr(a), p)
+            return a
+        N_SINDEX | N_SINCL:  # String.prototype.indexOf 1, String.prototype.includes 1
+            s = to_str(&vm, this)
+            if id == N_SINCL and is_obj(a0) and no_pattern(&vm, a0, "includes"):
+                return UNDEF
+            t = to_str(&vm, a0)
+            i = find_str(&vm, s, t, max(iarg(&vm, at, n, 1, 0), 0))
+            return small(i) if id == N_SINDEX else bool_v(i >= 0)
+        N_SSLICE | N_SUBSTRING | N_SUBSTR:  # String.prototype.slice 2, String.prototype.substring 2, String.prototype.substr 2
+            s = to_str(&vm, this)
+            m = str_len(vm, s)
+            a = iarg(&vm, at, n, 0, 0)
+            b = iarg(&vm, at, n, 1, m)
+            if id == N_SUBSTRING:
+                a = min(max(a, 0), m)
+                b = min(max(b, 0), m)
+                return sub_str(&vm, s, min(a, b), max(a, b))
+            a = clamp(a, m)
+            b = clamp(b, m) if id == N_SSLICE else min(a + max(b, 0), m)
+            return sub_str(&vm, s, a, b)
+        N_JSTR:
+            if n == 1 or a1 == UNDEF and arg(vm, at, n, 2) == UNDEF:
+                e = vm.ctop
+                off = e
+                if json_quick(&vm, a0, &e, off + JSON_QUICK, 0):
+                    vm.ctop = e
+                    return str_cell(&vm, S_ONE, e - off, off)
+            vm.clean = direct
+            return native_rest(&vm, id, this, at, n, f, target)
+        N_DATED:  # $.dated 3
             # A Date's class, which Object.prototype.toString and libraries asking it go by.
+            # Its time as a hidden property, too.
+            k = to_key(&vm, a1)
+            define_item(&vm, a0, k, arg(vm, at, n, 2), A_HIDDEN)
             o = addr(a0) + O_META
             vm.heap[o] = (vm.heap[o] & ~0xFF) | C_DATE
             return UNDEF
@@ -1940,20 +2123,6 @@ fn native_rest(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: 
             k = kept_at(&vm, p)
             return bool_v(vm.kept.how[k] & KEPT_ESMISH != 0) if k >= 0 else UNDEF
         # ------------------------------------------------ Array
-        N_ARRAY:  # Array 1
-            a = new_array(&vm, 2)
-            if n == 1 and is_num(a0):
-                set(&vm, a, K_LENGTH, a0)
-                if vm.throwing:
-                    return UNDEF
-            else:
-                for i in 0..n:
-                    x = vm.stack[at + i]
-                    array_push(&vm, a, x)
-            if target != UNDEF and target != f:
-                p = get(&vm, target, K_PROTOTYPE)
-                set_proto(&vm, addr(a), p)
-            return a
         N_OF:  # Array.of 0
             return array_v(&vm, vm.stack[at..at + n])
         N_LIST:  # $.list 1
@@ -2093,6 +2262,13 @@ fn native_rest(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: 
                 i = clamp(iarg(&vm, at, n, 1, 0), k)
                 i = find_elem(&vm, addr(this), i, min(k, vm.heap[addr(this) + O_EXTRA]), 1, a0, id == N_INCLUDES)
                 return small(i) if id == N_INDEXOF else TRUE if i >= 0 or a0 == UNDEF and vm.heap[addr(this) + O_EXTRA] < k else FALSE
+            if is_list(vm, this) and not is_proxy(vm, this):         # where it is, without a copy
+                k = vm.heap[addr(this) + O_EXTRA]
+                from_ = clamp(iarg(&vm, at, n, 1, 0), k) if n > 1 else 0
+                if vm.throwing:
+                    return UNDEF
+                i = find_value(&vm, addr(this), from_, k, a0, id == N_INCLUDES)
+                return small(i) if id == N_INDEXOF else bool_v(i >= 0)
             xs = list_like(&vm, this)
             for i in clamp(iarg(&vm, at, n, 1, 0), len(xs))..len(xs):
                 if same(&vm, xs[i], a0) or (id == N_INCLUDES and xs[i] == NAN and a0 == NAN):
@@ -2726,13 +2902,6 @@ fn native_rest(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: 
             return r
         N_EXEC:  # $.exec 1
             return exec(&vm, this, a0)
-        N_RXTEST:  # $.rx_test 1
-            e = get(&vm, this, vm_exec(vm)) if is_obj(this) else UNDEF
-            if vm.throwing:
-                return UNDEF
-            if is_native(vm, e, N_EXEC) and class_of(vm, this) == C_REGEXP:
-                return bool_v(exec_as(&vm, this, a0, false) != NULL)
-            return from_library(&vm, "test_by", [this, a0])
         N_RXREPLACE:  # $.rx_replace 2
             return rx_replace(&vm, this, a0, a1)
         N_SREPLACE:  # String.prototype.replace 2
@@ -3497,7 +3666,9 @@ fn found_in(vm: mut Vm, s: int, caps: [int]):
     f = vm.frames[(vm.sp - 1) * FR + 3] if vm.sp > 0 else -1
     if f == vm.loop.matcher:
         vm.keep[vm.loop.keep + K_SAID] = s
+        was = vm.loop.matched
         vm.loop.matched = caps
+        vm.loop.groups = was
         return
     for frame in 1..min(vm.sp, 6) + 1:
         k = source_at(vm, vm.fns[vm.frames[(vm.sp - frame) * FR + 3]].body)

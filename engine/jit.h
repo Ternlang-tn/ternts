@@ -73,7 +73,7 @@ static inline void js_jit_unroom(int64_t at) { free((void *)(intptr_t)at); }
 // All of it anew: arrays may have moved, there may be more or less room.
 static inline void js_jit_fill(int64_t at, bool shared, int64_t mem, const int64_t *stack, int64_t nstack, const int64_t *heap, int64_t nheap, const int64_t *frames, const int64_t *ic,
                                const int64_t *finfo, const int64_t *code, const int64_t *consts, const int64_t *wide, const uint8_t *chars, const int64_t *one, const int64_t *bits,
-                               int64_t mark, bool notes, int64_t limit, int64_t epoch, int64_t global, const int64_t *shapes, int64_t cmark,
+                               int64_t mark, bool notes, int64_t limit, int64_t epoch, int64_t global, const int64_t *shapes, int64_t cmark, const int64_t *types,
                                int64_t fp, int64_t sp, int64_t top, int64_t deep, int64_t pc) {
 #define A(x) ((int64_t)(intptr_t)(x))
     js_stoppable *w = (js_stoppable *)(intptr_t)at;
@@ -81,7 +81,7 @@ static inline void js_jit_fill(int64_t at, bool shared, int64_t mem, const int64
     c[0] = A(stack); c[1] = A(heap); c[2] = A(frames); c[3] = A(ic); c[4] = A(finfo); c[5] = A(code); c[6] = A(consts); c[7] = A(wide); c[8] = A(chars); c[9] = A(one);
     c[10] = A(bits); c[11] = mem; c[12] = mark; c[13] = notes; c[15] = nheap - 8192; c[16] = epoch; c[17] = global; c[18] = shapes[0]; c[19] = shapes[1]; c[20] = shapes[2];
     c[21] = cmark; c[22] = A(stack + fp); c[23] = A(frames + (sp - 1) * 6); c[24] = top; c[25] = deep; c[26] = pc; c[27] = A(stack + nstack - 70000); c[28] = A(frames + 8999 * 6);
-    c[29] = (int64_t)0x9E3779B97F4A7C15;
+    c[29] = (int64_t)0x9E3779B97F4A7C15; c[30] = A(types);
 #undef A
     if (!shared) { c[14] = limit; return; }              // (nobody else knows of it)
     __atomic_store_n(&c[14], limit, __ATOMIC_SEQ_CST);

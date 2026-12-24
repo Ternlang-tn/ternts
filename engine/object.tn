@@ -1123,11 +1123,16 @@ fn to_text(vm: mut Vm, v: int) str:
             return num_text(math.from_bits(v))
     return ""
 
+fn int_str(vm: mut Vm, x: int) int:
+    off = vm.ctop
+    vm.ctop = put_int(&vm, off, x)
+    return str_cell(&vm, S_ONE, vm.ctop - off, off)
+
 fn to_str(vm: mut Vm, v: int) int:               # as a string value
     if v >> 48 == G_STR:
         return v
     if v >> 48 == G_INT:
-        return vm.atom_val[int_atom(&vm, as_int(v))] if as_int(v) >= 0 and as_int(v) < 4096 else str_v(&vm, str(as_int(v)))
+        return vm.atom_val[int_atom(&vm, as_int(v))] if as_int(v) >= 0 and as_int(v) < 4096 else int_str(&vm, as_int(v))
     if v >> 48 == G_OBJ:
         p = to_prim(&vm, v, 1)
         return to_str(&vm, p) if not is_obj(p) else vm.one[256]

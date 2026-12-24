@@ -977,23 +977,38 @@ fn rx_find(vm: mut Vm, id: int, s: int, start: int, sticky: bool) [int]:
     if vm.regs[id].fixed:
         if at > 0 or pre and (n == 0 or vm.regs[id].first[int(vm.chars[off])] == 0):
             return []
-    caps = [-1] * size
-    bt: [int] = []
+    caps = vm.loop.groups                        # (what was used last time, if nobody has it)
+    vm.loop.groups = []
+    if len(caps) != size:
+        caps = [-1] * size
+    else:
+        for i in 0..size:
+            caps[i] = -1
+    bt = vm.loop.later
+    vm.loop.later = []
+    found = false
     while at <= n:
         if pre:
             while at < n and vm.regs[id].first[int(vm.chars[off + at])] == 0:
                 at += 1
             if at == n:
-                return []
+                break
         if rx_run(vm, vm.regs[id], 0, p, at, 1, &caps, &bt):
-            return caps[..size]
+            found = true
+            break
         for i in 0..len(caps):
             caps[i] = -1
         if sticky or vm.regs[id].fixed:
-            return []
+            break
         at += 1
         if vm.regs[id].flags & RF_U != 0 and at < n and vm.heap[p] == S_TWO and unit(vm, p, at) >= 0xDC00 and unit(vm, p, at) < 0xE000 and unit(vm, p, at - 1) >= 0xD800 and unit(vm, p, at - 1) < 0xDC00:
             at += 1
+    if len(bt) <= 3000:
+        vm.loop.later = bt
+    if found:
+        return caps if len(caps) == size else caps[..size]
+    if len(caps) == size:
+        vm.loop.groups = caps
     return []
 
 fn line_end(c: int) bool:
