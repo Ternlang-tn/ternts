@@ -357,6 +357,36 @@ fn flag_of(vm: mut Vm, d: int, name: str, bit: int, old: int) int:
     v = get(&vm, d, k)
     return bit if truthy(vm, v) else 0
 
+# Whether `d` leaves a property that isn't configurable as it is, or only makes it read-only
+# (ValidateAndApplyPropertyDescriptor). Compiled classes ask for what is already so.
+fn may_redefine(vm: mut Vm, d: int, old: int, oa: int) bool:
+    if flag_of(&vm, d, "configurable", A_CONFIG, oa) != 0 or flag_of(&vm, d, "enumerable", A_ENUM, oa) != oa & A_ENUM:
+        return false
+    if has(&vm, d, K_GET) or has(&vm, d, K_SET):
+        return oa & A_GETSET != 0 and same_half(&vm, d, K_GET, old) and same_half(&vm, d, K_SET, old + 1)
+    if oa & A_GETSET != 0:
+        return not has(&vm, d, K_VALUE) and not has(&vm, d, atom(&vm, "writable"))
+    if oa & A_WRITE != 0:
+        return true
+    if flag_of(&vm, d, "writable", A_WRITE, oa) != 0:
+        return false
+    if not has(&vm, d, K_VALUE):
+        return true
+    v = get(&vm, d, K_VALUE)
+    return same_value(&vm, v, old)
+
+fn same_value(vm: mut Vm, a: int, b: int) bool:  # Object.is
+    if is_num(a) and is_num(b):
+        return math.bits(num_of(a)) == math.bits(num_of(b))
+    return same(&vm, a, b)
+
+fn same_half(vm: mut Vm, d: int, k: int, at: int) bool:  # a getter or setter that is asked for, against the one at `at`
+    if not has(&vm, d, k):
+        return true
+    v = get(&vm, d, k)
+    was = vm.heap[at]
+    return v == (was if was != HOLE else UNDEF)
+
 fn define_from(vm: mut Vm, o: int, key: int, d: int):    # Object.defineProperty
     if not is_obj(d):
         type_error(&vm, "Property description must be an object")
@@ -365,11 +395,7 @@ fn define_from(vm: mut Vm, o: int, key: int, d: int):    # Object.defineProperty
         proxy_define(&vm, o, key, d)
         return
     yes, old, oa = own(&vm, o, key)
-    if yes and oa & A_CONFIG == 0 and oa & A_WRITE == 0 and class_of(vm, o) != C_ARRAY:
-        if has(&vm, d, K_VALUE):
-            v = get(&vm, d, K_VALUE)
-            if same(&vm, v, old):
-                return
+    if yes and oa & A_CONFIG == 0 and not may_redefine(&vm, d, old, oa):
         type_error(&vm, f"Cannot redefine property: {atom_text(&vm, key)}")
         return
     if not yes and vm.heap[addr(o) + O_META] & F_FROZEN != 0:
@@ -963,9 +989,7 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
         N_ISEXT:  # Object.isExtensible 1
             return bool_v(is_obj(a0) and vm.heap[addr(a0) + O_META] & F_FROZEN == 0)
         N_IS:  # Object.is 2
-            if is_num(a0) and is_num(a1):
-                return bool_v(math.bits(num_of(a0)) == math.bits(num_of(a1)))
-            return bool_v(same(&vm, a0, a1))
+            return bool_v(same_value(&vm, a0, a1))
         N_HASOWN | N_HASOWN2 | N_ISENUM:  # Object.prototype.hasOwnProperty 1, Object.hasOwn 2, Object.prototype.propertyIsEnumerable 1
             v = a0 if id == N_HASOWN2 else this
             k = to_key(&vm, a1 if id == N_HASOWN2 else a0)
@@ -1892,7 +1916,7 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             return str_v(&vm, r.head + r.code)
         N_ISESM:  # $.is_esm 1
             s = to_text(&vm, a0)
-            return bool_v(ts.is_es_module(s))
+            return bool_v((starts_line(s, "import") or starts_line(s, "export")) and ts.is_es_module(s))
         N_BUNDLED:  # $.bundled 0
             return str_v(&vm, VITE)
         N_REAL:  # $.real 1
@@ -1903,6 +1927,11 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             if vm.tracing:
                 saw(&vm, "P", p, r)
             return str_v(&vm, r if r != "" else p)
+        N_STRAIGHT:  # $.straight 1
+            if vm.tracing or vm.lock.on:         # (what plugins look at is written down and checked in full)
+                return FALSE
+            p = to_text(&vm, a0)
+            return bool_v(not fs.is_link(p))
         N_LISTDIR:  # $.list_dir 1
             p = to_text(&vm, a0)
             out: [int] = []
@@ -2246,6 +2275,20 @@ fn replace_all(vm: mut Vm, r: int, s0: int, w0: int) int:        # a regular exp
 
 fn vm_one(vm: Vm, i: int) int:
     return vm.one[i]
+
+# Whether some line of s starts with `word` (cheap: most CommonJS files need no closer look).
+fn starts_line(s: str, word: str) bool:
+    i = s.find(word)
+    while i >= 0:
+        e = i + len(word)
+        k = i - 1
+        while k >= 0 and (s.byte(k) == 32 or s.byte(k) == 9 or s.byte(k) > 127):
+            k -= 1
+        c = s.byte(e) if e < len(s) else 32
+        if (k < 0 or s.byte(k) == 10 or s.byte(k) == 13 or s.byte(k) == 59 or s.byte(k) == 47 or s.byte(k) == 125) and not (c == 36 or c == 95 or c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122):
+            return true
+        i = s.find_from(word, e)
+    return false
 
 fn path_kind(p: str) int:                        # 0 nothing, 1 a file, 2 a directory
     i = fs.stat(p)
