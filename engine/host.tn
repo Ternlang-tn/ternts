@@ -536,7 +536,7 @@ fn question(h: mut Host, op: str, a: str, b: str) [str]:
     start(&h)
     if h.err != "":
         return ["error", h.err]
-    if len(h.skipped) > 0 and of_module(op):
+    if len(h.skipped) > 0 and of_module(op) and not (real and h.alone):      # (each file by itself: see crew.tn)
         replay(&h, file)
         if real and not h.probed:
             probe(&h, a)
