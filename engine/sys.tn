@@ -506,6 +506,9 @@ fn syscall(vm: mut Vm, op: int, at: int, n: int) int:
             job(&vm, id, what == J_READ or what >= J_PART and what != J_REAL, fn() file_job(what, a, b, x, y))
             return UNDEF
         # ------------------------------------------------ files, processes, datagrams (posix.tn)
+        S_SETZONE:  # setzone 1
+            js_set_zone("" if a0 == UNDEF else to_text(&vm, a0), a0 != UNDEF)
+            return UNDEF
         S_UNSETENV:  # unsetenv 1
             os.setenv(to_text(&vm, a0), "")
             return UNDEF

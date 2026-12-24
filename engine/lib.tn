@@ -1100,6 +1100,133 @@ fn hex_text(vm: mut Vm, o: int) int:
     vm.ctop += n * 2
     return str_cell(&vm, S_ONE, n * 2, off)
 
+fn clamp_to(i: int, n: int) int:
+    return max(0, min(i, n))
+
+# The number that the n digits at i are; -1: they aren't all digits.
+fn digits_at(s: str, i: int, n: int) int:
+    if i + n > len(s):
+        return -1
+    x = 0
+    for k in i..i + n:
+        d = s.byte(k) - 48
+        if d < 0 or d > 9:
+            return -1
+        x = x * 10 + d
+    return x
+
+# The days from 1970 to a day, whose month counts from 1.
+fn days_to(y: int, m: int, d: int) int:
+    a = y - 1 if m < 3 else y
+    era = (a if a >= 0 else a - 399) / 400
+    yoe = a - era * 400
+    doy = (153 * (m + 9 if m < 3 else m - 3) + 2) / 5
+    return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy + d - 1 - 719468
+
+fn zone_ms(t: float) float:
+    return float(time.offset(t / 1000.0)) * 1000.0
+
+# A date as programs and databases write it: 2026-12-24, with T04:00[:05[.123]] or the same after a space, then nothing (local
+# time), Z or an offset. False: it's in another form, or wrong, which is for readdate.js to say.
+fn read_date(s: str) (bool, float):
+    n = len(s)
+    y = digits_at(s, 0, 4)
+    m = digits_at(s, 5, 2)
+    d = digits_at(s, 8, 2)
+    if n < 10 or y < 100 or m < 1 or m > 12 or d < 1 or d > 31 or s.byte(4) != 45 or s.byte(7) != 45:
+        return false, 0.0
+    day = float(days_to(y, m, d)) * 86400000.0
+    if n == 10:
+        return true, day
+    spaced = s.byte(10) == 32
+    if not spaced and s.byte(10) != 84 or n < 16 or s.byte(13) != 58:
+        return false, 0.0
+    h = digits_at(s, 11, 2)
+    mi = digits_at(s, 14, 2)
+    if h < 0 or h > 23 or mi < 0 or mi > 59:
+        return false, 0.0
+    sec = 0
+    ms = 0
+    i = 16
+    if i < n and s.byte(i) == 58:
+        sec = digits_at(s, 17, 2)
+        if sec < 0 or sec > 59:
+            return false, 0.0
+        i = 19
+        if i < n and s.byte(i) == 46:
+            i += 1
+            k = 0
+            while i < n and s.byte(i) >= 48 and s.byte(i) <= 57:
+                if k < 3:
+                    ms = ms * 10 + s.byte(i) - 48
+                k += 1
+                i += 1
+            if k == 0 or k > 9:
+                return false, 0.0
+            for q in k..3:
+                ms *= 10
+    t = day + float(((h * 60 + mi) * 60 + sec) * 1000 + ms)
+    if i == n:
+        o = zone_ms(t - 86400000.0)
+        p = zone_ms(t + 86400000.0)
+        return true, t - o if o == p or zone_ms(t - o) == o or zone_ms(t - p) != p else t - p
+    c = s.byte(i)
+    if c == 90 and i + 1 == n:
+        return true, t
+    if c != 43 and c != 45:
+        return false, 0.0
+    h = digits_at(s, i + 1, 2)
+    mi = 0
+    if n == i + 6 and s.byte(i + 3) == 58:
+        mi = digits_at(s, i + 4, 2)
+    elif n == i + 5:
+        mi = digits_at(s, i + 3, 2)
+    elif n != i + 3 or not spaced:
+        return false, 0.0
+    if h < 0 or h > 23 or mi < 0 or mi > 59:
+        return false, 0.0
+    o = float((h * 60 + mi) * 60000)
+    return true, t - o if c == 43 else t + o
+
+fn iso_date(t: int) str:                         # as toISOString has it
+    z = (t if t >= 0 else t - 86399999) / 86400000
+    r = t - z * 86400000
+    z += 719468
+    era = (z if z >= 0 else z - 146096) / 146097
+    doe = z - era * 146097
+    yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    mp = (5 * doy + 2) / 153
+    m = mp + 3 if mp < 10 else mp - 9
+    y = yoe + era * 400 + (1 if m < 3 else 0)
+    b: [byte] = []
+    fn put(b: mut [byte], x: int, n: int):
+        p = 1
+        for i in 1..n:
+            p *= 10
+        for i in 0..n:
+            b.push(byte(x / p % 10 + 48))
+            p /= 10
+    if y < 0 or y > 9999:
+        b.push(byte(45 if y < 0 else 43))
+        put(&b, abs(y), 6)
+    else:
+        put(&b, y, 4)
+    b.push(byte(45))
+    put(&b, m, 2)
+    b.push(byte(45))
+    put(&b, doy - (153 * mp + 2) / 5 + 1, 2)
+    b.push(byte(84))
+    put(&b, r / 3600000, 2)
+    b.push(byte(58))
+    put(&b, r / 60000 % 60, 2)
+    b.push(byte(58))
+    put(&b, r / 1000 % 60, 2)
+    b.push(byte(46))
+    put(&b, r % 1000, 3)
+    b.push(byte(90))
+    return b.to_str()
+
 const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
 fn b64_of(c: int) int:                           # a letter of base64, or of the kind for addresses; -1: neither
@@ -2673,7 +2800,37 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             s = to_text(&vm, a0)
             return bytes_of(&vm, s)
         N_UNUTF8:  # $.text 1
-            return str_v(&vm, utf8_clean(bytes_text(vm, a0)))
+            # All of a typed array's text, or that of a Uint8Array from a1 to before a2; undefined when those aren't plain.
+            if n < 2 or a1 == UNDEF and arg(vm, at, n, 2) == UNDEF:
+                return str_v(&vm, utf8_clean(bytes_text(vm, a0)))
+            a2 = arg(vm, at, n, 2)
+            if not is_obj(a0) or class_of(vm, a0) != C_BYTES or elem_kind(vm, addr(a0)) != 0 or a1 >> 48 != G_INT or a2 != UNDEF and a2 >> 48 != G_INT:
+                return UNDEF
+            k = vm.heap[addr(a0) + O_EXTRA]
+            i = clamp_to(as_int(a1), k)
+            m = k if a2 == UNDEF else clamp_to(as_int(a2), k)
+            if m <= i:
+                return vm.one[256]
+            p = vm.heap[addr(a0) + O_DATA]
+            return str_v(&vm, utf8_clean(vm.chars[p + i..p + m].to_str()))
+        N_WRITETEXT:  # $.write_text 3
+            # A text into a Uint8Array at a2 (or its start), if all of it has room there; else undefined.
+            a2 = arg(vm, at, n, 2)
+            if not is_obj(a0) or class_of(vm, a0) != C_BYTES or elem_kind(vm, addr(a0)) != 0 or a2 != UNDEF and a2 >> 48 != G_INT:
+                return UNDEF
+            i = 0 if a2 == UNDEF else as_int(a2)
+            s = to_text(&vm, a1)
+            if i < 0 or i + len(s) > vm.heap[addr(a0) + O_EXTRA]:
+                return UNDEF
+            p = vm.heap[addr(a0) + O_DATA] + i
+            if p < vm.cmark:                     # (older than a mark)
+                for k in 0..len(s):
+                    poke(&vm, p + k, s.byte(k))
+            else:
+                js_copy_in(&vm.chars, p, s, len(s))
+            return small(len(s))
+        N_UTF8LEN:  # $.utf8_length 1
+            return int_v(len(to_text(&vm, a0)))
         N_SUBBYTES:  # $.sub_bytes 3
             if not is_bytes(&vm, a0):
                 return UNDEF
@@ -2931,6 +3088,12 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
         N_SLEEP:  # $.sleep 1
             task.sleep(whole_of(&vm, a0) + 1)
             return UNDEF
+        N_READDATE:  # $.read_date 1
+            ok, t = read_date(to_text(&vm, a0))
+            return num_v(t) if ok else UNDEF
+        N_ISODATE:  # $.iso_date 1
+            x = to_num(&vm, a0)
+            return str_v(&vm, iso_date(int(x)))
         N_DATED:  # $.dated 1
             # A Date's class, which Object.prototype.toString and libraries asking it go by.
             o = addr(a0) + O_META

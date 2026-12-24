@@ -11,6 +11,7 @@ extern "posix.h":
     fn js_fs(op: int, a: str, b: str, n: int, x: int, y: int, z: int) int
     fn js_data() ptr
     fn js_thread_ends()
+    fn js_set_zone(name: str, given: bool)
     fn js_env_at(i: int) str
     fn js_look(p: str, out: mut [float]) bool
     fn js_copy_in(to: mut [byte], at: int, from_: str, n: int)

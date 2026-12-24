@@ -724,6 +724,11 @@ static int64_t js_udp_opt(int64_t f, int64_t v6, int64_t w, int64_t v, const cha
 extern char **environ;
 #define js_environ environ
 #endif
+#ifdef _WIN32
+static void js_set_zone(const char *name, bool given) { (void)name; (void)given; }     // (Windows has zones of other names)
+#else
+static void js_set_zone(const char *name, bool given) { if (given) setenv("TZ", name, 1); else unsetenv("TZ"); tzset(); }
+#endif
 static const char *js_env_at(int64_t i) { return js_environ && js_environ[i] ? js_environ[i] : ""; }   // "NAME=value"; "" after the last
 
 // What p is, in out: 0 nothing, 1 a file, 2 a directory, and 4 more for a link to one; its size; when it was changed.
