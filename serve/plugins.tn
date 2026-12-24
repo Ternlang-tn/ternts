@@ -9,6 +9,7 @@ import json
 import os
 import re
 import task
+import time
 import ts
 
 const MARK = "\x01"          # before the path of a module only plugins can read: "\x01/app/a.vue", "\x01virtual:x"
@@ -177,7 +178,15 @@ struct Plugged:
 fn plugged(p: Plugins, path: str) Plugged:
     if not p.alone:
         return p.host.update(fn(h) both(&h, path))   # (nothing asked in between: what a virtual module may depend on)
-    r, base = p.host.update(fn(h) known_or_done(&h, path))
+    since = time.now()
+    r, base, then = p.host.update(fn(h) known_or_done(&h, path, since, -1))
+    heard = then
+    while r.err == engine.ASK and len(base) == 0:    # another checkout is finding it out
+        time.sleep(40)
+        waits, now = p.host.update(fn(h) still(&h, since, then, heard))
+        if not waits:
+            r, base, _ = p.host.update(fn(h) known_or_done(&h, path, since, then))
+            heard = now
     if len(base) == 0:
         return r
     i = p.free.recv()
@@ -187,16 +196,24 @@ fn plugged(p: Plugins, path: str) Plugged:
 
 const CREW = 4                                   # copies of the engine, each with some of the files; more memory otherwise
 
+# Is there nothing new since `heard`, and something to wait for? And how much was heard by now.
+fn still(h: mut engine.Host, since: float, then: int, heard: int) (bool, int):
+    return engine.wait_for(&h, since, then) and h.news == heard, h.news
+
 # A file's source if it's known, or found out here; or what a copy of the engine that does it starts from.
-fn known_or_done(h: mut engine.Host, path: str) (Plugged, [engine.Host]):
-    if not engine.crew(&h):
-        return both(&h, path), []
+# (`then`: how much was heard from other checkouts when it was first asked; -1: that's now)
+fn known_or_done(h: mut engine.Host, path: str, since: float, then0: int) (Plugged, [engine.Host], int):
+    then = h.news if then0 < 0 else then0
     h.away = true
     r = both(&h, path)
     h.away = false
-    if r.err != engine.ASK:
-        return r, []
-    return r, [engine.copied(h)]
+    if r.err != engine.ASK or engine.wait_for(&h, since, then):
+        return r, [], then
+    if not engine.crew(&h):
+        r = both(&h, path)
+        engine.tell(&h, false)
+        return r, [], then
+    return r, [engine.copied(h)], then
 
 fn crew_member(c: mut engine.Host, base: engine.Host, path: str) engine.News:
     if len(c.vm) == 0:
@@ -208,7 +225,9 @@ fn crew_member(c: mut engine.Host, base: engine.Host, path: str) engine.News:
 
 fn heard_of(h: mut engine.Host, n: engine.News, path: str) Plugged:
     engine.hear_news(&h, n)
-    return both(&h, path)                        # (one that couldn't be kept is found out again here)
+    r = both(&h, path)                           # (one that couldn't be kept is found out again here)
+    engine.tell(&h, false)
+    return r
 
 fn part_ways(p: Plugins):                        # the files are read: the copies' memory is given back
     if p.alone:
@@ -237,6 +256,13 @@ fn both(h: mut engine.Host, path: str) Plugged:
         m.extend(r[4..])
         h.made[path] = m
     return Plugged(r[1], "", r[4..], loaded or r[2] != "")
+
+fn tell_others(p: Plugins):                      # (what the last few files gave, without waiting for the next one)
+    if p.alone:
+        p.host.update(fn(h) engine.tell(&h, true))
+
+fn end_turn(p: Plugins):                         # (see engine/turns.tn)
+    p.host.update(fn(h) engine.end_turn(&h))
 
 fn save_plugins(c: Config):
     if c.plugins.on:

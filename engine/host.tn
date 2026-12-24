@@ -65,6 +65,12 @@ struct Host:
     on_disk: bool                    # this engine, or what it was woken from
     away: bool                       # only answer what's known: another copy finds out the rest
     err: str                         # why the plugins couldn't start
+    turn: int                        # whether this is the checkout that finds things out for the others (turns.tn)
+    told_at: int                     # ns
+    read: {str: bool}                # the files of answers read so far
+    news: int                        # how many answers came from others, and when the last did
+    news_at: float
+    looked_at: float                 # when it last looked for any
 
 fn pack(xs: [str]) str:
     out = ""
@@ -118,7 +124,7 @@ fn checkout_of(root: str) str:
 
 fn new_host(root: str, mode: str, command: str, skip: str, hot: str, dir: str) Host:
     r = fs.realpath(root)
-    h = Host(r, checkout_of(r), [mode, command, skip, hot], "automatic react React.createElement React.Fragment", dir, [], "", false, "", false, false, false, false, false, false, "", "", {}, [], [], {}, {}, [], {}, {}, 0, 0, 0, false, {}, false, {}, {}, {}, {}, 0, false, -1, 0, 0, 0, 0, "", false, false, "")
+    h = Host(r, checkout_of(r), [mode, command, skip, hot], "automatic react React.createElement React.Fragment", dir, [], "", false, "", false, false, false, false, false, false, "", "", {}, [], [], {}, {}, [], {}, {}, 0, 0, 0, false, {}, false, {}, {}, {}, {}, 0, false, -1, 0, 0, 0, 0, "", false, false, "", NOT_ASKED, 0, {}, 0, 0.0, 0.0)
     if dir != "":
         t = unpack(fs.read(files_at(h)))
         for i in 0..len(t) / 4:
@@ -316,6 +322,17 @@ fn open_session(h: mut Host):                    # the one whose config, plugins
     if h.dir == "":
         start(&h)
         return
+    t0 = time.now()
+    while not find_session(&h):
+        if h.turn == NOT_ASKED and time.now() - t0 < 30.0 and not take_turn(&h):
+            time.sleep(30)                       # another checkout is at it
+            h.now_ = {}
+            continue
+        if h.turn != MINE or not find_session(&h):   # (it may just have been done)
+            start(&h)
+        return
+
+fn find_session(h: mut Host) bool:
     d = h.dir + "/open/" + h.first
     names = fs.list(d)
     ages: [int] = []
@@ -331,15 +348,16 @@ fn open_session(h: mut Host):                    # the one whose config, plugins
             h.session = names[b]
             told(&h, unpack(t[1]).map(fn(x) show_root(h, x)))
             read_session(&h)
-            return
+            return true
         drop(&names, b)
         drop(&ages, b)
-    start(&h)
+    return false
 
 fn read_session(h: mut Host):
     d = h.dir + "/answers/" + h.session
     l = fs.list(d)
     for n in l:
+        h.read[n] = true
         t = unpack(fs.read(d + "/" + n))
         for i in 0..len(t) / 2:
             keep_answer(&h, t[i * 2], t[i * 2 + 1])
@@ -373,6 +391,8 @@ fn changed(h: mut Host, file: str) str:
 
 # Files changed: look again. (What was kept is still right for what it was made from.)
 fn look_again(h: mut Host):
+    if h.turn == NOT_ASKED:                      # (what changed here, no other checkout finds out)
+        h.turn = OVER
     h.now_ = {}
     h.made = {}
 
@@ -380,14 +400,7 @@ fn save(h: mut Host):
     if h.dir == "":
         return
     keep_warm(&h)
-    if len(h.new_keys) > 0:
-        out: [str] = []
-        for i in 0..len(h.new_keys):
-            out.push(h.new_keys[i])
-            out.push(h.new_vals[i])
-        put_file(h.dir + "/answers/" + h.session + "/" + short_hash(str(time.now()) + str(os.getpid())), pack(out))
-        h.new_keys = []
-        h.new_vals = []
+    if put_answers(&h):
         trim_cache(h.dir)
     if h.files_new:
         out: [str] = []
@@ -396,6 +409,20 @@ fn save(h: mut Host):
                 out.push(x)
         put_file(files_at(h), pack(out))
         h.files_new = false
+
+fn put_answers(h: mut Host) bool:
+    if len(h.new_keys) == 0:
+        return false
+    out: [str] = []
+    for i in 0..len(h.new_keys):
+        out.push(h.new_keys[i])
+        out.push(h.new_vals[i])
+    n = short_hash(str(time.now()) + str(os.getpid()))
+    h.read[n] = true
+    put_file(h.dir + "/answers/" + h.session + "/" + n, pack(out))
+    h.new_keys = []
+    h.new_vals = []
+    return true
 
 fn trim_cache(dir: str):
     a = dir + "/answers"

@@ -18,7 +18,7 @@ import time
 import ts
 import tsconfig
 
-const PROJECTS = 12                              # whose records are kept
+const KEEP_MAX = 134217728                       # bytes of records on disk, over all projects; those not started for longest go first
 
 struct Rec:
     node: int
@@ -259,15 +259,23 @@ fn write_keep(c: Config, g: Graph):
     trim_keeps(tsconfig.dir_of(c.keep.dir))
 
 fn trim_keeps(d: str):
-    names = fs.list(d)
-    while len(names) > PROJECTS:                 # the one not started for longest goes
-        b = 0
-        for i in 0..len(names):
-            if fs.stat(d + "/" + names[i] + "/graph").modified < fs.stat(d + "/" + names[b] + "/graph").modified:
-                b = i
-        fs.remove_all(d + "/" + names[b])
-        names[b] = names[len(names) - 1]
-        _ = names.pop()
+    all = 0
+    old: [(float, int, str)] = []
+    for n in fs.list(d):
+        size = 0
+        for f in fs.list(d + "/" + n):
+            size += fs.stat(d + "/" + n + "/" + f).size
+        all += size
+        old.push((fs.stat(d + "/" + n + "/graph").modified, size, n))
+    if all <= KEEP_MAX:
+        return
+    old.sort_by(fn(x) x.0)
+    for x in old:
+        t, size, n = x
+        if all <= KEEP_MAX * 3 / 4:
+            return
+        fs.remove_all(d + "/" + n)
+        all -= size
 
 # What's on disk, if it's all still so. A library file changed by hand costs only its own record.
 fn read_keep(c: Config, cache: str) Keep:

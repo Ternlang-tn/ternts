@@ -77,6 +77,7 @@ fn run(opt: Options):
         ids.push(module_id(&g, real(p), &fresh))
     later: [int] = []
     first = read_now(&g, site.cfg, fresh, &later)
+    tell_others(site.cfg.plugins)
     notes: [str] = []
     read_from(&g, site.cfg, find_classes(&g, site.cfg, [], true, &notes))
     live = Live(g, ids, [], [], 1)
@@ -140,6 +141,7 @@ fn read_rest(cfg: Config, s: Site, state: shared[Live], clients: shared[Clients]
                 break
             continue
         done = read_now(&l.g, c, batch, &later)
+        tell_others(c.plugins)
         n += len(done)
         notes: [str] = []
         sheets = find_classes(&l.g, c, done, false, &notes)
@@ -168,6 +170,7 @@ fn read_rest(cfg: Config, s: Site, state: shared[Live], clients: shared[Clients]
     if not saved:                                # (else what was found is of two times: the next start does it)
         write_keep(c, l.g)
     save_plugins(c)
+    end_turn(c.plugins)
     part_ways(c.plugins)
     if n > 0:
         print(f"  and {n} more, behind import(), in {(time.mono_ns() - t0) / 1000000} ms")

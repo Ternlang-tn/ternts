@@ -1,0 +1,99 @@
+# Many checkouts of a project started together (agents, each with its own) with nothing known yet: one of them
+# runs the plugins, the others take its answers from the cache as they come. So twenty cost about what one does.
+#
+# The turn is a directory, there while someone has it: moving one with a file in it to where another is fails.
+# Its owner writes to that file as long as it lives. An owner that stops doing so has lost its turn, and one that
+# doesn't get to what another needs isn't waited for: at worst something is found out twice.
+import crypto
+import fs
+import os
+import task
+import time
+
+const NOT_ASKED = 0                              # Host.turn
+const MINE = 1
+const OVER = 2                                   # neither waits nor is waited for
+
+const BEAT = 400                                 # ms between signs of life
+const DEAD = 3.0                                 # s without one
+const TELL_EVERY = 200000000                     # ns between the owner's answers going to disk
+const LOOK_EVERY = 0.05                          # s
+const PATIENCE = 4.0                             # s without news after which a file is not waited for any more,
+const PAST = 200                                 #   or this many answers: the owner is past where it would be
+
+fn turn_at(h: Host) str:
+    return h.dir + "/turns/" + h.first
+
+fn take_turn(h: mut Host) bool:
+    d = turn_at(h)
+    me = str(os.getpid()) + "." + crypto.hex(crypto.random_bytes(4))
+    mine = d + "." + me
+    make_dirs(mine)
+    fs.write(mine + "/by", me)
+    if not fs.rename(mine, d):
+        i = fs.stat(d + "/by")
+        if i.exists and time.now() - i.modified < DEAD:
+            fs.remove_all(mine)
+            return false
+        old = mine + ".old"                      # (only one of those who see this can move it away)
+        if not fs.rename(d, old):
+            fs.remove_all(mine)
+            return false
+        fs.remove_all(old)
+        if not fs.rename(mine, d):
+            fs.remove_all(mine)
+            return false
+    h.turn = MINE
+    task.spawn(fn() beat(d + "/by", me))
+    return true
+
+fn beat(by: str, me: str):
+    while true:
+        time.sleep(BEAT)
+        if fs.read(by) != me:                    # given up, or taken
+            return
+        fs.write(by, me)
+
+# The files are read, or something changed here: from now on this one is on its own.
+fn end_turn(h: mut Host):
+    if h.turn == MINE:
+        tell(&h, true)
+        fs.remove_all(turn_at(h))
+    h.turn = OVER
+
+# What the owner found out goes to the others.
+fn tell(h: mut Host, now: bool):
+    if h.turn == MINE and h.session != "" and (now or time.mono_ns() - h.told_at > TELL_EVERY):
+        put_answers(&h)
+        h.told_at = time.mono_ns()
+
+# Has another the turn, and may still answer this? (`since`: when it was first asked; `then`: h.news by then)
+fn wait_for(h: mut Host, since: float, then: int) bool:
+    if h.dir == "" or h.session == "" or h.turn != NOT_ASKED:
+        return false
+    if time.now() - h.looked_at < LOOK_EVERY:    # (one look does for all the files that wait)
+        return true
+    h.looked_at = time.now()
+    if read_news(&h):
+        return true
+    if h.news - then > PAST or time.now() - max(since, h.news_at) > PATIENCE:
+        return false
+    if take_turn(&h):
+        return read_news(&h)                     # (its last answers)
+    return true
+
+fn read_news(h: mut Host) bool:                  # answers that came since the last look
+    d = h.dir + "/answers/" + h.session
+    any = false
+    for n in fs.list(d):
+        if n in h.read or n.ends_with(".new"):
+            continue
+        h.read[n] = true
+        t = unpack(fs.read(d + "/" + n))
+        for i in 0..len(t) / 2:
+            if keep_answer(&h, t[i * 2], t[i * 2 + 1]):
+                h.news += 1
+                any = true
+    if any:
+        h.news_at = time.now()
+    return any
