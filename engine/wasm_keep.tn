@@ -40,7 +40,7 @@ fn views_of(vm: Vm) [int]:                       # (object, memory, how far) eac
 # What an instance may change: its own globals, and how much is left of its segments.
 fn instance_parts(vm: Vm, p: int) [(int, int)]:
     m = w_get(p + IN_MOD)
-    return [(w_get(p + IN_GLOBALS), len(vm.wasm.mods[m].globals) * 32), (w_get(p + IN_DATAS), len(vm.wasm.mods[m].datas) * 8), (w_get(p + IN_ELEMS), len(vm.wasm.mods[m].elems) * 8)]
+    return [(w_get(p + IN_GLOBALS), len(vm.wasm.mods[m].globals) * (8 + GL_BYTES)), (w_get(p + IN_DATAS), len(vm.wasm.mods[m].datas) * 8), (w_get(p + IN_ELEMS), len(vm.wasm.mods[m].elems) * 8)]
 
 fn note_wasm(vm: mut Vm):                        # at a mark
     if len(vm.wasm.of) == 0 or vm.wasm.noted.same:
@@ -51,7 +51,7 @@ fn note_wasm(vm: mut Vm):                        # at a mark
         if vm.wasm.of[i] == 0 or vm.wasm.kind[i] == WT_MODULE:
             continue
         p = vm.wasm.at[i]
-        n = 24
+        n = GL_BYTES
         c = 0
         turn = 0
         kind = vm.wasm.kind[i]
@@ -75,8 +75,8 @@ fn note_wasm(vm: mut Vm):                        # at a mark
                 c = w_new(size)
                 w_move(c, w_get(p), size)
             _:
-                c = w_new(24)
-                w_move(c, p, 24)
+                c = w_new(GL_BYTES)
+                w_move(c, p, GL_BYTES)
         k.things.push(i)
         k.copies.push(c)
         k.sizes.push(n)
@@ -125,7 +125,7 @@ fn undo_wasm(vm: mut Vm, top: int):
                         w_zero(w_get(p) + n * 8, (w_get(p + TB_SIZE) - n) * 8)
                 w_put(p + TB_SIZE, n)
             _:
-                w_move(p, c, 24)
+                w_move(p, c, GL_BYTES)
     put_views(&vm, k.views)
 
 fn put_views(vm: mut Vm, xs: [int]):             # (nothing is logged: this is how it is from now on)
@@ -182,6 +182,7 @@ fn pack_wasm(vm: Vm) WasmPack:
                 WT_GLOBAL:
                     out.xs.push(w_get(p + 16))
                     out.xs.push(cell_value(p))
+                    out.xs.push(w_get(p + GL_HIGH))
                 _:
                     m = w_get(p + IN_MOD)
                     for k in 0..len(vm.wasm.mods[m].fns):
@@ -194,6 +195,7 @@ fn pack_wasm(vm: Vm) WasmPack:
                         out.xs.push(w_get(g + 8))
                         out.xs.push(w_get(g + 16))
                         out.xs.push(cell_value(g))
+                        out.xs.push(w_get(g + GL_HIGH))
                     for k in 0..len(vm.wasm.mods[m].datas):
                         out.xs.push(w_get(w_get(p + IN_DATAS) + k * 8))
                     for k in 0..len(vm.wasm.mods[m].elems):
@@ -286,7 +288,7 @@ fn unpack_wasm(vm: mut Vm, g: WasmPack) bool:
                     w_put(w_get(p) + k * 8, fn_at(vm, y))
     for i in 0..n:
         if vm.wasm.kind[i] == WT_GLOBAL:
-            p = w_new(24)
+            p = w_new(GL_BYTES)
             vm.wasm.at[i] = p
             w_put(p + 8, i)
             fill_cell(vm, g, &u, p)
@@ -306,10 +308,10 @@ fn unpack_wasm(vm: mut Vm, g: WasmPack) bool:
             for k in 0..len(vm.wasm.mods[m].globals):
                 x = next_x(g, &u)
                 if x >= 0:
-                    u.at += 2
+                    u.at += 3
                     w_put(w_get(p + IN_GLOBALS) + k * 8, vm.wasm.at[x])
                 else:
-                    own = w_get(p + IN_GLOBALS) + len(vm.wasm.mods[m].globals) * 8 + k * 24
+                    own = w_get(p + IN_GLOBALS) + len(vm.wasm.mods[m].globals) * 8 + k * GL_BYTES
                     w_put(own + 8, -1)
                     fill_cell(vm, g, &u, own)
                     w_put(w_get(p + IN_GLOBALS) + k * 8, own)
@@ -331,5 +333,7 @@ fn unpack_wasm(vm: mut Vm, g: WasmPack) bool:
 fn fill_cell(vm: Vm, g: WasmPack, u: mut Unpack, p: int):
     t = next_x(g, &u)
     x = next_x(g, &u)
+    y = next_x(g, &u)
     w_put(p + 16, t)
+    w_put(p + GL_HIGH, y)
     w_put(p, fn_at(vm, x) if t == W_FUNC else x)

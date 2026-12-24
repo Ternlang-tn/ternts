@@ -436,6 +436,9 @@ fn trapped(vm: mut Vm, trap: int):               # what run gave, as an exceptio
 # A script calls function f with the n values at `at` on the stack.
 fn call_wasm(vm: mut Vm, f: int, at: int, n: int, direct: bool) int:
     t = fn_type(vm, f)
+    if W_V128 in t.ps or W_V128 in t.rs:         # (scripts have no such values)
+        type_error(&vm, "type incompatibility when transforming from/to JS")
+        return UNDEF
     xs: [int] = []
     refs = len(vm.wasm.refs)
     for i in 0..len(t.ps):
@@ -489,6 +492,9 @@ fn call_other(vm: mut Vm, f: int, base: int) int:
     if w_get(f + FN_HOST) == 0:
         return make_code(&vm, f)
     t = fn_type(vm, f)
+    if W_V128 in t.ps or W_V128 in t.rs:
+        type_error(&vm, "type incompatibility when transforming from/to JS")
+        return -1
     args: [int] = []
     p = base
     for y in t.ps:
@@ -699,7 +705,6 @@ fn slow_op(vm: mut Vm, inst: int, w: int, a: int, b: int, c: int) int:
             set_ref_global(&vm, w_get(w_get(inst + IN_GLOBALS) + x * 8), w_get(a))
     return 0
 
-# A global is 24 bytes: its value, its thing's number or -1, its type.
 fn set_ref_global(vm: mut Vm, p: int, x: int):
     l = vm.wasm.of[w_get(p + 8)]
     if w_get(p + 16) == W_FUNC:
@@ -737,6 +742,13 @@ fn const_of(vm: mut Vm, inst: int, from_: int) int:
                 x = rdu(vm.wasm.mods[m].bytes, &q, "")
                 p = w_get(w_get(inst + IN_GLOBALS) + x * 8)
                 st.push(get_global(&vm, p))
+            0xFD:                                # (a vector's lower half; the upper one: high_of)
+                rdu(vm.wasm.mods[m].bytes, &q, "")
+                x = 0
+                for i in 0..8:
+                    x |= vm.wasm.mods[m].bytes.byte(q.at + i) << (i * 8)
+                q.at += 16
+                st.push(x)
             0xD0:
                 rdn(vm.wasm.mods[m].bytes, &q, 33, true, "")
                 st.push(0)
@@ -760,7 +772,7 @@ fn bare_instance(vm: Vm, thing: int, m: int) int:         # with its functions, 
     fns = len(vm.wasm.mods[m].fns)
     w_put(p + IN_FNS, w_new(fns * 8))
     w_put(p + IN_OWN, w_new(fns * FN_BYTES))
-    w_put(p + IN_GLOBALS, w_new(len(vm.wasm.mods[m].globals) * 32))      # (cells of its own behind their list)
+    w_put(p + IN_GLOBALS, w_new(len(vm.wasm.mods[m].globals) * (8 + GL_BYTES)))      # (cells of its own behind their list)
     w_put(p + IN_TABLES, w_new(len(vm.wasm.mods[m].tables) * 8))
     w_put(p + IN_DATAS, w_new(len(vm.wasm.mods[m].datas) * 8))
     w_put(p + IN_ELEMS, w_new(len(vm.wasm.mods[m].elems) * 8))
@@ -783,6 +795,18 @@ fn bare_instance(vm: Vm, thing: int, m: int) int:         # with its functions, 
             k += wide(x) * 8
         w_put(f + FN_RESULTS, k)
     return p
+
+fn high_of(vm: Vm, inst: int, from_: int) int:   # a constant, or another global's value
+    m = w_get(inst + IN_MOD)
+    q = Rd(from_ + 1, len(vm.wasm.mods[m].bytes), "", 0)
+    x = 0
+    if vm.wasm.mods[m].bytes.byte(from_) == 0x23:
+        x = rdu(vm.wasm.mods[m].bytes, &q, "")
+        return w_get(w_get(w_get(inst + IN_GLOBALS) + x * 8) + GL_HIGH)
+    rdu(vm.wasm.mods[m].bytes, &q, "")
+    for i in 0..8:
+        x |= vm.wasm.mods[m].bytes.byte(q.at + 8 + i) << (i * 8)
+    return x
 
 # The instance: `list` has, for each import, a function or a thing's number; then the numbers of the module's own
 # tables, memories and globals (undefined: a global that only the instance sees). What is wrong, or undefined.
@@ -818,6 +842,8 @@ fn new_instance(vm: mut Vm, of: int, m: int, list: int) int:
                 x = const_of(&vm, p, v_)
                 g = w_get(w_get(p + IN_GLOBALS) + i * 8)
                 w_put(g + 16, vm.wasm.mods[m].globals[i].type_)
+                if vm.wasm.mods[m].globals[i].type_ == W_V128:
+                    w_put(g + GL_HIGH, high_of(vm, p, v_))
                 if v == UNDEF:
                     w_put(g, x)
                 elif w_get(g + 16) == W_FUNC or w_get(g + 16) == W_EXTERN:
@@ -847,7 +873,7 @@ fn put_part(vm: mut Vm, p: int, kind: int, i: int, v: int):
             if t != 0:
                 w_put(p + IN_MEM, t)
         X_GLOBAL:
-            t = w_get(p + IN_GLOBALS) + len(vm.wasm.mods[w_get(p + IN_MOD)].globals) * 8 + i * 24
+            t = w_get(p + IN_GLOBALS) + len(vm.wasm.mods[w_get(p + IN_MOD)].globals) * 8 + i * GL_BYTES
             if v != UNDEF:
                 t = thing_no(&vm, v, WT_GLOBAL)
             else:
@@ -1017,7 +1043,7 @@ fn wasm_op(vm: mut Vm, at: int, n: int, direct: bool) int:
                 vm.wasm.refs.pop()
             return r
         WA_GLOBAL:                               # its array, type
-            p = w_new(24)
+            p = w_new(GL_BYTES)
             i = wasm_thing(&vm, a1, WT_GLOBAL, p)
             w_put(p + 8, i)
             w_put(p + 16, as_int(a2))

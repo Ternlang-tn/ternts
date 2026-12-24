@@ -63,6 +63,8 @@ const I_TAILX = 34
 const I_MOV2 = 35
 const I_K32S = 36                    # sign-extended
 const I_SELECT2 = 37
+const I_GGET2 = 38
+const I_GSET2 = 39
 const I_IMM32 = 40                   # with c a number: add and or xor shl shr_s shr_u mul
 const I_IMM64 = 48
 const I_CMPI32 = 56                  # eq ne lt_s lt_u gt_s gt_u le_s le_u ge_s ge_u
@@ -513,7 +515,7 @@ fn read_module(vm: mut Vm, bytes: str) Mod:
     m.zero = [0] * bodies
     return m
 
-fn fn_name(m: Mod, i: int) str:                  # by an export, or by the names a toolchain left
+fn fn_name(m: Mod, i: int) str:                  # by the names a toolchain left
     for c in m.customs:
         if c.name == "name":
             q = Rd(c.from_, c.end, "", 0)
@@ -530,9 +532,6 @@ fn fn_name(m: Mod, i: int) str:                  # by an export, or by the names
                         if x == i:
                             return f":\"{t}\""
                 q.at = e
-    for e in m.exports:
-        if e.kind == X_FUNC and e.x == i:
-            return f":\"{e.name}\""
     return ""
 
 fn many_memories(q: mut Rd, m: Mod):
@@ -1578,14 +1577,14 @@ fn body(m: Mod, k: int, write: bool) Code:
                     if g == W_EXTERN or g == W_FUNC:
                         wslow(&f, SL_XSET, a, 0, 0, x, 0)
                     else:
-                        act(&f, I_GSET, a, x & 0xFFFF, x >> 16)
+                        act(&f, I_GSET if g != W_V128 else I_GSET2, a, x & 0xFFFF, x >> 16)
                     continue
                 if g == W_EXTERN:
                     v_ = f.top
                     wslow(&f, SL_XGET, v_, 0, 0, x, 0)
                 else:
                     v_ = f.top
-                    ins(&f, I_GGET, v_, x & 0xFFFF, x >> 16)
+                    ins(&f, I_GGET if g != W_V128 else I_GGET2, v_, x & 0xFFFF, x >> 16)
                 push_ty(&f, g)
             0x25:
                 x = index(s, &q, len(m.tables), "table")
@@ -1652,7 +1651,7 @@ fn body(m: Mod, k: int, write: bool) Code:
             0xFC:
                 more_ops(s, &f, &q, m)
             0xFD:
-                wbad(&q, f.pc, "SIMD isn't supported yet")
+                vec_op(s, &f, &q, m)
             0xFE:
                 wbad(&q, f.pc, "threads (atomic operations) aren't supported yet")
             0xFB:

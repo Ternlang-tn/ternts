@@ -1,0 +1,130 @@
+# WebAssembly's vector operations (0xFD), checked and written; wasm_vec.h does them. A vector takes two registers.
+#
+#   I_VEC + which | a | b | c, and for some a word behind it (or two):
+#     loads and stores: as others have it; a lane's then which lane | the register of the vector it goes into << 8
+#     a constant and a shuffle: the 16 bytes; a lane that is replaced: which; bitselect: the mask's register
+
+extern "wasm_vec.h":
+    fn w_vec(ins: int, fp: int, pc: int) int
+    fn w_vmem(ins: int, fp: int, pc: int, p: int) int
+    fn w_get2(a: int, b: int)
+
+const I_VEC = 512
+const VEC_BYTES = [16, 8, 8, 8, 8, 8, 8, 1, 2, 4, 8, 16]         # what loads and stores need; lanes' and zero-extending ones': by their numbers
+
+# What each does: l loads, s stores, m and n a lane of a vector; k constant, f shuffle, p splat, x takes a lane out, r replaces one,
+# u of one vector, b of two, e of three, h shifts, t gives an i32; - there is none.
+const VEC_KINDS = "lllllllllllskfbppppppxxrxxrxrxrxrxrbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbubbbbetmmmmnnnnlluuuuuttbbuuuuhhhbbbbbbuubbbbubuuuuuubttbbuuuuhhhbbbbbbubbbbb-bbbbbuu-tt--uuuuhhhb--b---bbbbbb-bbbbuu-tt--uuuuhhhb--b---bbbbbbbbbbbuu-ubbbbbbbbuu-ubbbbbbbbuuuuuuuu"
+
+const VEC_NAMES = "v128.load v128.load8x8_s v128.load8x8_u v128.load16x4_s v128.load16x4_u v128.load32x2_s v128.load32x2_u v128.load8_splat v128.load16_splat v128.load32_splat v128.load64_splat v128.store v128.const i8x16.shuffle i8x16.swizzle i8x16.splat i16x8.splat i32x4.splat i64x2.splat f32x4.splat f64x2.splat i8x16.extract_lane_s i8x16.extract_lane_u i8x16.replace_lane i16x8.extract_lane_s i16x8.extract_lane_u i16x8.replace_lane i32x4.extract_lane i32x4.replace_lane i64x2.extract_lane i64x2.replace_lane f32x4.extract_lane f32x4.replace_lane f64x2.extract_lane f64x2.replace_lane i8x16.eq i8x16.ne i8x16.lt_s i8x16.lt_u i8x16.gt_s i8x16.gt_u i8x16.le_s i8x16.le_u i8x16.ge_s i8x16.ge_u i16x8.eq i16x8.ne i16x8.lt_s i16x8.lt_u i16x8.gt_s i16x8.gt_u i16x8.le_s i16x8.le_u i16x8.ge_s i16x8.ge_u i32x4.eq i32x4.ne i32x4.lt_s i32x4.lt_u i32x4.gt_s i32x4.gt_u i32x4.le_s i32x4.le_u i32x4.ge_s i32x4.ge_u f32x4.eq f32x4.ne f32x4.lt f32x4.gt f32x4.le f32x4.ge f64x2.eq f64x2.ne f64x2.lt f64x2.gt f64x2.le f64x2.ge v128.not v128.and v128.andnot v128.or v128.xor v128.bitselect v128.any_true v128.load8_lane v128.load16_lane v128.load32_lane v128.load64_lane v128.store8_lane v128.store16_lane v128.store32_lane v128.store64_lane v128.load32_zero v128.load64_zero f32x4.demote_f64x2_zero f64x2.promote_low_f32x4 i8x16.abs i8x16.neg i8x16.popcnt i8x16.all_true i8x16.bitmask i8x16.narrow_i16x8_s i8x16.narrow_i16x8_u f32x4.ceil f32x4.floor f32x4.trunc f32x4.nearest i8x16.shl i8x16.shr_s i8x16.shr_u i8x16.add i8x16.add_sat_s i8x16.add_sat_u i8x16.sub i8x16.sub_sat_s i8x16.sub_sat_u f64x2.ceil f64x2.floor i8x16.min_s i8x16.min_u i8x16.max_s i8x16.max_u f64x2.trunc i8x16.avgr_u i16x8.extadd_pairwise_i8x16_s i16x8.extadd_pairwise_i8x16_u i32x4.extadd_pairwise_i16x8_s i32x4.extadd_pairwise_i16x8_u i16x8.abs i16x8.neg i16x8.q15mulr_sat_s i16x8.all_true i16x8.bitmask i16x8.narrow_i32x4_s i16x8.narrow_i32x4_u i16x8.extend_low_i8x16_s i16x8.extend_high_i8x16_s i16x8.extend_low_i8x16_u i16x8.extend_high_i8x16_u i16x8.shl i16x8.shr_s i16x8.shr_u i16x8.add i16x8.add_sat_s i16x8.add_sat_u i16x8.sub i16x8.sub_sat_s i16x8.sub_sat_u f64x2.nearest i16x8.mul i16x8.min_s i16x8.min_u i16x8.max_s i16x8.max_u - i16x8.avgr_u i16x8.extmul_low_i8x16_s i16x8.extmul_high_i8x16_s i16x8.extmul_low_i8x16_u i16x8.extmul_high_i8x16_u i32x4.abs i32x4.neg - i32x4.all_true i32x4.bitmask - - i32x4.extend_low_i16x8_s i32x4.extend_high_i16x8_s i32x4.extend_low_i16x8_u i32x4.extend_high_i16x8_u i32x4.shl i32x4.shr_s i32x4.shr_u i32x4.add - - i32x4.sub - - - i32x4.mul i32x4.min_s i32x4.min_u i32x4.max_s i32x4.max_u i32x4.dot_i16x8_s - i32x4.extmul_low_i16x8_s i32x4.extmul_high_i16x8_s i32x4.extmul_low_i16x8_u i32x4.extmul_high_i16x8_u i64x2.abs i64x2.neg - i64x2.all_true i64x2.bitmask - - i64x2.extend_low_i32x4_s i64x2.extend_high_i32x4_s i64x2.extend_low_i32x4_u i64x2.extend_high_i32x4_u i64x2.shl i64x2.shr_s i64x2.shr_u i64x2.add - - i64x2.sub - - - i64x2.mul i64x2.eq i64x2.ne i64x2.lt_s i64x2.gt_s i64x2.le_s i64x2.ge_s i64x2.extmul_low_i32x4_s i64x2.extmul_high_i32x4_s i64x2.extmul_low_i32x4_u i64x2.extmul_high_i32x4_u f32x4.abs f32x4.neg - f32x4.sqrt f32x4.add f32x4.sub f32x4.mul f32x4.div f32x4.min f32x4.max f32x4.pmin f32x4.pmax f64x2.abs f64x2.neg - f64x2.sqrt f64x2.add f64x2.sub f64x2.mul f64x2.div f64x2.min f64x2.max f64x2.pmin f64x2.pmax i32x4.trunc_sat_f32x4_s i32x4.trunc_sat_f32x4_u f32x4.convert_i32x4_s f32x4.convert_i32x4_u i32x4.trunc_sat_f64x2_s_zero i32x4.trunc_sat_f64x2_u_zero f64x2.convert_low_i32x4_s f64x2.convert_low_i32x4_u"
+
+fn vec_bytes(op: int) int:
+    return VEC_BYTES[op] if op < 12 else 1 << ((op - 84) & 3) if op < 92 else 4 << (op - 92)
+
+fn vec_lane(op: int) int:                        # what one lane of splat, extract_lane and replace_lane is
+    i = op - 15 if op < 21 else [0, 0, 0, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5][op - 21]
+    return W_I32 if i < 3 else W_I64 if i == 3 else W_F32 if i == 4 else W_F64
+
+fn vec_op(s: str, f: mut Fun, q: mut Rd, m: Mod):
+    op = rdu(s, &q, "prefixed opcode index")
+    if q.bad != "":
+        return
+    if op >= 256 and op < 276:
+        wbad(&q, f.pc, "relaxed SIMD isn't supported yet")
+        return
+    if op >= 256 or VEC_KINDS.byte(op) == 45:
+        wbad(&q, f.pc, f"invalid numeric opcode 0xfd{hex2(op)}")
+        return
+    kind = VEC_KINDS.byte(op)
+    far = 0
+    if kind == 108 or kind == 115 or kind == 109 or kind == 110:
+        n = vec_bytes(op)
+        far = address(s, &f, &q, m, 0 if n == 1 else 1 if n == 2 else 2 if n == 4 else 3 if n == 8 else 4)
+    lane = 0
+    word = [0, 0]
+    if kind == 109 or kind == 110 or kind == 120 or kind == 114:
+        at = q.at
+        lane = rd8(s, &q, "lane")
+        n = 16 / vec_bytes(op) if kind == 109 or kind == 110 else 16 if op < 24 else 8 if op < 27 else 4 if op < 29 or op == 31 or op == 32 else 2
+        if q.bad == "" and lane >= n:
+            wbad(&q, at, "invalid lane index")
+    elif kind == 107 or kind == 102:
+        p = q.at
+        skip(&q, 16, "immv128")
+        for i in 0..16 if q.bad == "" else 0:
+            word[i / 8] = word[i / 8] | (s.byte(p + i) << (i % 8 * 8))
+            if kind == 102 and q.bad == "" and s.byte(p + i) > 31:
+                wbad(&q, p, "invalid shuffle mask")
+    if q.bad != "":
+        return
+    types: [int] = []
+    gives = W_V128
+    match kind:
+        108:
+            types = [W_I32]
+        115 | 110:
+            types = [W_I32, W_V128]
+            gives = 0
+        109:
+            types = [W_I32, W_V128]
+        107:
+            pass
+        112:
+            types = [vec_lane(op)]
+        120:
+            types = [W_V128]
+            gives = vec_lane(op)
+        114:
+            types = [W_V128, vec_lane(op)]
+        117:
+            types = [W_V128]
+        101:
+            types = [W_V128, W_V128, W_V128]
+        104:
+            types = [W_V128, W_I32]
+        116:
+            types = [W_V128]
+            gives = W_I32
+        _:
+            types = [W_V128, W_V128]
+    name = VEC_NAMES.split(" ")[op] if len(f.ty) - f.ctl[len(f.ctl) - 1].h < len(types) or vec_wrong(f, types) else ""
+    es: [Ent] = []
+    for i in 0..len(types):
+        k = len(types) - 1 - i
+        es.push(pop(&f, &q, types[k], k, name))
+    if q.bad != "":
+        return
+    if f.live:
+        r = [0, 0, 0]
+        if kind == 108 or kind == 115 or kind == 109 or kind == 110:
+            v_ = es[0]
+            r[1] = reg(&f, v_) if len(types) == 2 else 0
+            v_ = es[len(es) - 1]
+            b, c = near(&f, v_, far)
+            v_1 = f.top if gives != 0 else r[1]
+            ins(&f, I_VEC + op, v_1, b, c)
+            if kind == 109 or kind == 110:
+                f.out.push(lane | (r[1] << 8))
+        else:
+            for i in 0..len(es):
+                v_ = es[len(es) - 1 - i]
+                r[i] = reg(&f, v_)
+            v_1 = f.top
+            ins(&f, I_VEC + op, v_1, r[0], lane if kind == 120 else r[1])
+            if kind == 107 or kind == 102:
+                f.out.push(word[0])
+                f.out.push(word[1])
+            elif kind == 114:
+                f.out.push(lane)
+            elif kind == 101:
+                f.out.push(r[2])
+        f.last = -1
+    if gives != 0:
+        push_ty(&f, gives)
+
+fn vec_wrong(f: Fun, types: [int]) bool:             # isn't that what is on the stack?
+    n = len(f.ty) - len(types)
+    for i in 0..len(types):
+        if f.ty[n + i] != types[i]:
+            return true
+    return false

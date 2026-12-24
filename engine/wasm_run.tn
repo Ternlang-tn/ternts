@@ -117,6 +117,9 @@ const TB_TYPE = 32
 const TB_THING = 40
 const TB_BYTES = 48
 
+const GL_HIGH = 24                   # a global: its value | its thing or -1 | its type | the upper half of a vector
+const GL_BYTES = 32
+
 const TR_UNREACHABLE = 1
 const TR_MEMORY = 2
 const TR_DIV = 3
@@ -1285,9 +1288,38 @@ fn wasm_run(vm: mut Vm, f0: int, fp0: int) int:
                             break
                         w_s64(mem + e, w_get(a))
                         continue
-                    _:
-                        trap = TR_UNREACHABLE
-                        break
+                    I_MOV2:
+                        w_get2(a, b)
+                        continue
+                    I_SELECT2:
+                        x = fp + w_get(pc) * 8
+                        pc += 8
+                        w_get2(a, x if w_get(fp + (w >>> 48) * 8) != 0 else b)
+                        continue
+                    I_GGET2:
+                        x = w_get(w_get(inst + IN_GLOBALS) + (w >>> 32) * 8)
+                        w_put(a, w_get(x))
+                        w_put(a + 8, w_get(x + GL_HIGH))
+                        continue
+                    I_GSET2:
+                        x = w_get(w_get(inst + IN_GLOBALS) + (w >>> 32) * 8)
+                        w_put(x, w_get(a))
+                        w_put(x + GL_HIGH, w_get(a + 8))
+                        continue
+                    _:                           # vectors
+                        x = (w & 1023) - I_VEC
+                        if x < 0:
+                            trap = TR_UNREACHABLE
+                            break
+                        if x < 12 or x >= 84 and x < 94:
+                            e = w_get(b) + (w >>> 48)
+                            if e + vec_bytes(x) > memn:
+                                trap = TR_MEMORY
+                                break
+                            pc += w_vmem(w, fp, pc, mem + e)
+                            continue
+                        pc += w_vec(w, fp, pc)
+                        continue
             if trap != 0:
                 break
         first = false
