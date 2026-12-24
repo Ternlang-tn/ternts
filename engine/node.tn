@@ -8,14 +8,14 @@ struct Asked:
     exe: str                         # what the program is told to start others with
     given: [str]                     # the options, as they were given: process.execArgv
     first: [str]                     # before the program: "r" + a module to require, "i" + one to import, "e" + a file of variables
-    kind: str                        # "file", "eval", "print", "stdin", "check", "version"
+    kind: str                        # "file", "eval", "print", "stdin", "check", "version", "test"
     what: str                        # the file, or the code
     module: bool                     # the code is an ES module
     args: [str]                      # the program's own
     err: str
 
-const TAKES = " -r --require --import -e --eval -p --print -pe -C --conditions --env-file --env-file-if-exists --input-type --title --stack-trace-limit "
-const REFUSED = " --test --watch --watch-path --run --loader --experimental-loader --build-sea --interactive -i --prof-process "
+const TAKES = " -r --require --import -e --eval -p --print -pe -C --conditions --env-file --env-file-if-exists --input-type --title --stack-trace-limit --test-name-pattern --test-skip-pattern --test-reporter --test-reporter-destination --test-concurrency --test-timeout --test-shard --test-isolation --test-global-setup --test-rerun-failures "
+const REFUSED = " --watch --watch-path --run --loader --experimental-loader --build-sea --interactive -i --prof-process "
 
 fn not_asked() Asked:
     return Asked(false, "", [], [], "file", "", false, [], "")
@@ -36,7 +36,7 @@ fn read_line_of(args: [str], exe: str) Asked:
     i = take_options(&a, args)
     if a.err != "":
         return a
-    if a.kind == "eval" or a.kind == "print" or a.kind == "version":
+    if a.kind == "eval" or a.kind == "print" or a.kind == "version" or a.kind == "test":
         a.args = args[i..]
         return a
     if i < len(args) and args[i] != "-":
@@ -95,6 +95,8 @@ fn take_options(a: mut Asked, l: [str]) int:
             a.what = v
         elif name == "-c" or name == "--check":
             a.kind = "check"
+        elif name == "--test":
+            a.kind = "test"
         elif name == "-v" or name == "--version":
             a.kind = "version"
     return i

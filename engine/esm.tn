@@ -190,7 +190,7 @@ fn load_esm(vm: mut Vm, name: str, src: str) int:
         exports.push(vm.atom_val[mine[x * 2]])
         exports.push(small(vm.scopes[s].regs[k]))
     kind = F_MODULE | F_STRICT | F_ESM | F_GEN | F_PARAMS
-    k = atom(&vm, "<module>")
+    k = atom(&vm, "")
     vm.fns.push(Fn(-1, k, 0, first, end, kind, s, 0, 0, 0, first, 0, 0, -1))
     for x in [-1, 0, 0, 0, -1, kind, 4, 0]:
         vm.finfo.push(x)

@@ -119,6 +119,9 @@ fn end_promise(vm: mut Vm, p: int, flags: int, v: int):
             k = atom(&vm, "lost")
             l = get(&vm, d, k)
             array_push(&vm, l, p)
+            cx = context(&vm)
+            if cx != HOLE:                       # ($.ctx, for whoever is told of it)
+                put(&vm, o + O_EXTRA, cx)
     elif is_obj(item_at(vm, w, 0)):
         for i in 0..vm.heap[addr(w) + O_EXTRA]:
             queue_job(&vm, item_at(vm, w, i))

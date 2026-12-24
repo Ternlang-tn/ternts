@@ -162,7 +162,11 @@ fn invoke(vm: mut Vm, f0: int, this0: int, args0: [int], target0: int) int:     
     id = vm.heap[addr(f) + O_DATA]
     kind = vm.finfo[id * 8 + 5]
     if target != UNDEF:
+        vm.free = base + 2 + n                   # (reading `prototype` may run a proxy's trap)
         this = HOLE if kind & F_DERIVED != 0 else new_this(&vm, target, C_OBJECT)
+        vm.free = base
+        if vm.throwing:
+            return UNDEF
     elif kind & F_CTOR != 0:
         class_call(&vm, f)
         return UNDEF
@@ -173,7 +177,7 @@ fn invoke(vm: mut Vm, f0: int, this0: int, args0: [int], target0: int) int:     
         vm.free = base
         return r
     pc = vm.pc
-    if not push_frame(&vm, 0, 0, 0, base, n, FL_STOP | (FL_NEW if target != UNDEF else 0), target):
+    if not push_frame(&vm, pc, 0, 0, base, n, FL_STOP | (FL_NEW if target != UNDEF else 0), target):
         return UNDEF
     first = vm.finfo[id * 8]
     held = 0 if clean else 1
@@ -196,16 +200,30 @@ fn describe(vm: mut Vm, v: int) str:
 
 fn not_callable(vm: mut Vm, pc: int, v: int):    # names the thing that was called, from its tokens
     vm.pc = pc
-    look_at(&vm, max(vm.lines[pc - 1] - 1, 1))
-    i = max(vm.lines[pc - 1] - 1, vm.tok0)
-    while i > vm.tok0 and not op_is(vm, i, 41):
-        i -= 1
-    e = mate(vm, i) if op_is(vm, i, 41) else i
-    a = e - 1
-    while a > vm.tok0 and (kind_at(vm, a) == T_NAME and after_dot(vm, a) or op_is(vm, a, 46)):
-        a -= 1
+    look_at(&vm, max(vm.lines[pc - 1], 1))
+    e = max(vm.lines[pc - 1], vm.tok0)           # its name, the bracket after it, or `new` before it
+    made = kw_is(vm, e, K_NEW) and not after_dot(vm, e)
+    if made:
+        e += 1
+        while kind_at(vm, e) == T_NAME or op_is(vm, e, 46):
+            e += 1
+    elif kind_at(vm, e) == T_NAME:
+        e += 1
+    a = max(e - 1, vm.tok0)
+    while a > vm.tok0:
+        if op_is(vm, a, 41) or op_is(vm, a, 93):
+            a = mate(vm, a)
+            if a == vm.tok0 or not (op_is(vm, a - 1, 41) or op_is(vm, a - 1, 93) or kind_at(vm, a - 1) == T_NAME and (after_dot(vm, a - 1) or val_at(vm, a - 1) > K_WITH)):
+                break
+            a -= 1
+        elif kind_at(vm, a) == T_NAME and after_dot(vm, a):
+            a -= 2
+        elif op_is(vm, a, O_QDOT):
+            a -= 1
+        else:
+            break
     what = vm.src[vm.tpos[max(a, vm.tok0) - vm.tok0] & LOW32..max(vm.tpos[e - vm.tok0] & LOW32, vm.tpos[max(a, vm.tok0) - vm.tok0] & LOW32)]
-    type_error(&vm, f"{what if len(what) < 60 and len(what) > 0 else describe(&vm, v)} is not a function")
+    type_error(&vm, f"{what if len(what) < 60 and len(what) > 0 else describe(&vm, v)} is not a {"constructor" if made else "function"}")
 
 fn same_text(vm: mut Vm, a: int, b: int) bool:   # a === b, b a constant: usually an atom's string
     if b >> 48 != G_STR:
@@ -292,7 +310,7 @@ fn resume(vm: mut Vm, o: int, mode: int, v: int) (bool, int):
     vm.deep = max(vm.deep, base + 2 + n)
     q = vm.sp * FR
     id = vm.heap[g + 2]
-    vm.frames[q] = 0
+    vm.frames[q] = vm.pc                         # (only stack traces read it: returning ends run())
     vm.frames[q + 1] = 0
     vm.frames[q + 2] = 0
     vm.frames[q + 3] = id
@@ -1256,6 +1274,8 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                 vm.stack[a] = x
             OP_THROW:
                 vm.pc = pc
+                if c == 0 and vm.stack[a] != vm.error:       # (not when passed on: `catch (e) { throw e; }`)
+                    vm.thrown = pc
                 vm.error = vm.stack[a]
                 vm.throwing = true
             OP_TRY:

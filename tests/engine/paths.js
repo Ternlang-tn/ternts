@@ -1,0 +1,22 @@
+// path for both kinds of system, on many odd paths (only sums of the answers are shown), and patterns of file names.
+process.chdir('/');                                  // (resolve starts from there)
+const path=require('path');let seed=7;const rnd=(n)=>{seed=(seed*1103515245+12345)&0x7fffffff;return (seed>>8)%n};
+const bits=['/','\\','//','\\\\','.','..','a','b.c','C:','c:','D:','\\\\srv\\sh','?','.x','a.','CON','nul:','COM1:','..b','...','A','x:y','é','','a b','lpt1','\\\\.\\','\\\\?\\C:\\','/tmp','T'];
+const mk=()=>{let s='';for(let i=rnd(6);i>0;i--)s+=bits[rnd(bits.length)]+(rnd(3)?bits[rnd(4)]:'');return s};let out=[];const J=JSON.stringify;
+for(let i=0;i<1500;i++){const a=mk(),b=mk(),c=mk();for(const [n,p] of [['p',path.posix],['w',path.win32]]){const r=(k,...x)=>{let v;try{v=p[k](...x)}catch(e){v=e.message}out.push(n+' '+k+' '+J(x)+' '+J(v))};
+r('normalize',a);r('resolve',a,b);r('resolve',a);r('join',a,b,c);r('isAbsolute',a);r('relative',a,b);r('relative',a,a+'/'+c);r('dirname',a);r('basename',a);r('basename',a,b);r('basename',a,a.slice(-3));r('extname',a);r('parse',a);r('toNamespacedPath',a);r('format',p.parse(a));}}
+const sums={};for(const l of out){const k=l.slice(0,l.indexOf(' ',2)),h=sums[k]??=require('crypto').createHash('sha1');h.update(l);}for(const k in sums)console.log(k,sums[k].digest('hex'));
+for(const p of [path.posix,path.win32])for(const k of ['join','resolve','normalize','isAbsolute','relative','dirname','basename','extname','parse','format','toNamespacedPath','matchesGlob'])for(const v of [undefined,1,null,{}])for(const x of [[v],['a',v]])try{console.log(k,p[k](...x))}catch(e){console.log(k,e.code,e.message)}
+console.log(path,path.win32,Object.keys(path),path===path.posix,require('path/win32')===path.win32,require('path/posix')===path);
+
+const fs = require('fs'), top = fs.realpathSync(fs.mkdtempSync(path.join(require('os').tmpdir(), 'globs-'))); process.chdir(top); process.on('exit', () => fs.rmSync(top, { recursive: true }));
+for (const d of ['a/b/c', '.hid/x', 'node_modules/p', 'we[i]rd']) fs.mkdirSync(d, { recursive: true });
+for (const f of ['a/1.js', 'a/b/2.ts', 'a/b/c/3.js', '.hid/x/4.js', '.dot.js', 'top.js', 'Top2.JS', 'node_modules/p/5.js', 'we[i]rd/6.js', 'a/b/sp ace.js', 'a/b/x-test.js', 'a/b/y.test.mjs']) fs.writeFileSync(f, '');
+fs.symlinkSync('../a', 'a/link'); fs.symlinkSync('nowhere', 'broken');
+for(const p of ['*','**','**/*','*.js','**/*.js','a/**','a/**/*.js','**/b/**','a/*/','a/b/','{a,top}*','**/{x-*,*.test}.{js,mjs}','.*','.hid/**','**/.dot.js','./a/*.js','../'+path.basename(top)+'/*.js',''+top+'/a/*.js','a/../top.js','a/b/sp ace.js','[at]*','[!a]*','[^a]*','t?p.js','*(a|b)','+(top|zzz).js','!(a|b)','@(a|top.js)','a/!(1).js','we\\[i\\]rd/*','we[[]i]rd/*','nothing','a//b','a/link/*','**/link/**','{a,b','a/{b/{c,d},1.js}','file{1..3}','TOP*','','.','a/.','**/','a/**/b','[[:alpha:]]*','a/b/{c,2.ts}/**','a/**/**/*.js','!a','#x','broken','link*','*/*/*','?(a)'])
+{let r;try{r=fs.globSync(p)}catch(e){r=e.message}console.log(p.replaceAll(top,'TOP').replaceAll(path.basename(top),'TOP'),JSON.stringify(r)?.replaceAll(top,'TOP').replaceAll(path.basename(top),'TOP'))}
+console.log(fs.globSync(['*.js','a/*.js']),fs.globSync('**/*.js',{exclude:(f)=>f==='node_modules'||f==='b'}),fs.globSync('**/*.js',{exclude:['a/b/**','*.js']}),fs.globSync('*',{withFileTypes:true}).map(d=>[d.name,d.parentPath,d.isDirectory()]).slice(0,4),fs.globSync('*.js',{cwd:'a'}));
+const seen=[];fs.globSync('**/*.js',{withFileTypes:true,exclude:(d)=>{seen.push(d.name);return d.name==='node_modules'}});console.log(seen);
+for(const [a,b] of [['/a/b','/a/*'],['a/b/c','a/**'],['a.js','*.JS'],['.x','*'],['a/.x','a/*'],['a','**'],['a/b','*'],['./a','a'],['a/','a'],['x.js','*.{js,ts}'],['\\a','\\a'],['a[b','a[[]b'],['é','?'],['a/b/c','**/c'],['c','**/c'],['','*'],['a','!(b)'],['foo.js','!(*.ts)']])console.log(a,b,path.matchesGlob(a,b),path.posix.matchesGlob(a,b),path.win32.matchesGlob(a,b));
+console.log(path.win32.matchesGlob('a\\b','a/*'),path.win32.matchesGlob('a\\b','a\\*'));
+fs.glob('*.js',(e,l)=>{console.log(e,l);(async()=>{const l=[];for await(const f of fs.promises.glob('**/*.js'))l.push(f);console.log(l);for(const f of [()=>fs.globSync(5),()=>fs.globSync('a',5),()=>fs.globSync('a',{exclude:5}),()=>fs.glob('a'),()=>path.matchesGlob(1,'a'),()=>fs.globSync([1]),()=>fs.globSync('a',{withFileTypes:1})])try{f();console.log('ok')}catch(e){console.log(e.code,e.message)}})()});

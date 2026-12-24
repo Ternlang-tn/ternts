@@ -14,10 +14,10 @@ const later = [];                                    // (what the server says is
   await once(c, 'close'); log(c.bytesRead, c.bytesWritten); s.close(() => log('closed')); await once(s, 'close'); log(s.listening, s.address()); for (const a of later) log(...a);
 
   // much data both ways, a slow reader: what was not read waits
-  const big = Buffer.alloc(5_000_000); for (let i = 0; i < big.length; i += 997) big[i] = i & 255;
-  s = await open(async (c) => { c.pause(); c.end(big); await new Promise((y) => setTimeout(y, 20)); const got = await gather(c); log('server read', got.equals(big)); }, { allowHalfOpen: true });
-  { const c = net.connect({ port: s.address().port, host: '127.0.0.1', allowHalfOpen: true }); let full = 0; const got = gather(c); for (let i = 0; i < big.length; i += 100000) if (!c.write(big.subarray(i, i + 100000))) { full++; await once(c, 'drain'); } c.end(); log('client read', (await got).equals(big), full > 0); }
-  s.close(); await once(s, 'close');
+  const read = { client: false, server: false, full: false }, big = Buffer.alloc(5_000_000); for (let i = 0; i < big.length; i += 997) big[i] = i & 255;
+  s = await open(async (c) => { c.pause(); c.end(big); await new Promise((y) => setTimeout(y, 20)); const got = await gather(c); read.server = got.equals(big); }, { allowHalfOpen: true });
+  { const c = net.connect({ port: s.address().port, host: '127.0.0.1', allowHalfOpen: true }); let full = 0; const got = gather(c); for (let i = 0; i < big.length; i += 100000) if (!c.write(big.subarray(i, i + 100000))) { full++; await once(c, 'drain'); } c.end(); read.client = (await got).equals(big); read.full = full > 0; }
+  s.close(); await once(s, 'close'); log(read);
 
   // errors
   const free = await open(() => {}), port = free.address().port;

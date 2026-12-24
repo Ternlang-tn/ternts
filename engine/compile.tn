@@ -462,6 +462,11 @@ fn emit_key(vm: mut Vm, c: mut Cc, op: int, a: int, b: int, x: int, key: int):
     c.code.push(key | (at << 32))
     c.lines.push(c.i)
 
+# Where what has just been put there is said to be, in a stack trace.
+fn placed_at(c: mut Cc, tok: int):
+    for i in c.last..len(c.lines):
+        c.lines[i] = tok
+
 fn jump(vm: Vm, c: mut Cc, op: int, a: int) int:
     emit(vm, &c, op, a, 0, 0)
     return len(c.code) - 1
@@ -1359,10 +1364,12 @@ fn statement(vm: mut Vm, c: mut Cc):
                 leave(&vm, &c, len(c.ctl) - 1, Leave(0 if v == K_BREAK else 1, to), 0)
                 return
             K_THROW:
+                t = c.i + 0
                 c.i += 1
                 r = comma(&vm, &c, -1)
                 semi(vm, &c)
                 emit(vm, &c, OP_THROW, r, 0, 0)
+                placed_at(&c, t)
                 c.nreg = regs
                 return
             K_TRY:
@@ -1993,7 +2000,7 @@ fn try_statement(vm: mut Vm, c: mut Cc):
         block(&vm, &c)
         j = len(c.code)
         emit(vm, &c, OP_JNEI, how, 1, 1)
-        emit(vm, &c, OP_THROW, val, 0, 0)
+        emit(vm, &c, OP_THROW, val, 0, 1)        # (1: thrown before, elsewhere)
         c.label = len(c.code)
         for n in 0..len(x.outs):
             j = len(c.code)
@@ -2100,7 +2107,7 @@ fn bind(vm: mut Vm, c: mut Cc, r: int):
         return
     regs = c.nreg
     postfix(&vm, &c, -1, true)
-    store_ref(&vm, &c, r)
+    store_ref(&vm, &c, r, c.i - 1)
     c.nreg = regs
 
 fn bind_default(vm: mut Vm, c: mut Cc, x: int):  # target [= default]
@@ -2130,7 +2137,7 @@ fn key_atom(vm: mut Vm, c: Cc, i: int) int:      # a property's name as written
         return atom(&vm, s)
     return val_at(vm, i)
 
-fn store_ref(vm: mut Vm, c: mut Cc, r: int):     # to the member postfix() stopped at
+fn store_ref(vm: mut Vm, c: mut Cc, r: int, tok: int):           # to the member postfix() stopped at
     o = c.r_obj
     key = c.r_key
     if c.r_kind == R_PROP:
@@ -2139,6 +2146,7 @@ fn store_ref(vm: mut Vm, c: mut Cc, r: int):     # to the member postfix() stopp
         emit(vm, &c, OP_SETX, r, o, key)
     else:
         fail_at(&vm, &c, "can't assign to this")
+    placed_at(&c, tok)
     c.r_kind = R_NONE
 
 fn load_ref(vm: mut Vm, c: mut Cc, dst: int):
@@ -2148,6 +2156,7 @@ fn load_ref(vm: mut Vm, c: mut Cc, dst: int):
         emit_key(&vm, &c, OP_GET, dst, o, 0, key)
     else:
         emit(vm, &c, OP_GETX, dst, o, key)
+    placed_at(&c, c.i - 1)                       # (the member's name: what comes next may be on another line)
 
 # ---------------------------------------------------------------- expressions
 
@@ -2333,6 +2342,7 @@ fn assign_ref(vm: mut Vm, c: mut Cc, dst: int, regs: int) int:   # c.r_* op= val
     key = c.r_key
     c.r_kind = R_NONE
     op = val_at(vm, c.i)
+    at_op = c.i
     c.i += 1
     end = expr_end(vm, c.i)
     if (obj < regs or (kind == R_ITEM and key < regs)) and changes(vm, c.i, end):
@@ -2364,7 +2374,7 @@ fn assign_ref(vm: mut Vm, c: mut Cc, dst: int, regs: int) int:   # c.r_* op= val
             c.r_kind = kind
             c.r_obj = obj
             c.r_key = key
-            store_ref(&vm, &c, r)
+            store_ref(&vm, &c, r, at_op)
             c.nreg = keep
             land(&c, at)
             return placed(vm, &c, r, dst, regs)
@@ -2373,7 +2383,7 @@ fn assign_ref(vm: mut Vm, c: mut Cc, dst: int, regs: int) int:   # c.r_* op= val
     c.r_kind = kind
     c.r_obj = obj
     c.r_key = key
-    store_ref(&vm, &c, r)
+    store_ref(&vm, &c, r, at_op)
     return placed(vm, &c, r, dst, regs)
 
 fn placed(vm: Vm, c: mut Cc, r: int, dst: int, regs: int) int:
@@ -2688,7 +2698,7 @@ fn update(vm: mut Vm, c: mut Cc, dst: int, op: int) int:         # ++x, after th
     load_ref(&vm, &c, r)
     emit(vm, &c, op, r, r, 0)
     c.r_kind = kind
-    store_ref(&vm, &c, r)
+    store_ref(&vm, &c, r, c.i - 1)
     c.nreg = r + 1 if dst < 0 else regs
     return r
 
@@ -2790,7 +2800,7 @@ fn postfix(vm: mut Vm, c: mut Cc, dst: int, ref: bool) int:
                 emit(vm, &c, OP_TONUM, x, x, 0)
                 emit(vm, &c, op, y, x, 0)
                 c.r_kind = kind
-                store_ref(&vm, &c, y)
+                store_ref(&vm, &c, y, c.i - 1)
                 return settle(vm, &c, x, dst, regs) if dst < 0 else moved(vm, &c, dst, x, regs)
             name = val_at(vm, c.i - 2)
             x = into(&c, dst)
@@ -2859,6 +2869,7 @@ fn callee(vm: mut Vm, c: mut Cc, r: int, regs: int) int:
         b = temp(&c)
         temp(&c)
         emit_key(&vm, &c, OP_GETM, b, obj, 0, key)
+        placed_at(&c, c.i - 1)
         return b
     b = temp(&c)
     temp(&c)
@@ -2870,6 +2881,7 @@ fn callee(vm: mut Vm, c: mut Cc, r: int, regs: int) int:
 fn call_at(vm: mut Vm, c: mut Cc, r: int, regs: int, dst: int, nulls: mut [int], optional: bool) int:
     plain = c.r_kind == R_NONE
     evals = plain and kw_is(vm, c.i - 1, K_EVAL) and not after_dot(vm, c.i - 1) and not op_is(vm, c.i + 1, 41)
+    at = c.i - 1 if kind_at(vm, c.i - 1) == T_NAME else c.i          # the function's name, or the bracket when it has none
     b = callee(&vm, &c, r, regs)
     if optional:
         nulls.push(jump(vm, &c, OP_JNULL, b))
@@ -2888,6 +2900,7 @@ fn call_at(vm: mut Vm, c: mut Cc, r: int, regs: int, dst: int, nulls: mut [int],
         emit(vm, &c, OP_CALLV, d, b, 0)
     else:
         emit(vm, &c, OP_CALLF if plain else OP_CALL, d, b, n)
+    placed_at(&c, at)
     return d
 
 # (a, b, c) into the registers that follow; how many, or -1 when they were put in an array.
@@ -3123,6 +3136,7 @@ fn primary(vm: mut Vm, c: mut Cc, dst: int) int:
     return max(dst, 0)
 
 fn new_at(vm: mut Vm, c: mut Cc, dst: int) int:
+    at = c.i
     c.i += 1
     if op_is(vm, c.i, 46):                       # new.target
         c.i += 2
@@ -3150,6 +3164,7 @@ fn new_at(vm: mut Vm, c: mut Cc, dst: int) int:
     if op_is(vm, c.i, 40):
         n = arguments(&vm, &c)
     emit(vm, &c, OP_NEWV if n < 0 else OP_NEW, d, b, max(n, 0))
+    placed_at(&c, at)
     c.nreg = d + 1 if dst < 0 else regs
     return d
 

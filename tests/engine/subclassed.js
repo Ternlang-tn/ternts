@@ -7,3 +7,5 @@ t('species', () => P.from([1, 2]).map((x) => x) instanceof P);
 class R extends RegExp { exec(s) { const m = super.exec(s); if (m) m[0] = m[0].toUpperCase(); return m; } }
 t('match', () => 'abc'.match(new R('b'))[0]); t('match g', () => 'abcb'.match(new R('b', 'g')).join()); t('matchAll', () => [...'abcb'.matchAll(new R('b', 'g'))].map((m) => m[0]).join()); t('replace', () => 'abc'.replace(new R('b'), (m) => `[${m}]`)); t('split', () => 'a-b-c'.split(new R('-')).join('|')); t('test', () => new R('b').test('abc')); t('search', () => 'abc'.search(new R('c')));
 t('escape', () => RegExp.escape('a.b*c-d e\n1')); t('escape1', () => RegExp.escape(1));
+// new.target whose `prototype` comes from a trap, which calls functions of its own.
+{ class A { constructor(x, y) { this.x = x; this.y = y; } } const N = new Proxy(A, { get: (t, k, r) => ((a, b, c) => Reflect.get(t, k, r))(1, 2, 3), construct: (t, a, n) => Reflect.construct(A, a, n) }), a = new N(3, 4); console.log(a.x, a.y, a instanceof A); }

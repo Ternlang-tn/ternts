@@ -1089,25 +1089,6 @@ fn write_raw(fd: int, s: str):
             return
         done += n
 
-# What Error.prepareStackTrace makes of the stack, when a script has set one.
-fn prepare_stack(vm: mut Vm, e: int):
-    k = atom(&vm, "Error")
-    g = vm.global
-    error = get(&vm, g, k)
-    if not is_obj(error):
-        return
-    k = atom(&vm, "prepareStackTrace")
-    if not has(&vm, error, k):
-        return
-    f = get(&vm, error, k)
-    k = atom(&vm, "%prepare")
-    helper = get(&vm, error, k)
-    if is_callable(vm, f) and is_callable(vm, helper):
-        text = get(&vm, e, K_STACK)
-        v = call_fn(&vm, helper, UNDEF, [e, text])
-        if not vm.throwing:
-            define(&vm, addr(e), K_STACK, v, A_HIDDEN)
-
 # How many bytes from i are one UTF-8 character; -n: the n bytes there are one broken one.
 fn utf8_step(s: str, i: int) int:
     c = s.byte(i)
@@ -1152,7 +1133,7 @@ fn load_module(vm: mut Vm, name: str, src: str) int:
     first = tokenize(&vm, name, src)
     if vm.throwing:
         return UNDEF
-    k = atom(&vm, "<module>")
+    k = atom(&vm, "Object.<anonymous>")
     kind = F_MODULE | (F_STRICT if is_strict(&vm, first) else 0)
     vm.fns.push(Fn(-1, k, 0, first, last_tok(vm), kind, -1, 0, 0, 6, first, 0, 0, -1))
     for x in [-1, 0, 0, 0, -1, kind, 4, 0]:
@@ -2228,6 +2209,8 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
                 if is_obj(q):
                     p = q
             e = new_of(&vm, p, C_ERROR)
+            above = vm.heap[addr(target) + O_DATA] if is_obj(target) and class_of(vm, target) == C_FUNC else -1
+            set_stack_above(&vm, e, above)       # (without the constructors of its own class)
             if a0 != UNDEF:
                 m = to_str(&vm, a0)
                 define(&vm, addr(e), K_MESSAGE, m, A_HIDDEN)
@@ -2236,14 +2219,11 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
                 if has(&vm, a1, k):
                     x = get(&vm, a1, k)
                     define(&vm, addr(e), k, x, A_HIDDEN)
-            set_stack(&vm, e)
-            prepare_stack(&vm, e)
             return e
         N_CAPTURE:  # Error.captureStackTrace 2
             above = vm.heap[addr(a1) + O_DATA] if is_obj(a1) and class_of(vm, a1) == C_FUNC else -1
             if is_obj(a0):
                 set_stack_above(&vm, a0, above)
-                prepare_stack(&vm, a0)
             else:
                 type_error(&vm, "Invalid argument")
             return UNDEF
@@ -2622,7 +2602,7 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
         N_ADDON:  # $.addon 2
             if vm.engine != 0:                   # (what napi.c knows is one thread's)
                 return UNDEF
-            p = text(&vm, a0)
+            p = to_text(&vm, a0)
             return bool_v(load_addon(&vm, p, a1))
         N_ADDONFN:  # $.addon_fn 0
             vm.clean = direct
@@ -2632,6 +2612,9 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             return UNDEF
             return UNDEF
         N_HIDE:  # $.hide 3
+            if not is_obj(a0):
+                type_error(&vm, f"Cannot define a property on {describe(&vm, a0)}")
+                return UNDEF
             k = to_key(&vm, a1)
             x = arg(vm, at, n, 2)
             define_item(&vm, a0, k, x, A_HIDDEN)

@@ -9,6 +9,7 @@ fn type_error(vm: mut Vm, what: str):
 fn throw_error(vm: mut Vm, kind: str, what: str):
     vm.error = make_error(&vm, kind, what)
     vm.throwing = true
+    vm.thrown = 0
 
 fn make_error(vm: mut Vm, kind: str, what: str) int:
     k = atom(&vm, kind)
@@ -18,23 +19,34 @@ fn make_error(vm: mut Vm, kind: str, what: str) int:
     if is_obj(ctor):
         proto = get(&vm, ctor, K_PROTOTYPE)
     e = new_of(&vm, proto, C_ERROR)
+    set_stack(&vm, e)
     m = str_v(&vm, what)
     define(&vm, addr(e), K_MESSAGE, m, A_HIDDEN)
-    set_stack(&vm, e)
     return e
 
-fn set_stack(vm: mut Vm, e: int):                # "Name: message" and where it was made
+# `stack` is a getter and a setter, as in Node: the first look at it puts the name and the message of that moment above
+# the places, which are noted here under a hidden name (the halves are in prelude.js; the library's own first errors,
+# before those exist, get a text).
+fn set_stack(vm: mut Vm, e: int):
     set_stack_above(&vm, e, -1)
 
 # `above`: a function (its number) whose calls, and what they called, are left out; -1: none.
 fn set_stack_above(vm: mut Vm, e: int, above: int):
-    n = get(&vm, e, K_NAME)
-    m = get(&vm, e, K_MESSAGE)
-    head = to_text(&vm, n)
-    msg = to_text(&vm, m)
-    s = head + (": " + msg if msg != "" else "") + trace(&vm, above)
-    v = str_v(&vm, s)
-    define(&vm, addr(e), K_STACK, v, A_HIDDEN)
+    lines = trace(&vm, above)
+    d = vm.dollar
+    k = atom(&vm, "stack_of")
+    getter = get(&vm, d, k) if is_obj(d) else UNDEF
+    if not is_obj(getter):
+        v = str_v(&vm, "Error" + lines)
+        define(&vm, addr(e), K_STACK, v, A_HIDDEN)
+        return
+    d = vm.dollar
+    k = atom(&vm, "stack_set")
+    setter = get(&vm, d, k)
+    define_accessor(&vm, e, K_STACK, getter, setter, A_CONFIG)
+    k = atom(&vm, "%trace")
+    v = str_v(&vm, lines)
+    define(&vm, addr(e), k, v, A_HIDDEN)
 
 fn trace(vm: mut Vm, above: int) str:
     out = ""
@@ -61,10 +73,13 @@ fn trace(vm: mut Vm, above: int) str:
         f = vm.frames[s * FR + 3]
         id = vm.fns[f].name
         name = atom_text(&vm, id)
-        if vm.fns[f].kind & F_SCRIPT != 0:
-            out += "\n    at " + place(&vm, pc)
+        at = place(&vm, pc)
+        if vm.fns[f].kind & F_SCRIPT != 0 or name == "" or name == "<anonymous>":
+            out += "\n    at " + at
+        elif name != "apply" or not at.starts_with("node:internal/library"):     # (Reflect.apply says nothing, as in Node)
+            out += "\n    at " + ("new " if vm.frames[s * FR + 4] & FL_NEW != 0 else "") + name + " (" + at + ")"
         else:
-            out += "\n    at " + (name if name != "" else "<anonymous>") + " (" + place(&vm, pc) + ")"
+            n -= 1
         pc = vm.frames[s * FR]
         s -= 1
         n += 1
@@ -101,7 +116,8 @@ fn place_of(vm: mut Vm, tok: int) str:           # (also asked in the middle of 
             lo = mid
         else:
             hi = mid
-    return f"{vm.srcs[k].name}:{lo + 1}:{p - vm.srcs[k].starts[lo] + 1}"
+    file = "node:internal/library" if vm.srcs[k].name == "<library>" else vm.srcs[k].name
+    return f"{file}:{lo + 1}:{p - vm.srcs[k].starts[lo] + 1}"
 
 # ---------------------------------------------------------------- functions as objects
 

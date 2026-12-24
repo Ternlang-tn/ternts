@@ -330,7 +330,7 @@ fn syscall(vm: mut Vm, op: int, at: int, n: int) int:
             b = buffer_of(&vm, r)
             return array_v(&vm, [b, bool_v(asked)])
         S_FIELDPUT:  # putField 3
-            return small(put_header(&vm, a0, a1, a2))
+            return small(put_header(&vm, a0, a1, a2)) if is_obj(a0) else small(1)
         S_LIST:  # list 2
             return list_headers(&vm, a0, a1)
         S_HEAD:  # head 4
@@ -444,6 +444,12 @@ fn syscall(vm: mut Vm, op: int, at: int, n: int) int:
             t = as_int(a2)
             job(&vm, id, false, fn() name_info(h, t))
             return UNDEF
+        S_WHENCE:  # whence 1
+            return vm.heap[addr(a0) + O_EXTRA]   # $.ctx as it was when a promise was rejected
+        S_THROWNAT:  # thrownAt 0
+            x = vm.thrown + 0
+            v = place(&vm, x)
+            return str_v(&vm, v)
         S_IP6:  # ip6 1
             return bytes_of(&vm, ip_bytes(to_text(&vm, a0)))
         S_FILE:  # file 6
