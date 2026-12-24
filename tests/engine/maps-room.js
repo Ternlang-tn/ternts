@@ -1,0 +1,5 @@
+// maps through growth, holes, collections, compared with a plain model
+let seed = 5; const r = (n) => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) % n; const live = [];
+for (let k = 0; k < 3000; k++) { const m = new Map(), s = new Set(), model = []; const n = r(40); for (let i = 0; i < n; i++) { const key = r(4) ? r(30) : { i }; const at = model.findIndex((x) => x[0] === key); if (r(5) === 0 && at >= 0) { m.delete(key); s.delete(key); model.splice(at, 1); } else { m.set(key, i); s.add(key); if (at >= 0) model[at][1] = i; else model.push([key, i]); } } live.push([m, s, model]); if (live.length > 400) live.splice(r(400), 1); if (k % 7 === 0) { const [a, b, c] = live[r(live.length)]; a.set('late' + k, k); b.add('late' + k); c.push(['late' + k, k]); } }
+let bad = 0; for (const [m, s, c] of live) { if (JSON.stringify([...m]) !== JSON.stringify(c) || JSON.stringify([...s]) !== JSON.stringify(c.map((x) => x[0]))) bad++; for (const [k, v] of c) if (m.get(k) !== v || !s.has(k)) bad++; }
+const it = new Map(); const e = it.entries(); it.set(1, 2); it.set(3, 4); console.log([...e], new Map().size, new Set([1]).has(2), new Map().get(1), bad, live.length);

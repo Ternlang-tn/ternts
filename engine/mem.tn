@@ -675,7 +675,7 @@ fn same_units(vm: Vm, p: int, q: int, n: int) bool:
 
 fn grow_atoms(vm: mut Vm):
     old = vm.atom_tab
-    size = len(old) * 4
+    size = len(old) * 2
     vm.atom_tab = [-1] * size
     vm.tab_grown = true
     for e in old:

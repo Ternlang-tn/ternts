@@ -107,17 +107,14 @@ fn norm(vm: mut Vm, k: int) int:
 
 fn new_map(vm: mut Vm, proto: int, class_: int) int:
     o = new_of(&vm, proto, class_)
-    t = alloc(&vm, 6)
-    b = alloc(&vm, 8)
-    e = alloc(&vm, 32)
-    for i in 0..8:
-        vm.heap[b + i] = 0
-    vm.heap[t] = 7
+    t = alloc(&vm, 7)                            # (many stay empty: room comes with the first entry)
+    vm.heap[t] = 0
     vm.heap[t + 1] = 0
     vm.heap[t + 2] = 0
-    vm.heap[t + 3] = b
-    vm.heap[t + 4] = e
-    vm.heap[t + 5] = 8
+    vm.heap[t + 3] = t + 6
+    vm.heap[t + 4] = t + 7
+    vm.heap[t + 5] = 0
+    vm.heap[t + 6] = 0
     put_raw(&vm, addr(o) + O_DATA, t)
     return o
 
@@ -144,9 +141,11 @@ fn map_put(vm: mut Vm, t: int, k: int, v: int):
     n = vm.heap[t + 1]
     if n == vm.heap[t + 5]:
         # twice the room; places stay as they are, since iterators count them
-        room = n * 2
+        room = max(4, n * 2)
         es = alloc(&vm, room * 4)
-        size = (vm.heap[t] + 1) * 2
+        size = max(4, vm.heap[t] + 1)
+        while size < room:
+            size *= 2
         b = alloc(&vm, size)
         for i in 0..size:
             vm.heap[b + i] = 0

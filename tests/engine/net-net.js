@@ -44,7 +44,7 @@ const later = [];                                    // (what the server says is
   log(String(await all(net.connect(at)))); s.close(); await once(s, 'close'); log(fs.existsSync(at));
   { const c = net.connect(at); [e] = await once(c, 'error'); log(e.code, e.message === `connect ENOENT ${at}`); }
   s = net.createServer((c) => c.end(c.remoteAddress)); s.listen(0); await once(s, 'listening'); log(s.address().address, s.address().family);
-  log(String(await all(net.connect(s.address().port))), String(await all(net.connect(s.address().port, '127.0.0.1')))); s.maxConnections = 0; s.once('drop', (d) => log('drop', d.remoteFamily)); { const c = net.connect(s.address().port, '::1'); await once(c, 'close'); }
+  log(String(await all(net.connect(s.address().port, '::1'))), String(await all(net.connect(s.address().port, '127.0.0.1')))); s.maxConnections = 0; s.once('drop', (d) => log('drop', d.remoteFamily)); { const c = net.connect(s.address().port, '::1'); await once(c, 'close'); }
   s.close();
   log(net.isIP('1.2.3.4'), net.isIP('::1'), net.isIP('1.2.3'), net.isIP('fe80::1%lo0'), net.isIP('::ffff:1.2.3.4'), net.isIP('1.2.3.04'), net.isIPv4('x'), net.isIPv6('1::2::3'));
 

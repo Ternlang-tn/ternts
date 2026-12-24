@@ -22,7 +22,7 @@ extern "image.h":
 
 const IMAGE = 0x31454741                         # its first number; the second says how many parts there are
 const PAGE = 16384
-const ROOM = 65536                               # places an array has left before it must grow, and be copied
+const ROOM = 65536                               # places an array has left, at least, before it must grow, and be copied
 
 fn next_at(at: int, mod: int) int:               # the first place from `at` on that is `mod` past a page's start
     return at + ((mod - at) % PAGE + PAGE) % PAGE
@@ -143,10 +143,12 @@ fn save_image(v: mut Vm, path: str) bool:
 fn part(fd: int, head: [int], k: int, room: int, bad: mut bool) [int]:
     n = head[k * 2 + 1]
     js_image_align()
-    xs = [0] * (n + room)
+    more = max(room, n / 2) if room > 0 else 0       # (an app's start adds a good part to what was kept; room not used costs nothing)
+    xs = [0] * (n + more)
     bad = bad or not js_image_get(fd, &xs, n, head[k * 2])
-    for i in 0..room:
+    for i in 0..more:
         xs.pop()
+    js_give(&xs, n, n + more)                        # (looking at them had made them)
     return xs
 
 # The names in scope s of an image, and in those around it.

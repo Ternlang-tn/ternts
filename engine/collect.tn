@@ -127,14 +127,17 @@ fn slot_attrs(vm: Vm, s: int, slot: int) int:
         n -= 1
     return attrs_of(vm, x)
 
-fn see_table(vm: Vm, g: mut Live, t: int) bool:  # a map's
+fn see_table(vm: mut Vm, g: mut Live, t: int) bool:  # a map's
     if not claim(&g, t, 6):
         return false
-    hold_table(vm, &g, t)
+    hold_table(&vm, &g, t)
     return true
 
-fn hold_table(vm: Vm, g: mut Live, t: int):
+fn hold_table(vm: mut Vm, g: mut Live, t: int):
     hold(&g, vm.heap[t + 3], vm.heap[t] + 1)
+    n = vm.heap[t + 1]
+    if n < vm.heap[t + 5] and vm.heap[t + 4] >= g.base and (n < ROOMY or n < vm.heap[t + 5] / 2):
+        vm.heap[t + 5] = n
     hold(&g, vm.heap[t + 4], vm.heap[t + 5] * 4)
 
 fn see_object(vm: mut Vm, g: mut Live, o: int):
@@ -181,10 +184,10 @@ fn see_object(vm: mut Vm, g: mut Live, o: int):
             else:
                 hold_text(&g, d, k)
         C_MAP | C_SET:
-            if d != 0 and see_table(vm, &g, d):
+            if d != 0 and see_table(&vm, &g, d):
                 g.things.push(d << 3 | E_MAP)
         C_WEAKMAP | C_WEAKSET:
-            if d != 0 and see_table(vm, &g, d):
+            if d != 0 and see_table(&vm, &g, d):
                 g.weak.push(d)
         C_GEN:
             if d != 0 and claim(&g, d, GN_REGS + 2 + vm.heap[d + 3]):
@@ -215,7 +218,10 @@ fn see_inside(vm: mut Vm, g: mut Live, kind: int, p: int):
             see_shape(&g, vm.heap[p])
             see(vm, &g, vm.heap[p + H_PROTO])
             t = vm.heap[p + H_TABLE]
-            if t != 0:
+            if t != 0 and g.base == FIRST and vm.heap[p + H_DICT] == 0:
+                vm.heap[p + H_TABLE] = 0         # most aren't asked again; those that are get another (find_key)
+                vm.heap[p + H_ATTRS] = attrs_of(vm, p)
+            elif t != 0:
                 hold(&g, t, 2 + (vm.heap[t] + 1) * 2)
             t = vm.heap[p + H_KEYS]
             if t != 0:
@@ -471,8 +477,9 @@ fn find_live(vm: mut Vm, g: mut Live, used: int):
         see(vm, &g, vm.atom_val[i])
     if vm.addon.on:
         see_addon(vm, &g)
-    if see_table(vm, &g, vm.empty_table):
-        g.things.push(vm.empty_table << 3 | E_MAP)
+    none = vm.empty_table
+    if see_table(&vm, &g, none):
+        g.things.push(none << 3 | E_MAP)
     names: [int] = []                            # symbols' descriptions
     if g.base > FIRST:
         for k in vm.trans_new:
@@ -488,10 +495,11 @@ fn find_live(vm: mut Vm, g: mut Live, used: int):
     if g.base > FIRST:
         for p in vm.log:
             see(vm, &g, vm.heap[p])
-        for x in vm.touched:
+        for i in 0..len(vm.touched):
+            x = vm.touched[i]
             g.things.push(x)
             if x & 7 == E_MAP:
-                hold_table(vm, &g, x >> 3)
+                hold_table(&vm, &g, x >> 3)
     at = see_all(&vm, &g, 0)
     more = true
     while more:                                  # a weak map's value lives if its key does
@@ -672,6 +680,7 @@ fn return_memory(vm: mut Vm):
     if not vm.addon.on:                          # (its buffers are at the end)
         js_giveb(&vm.chars, vm.ctop, max(vm.ctop, vm.loop.cpeak))
         vm.loop.cpeak = vm.ctop
+    os.release_memory()                          # (looking at everything took tens of MB of lists)
 
 fn move_list(vm: mut Vm, g: Live):               # what roots() and collect() began from
     if vm.addon.on:
