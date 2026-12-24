@@ -29,14 +29,12 @@ fn vec_op(s: str, f: mut Fun, q: mut Rd, m: Mod):
     op = rdu(s, &q, "prefixed opcode index")
     if q.bad != "":
         return
-    if op >= 256 and op < 276:
-        wbad(&q, f.pc, "relaxed SIMD isn't supported yet")
-        return
     if op >= 256 or VEC_KINDS.byte(op) == 45:
-        wbad(&q, f.pc, f"invalid numeric opcode 0xfd{hex2(op)}")
+        wbad(&q, f.pc, "relaxed SIMD isn't supported yet" if op >= 256 and op < 276 else "invalid simd opcode" if op < 4096 else f"Invalid prefixed opcode {op}")
         return
     kind = VEC_KINDS.byte(op)
     far = 0
+    from_ = q.at
     if kind == 108 or kind == 115 or kind == 109 or kind == 110:
         n = vec_bytes(op)
         far = address(s, &f, &q, m, 0 if n == 1 else 1 if n == 2 else 2 if n == 4 else 3 if n == 8 else 4)
@@ -47,10 +45,10 @@ fn vec_op(s: str, f: mut Fun, q: mut Rd, m: Mod):
         lane = rd8(s, &q, "lane")
         n = 16 / vec_bytes(op) if kind == 109 or kind == 110 else 16 if op < 24 else 8 if op < 27 else 4 if op < 29 or op == 31 or op == 32 else 2
         if q.bad == "" and lane >= n:
-            wbad(&q, at, "invalid lane index")
+            wbad(&q, from_, "invalid lane index")
     elif kind == 107 or kind == 102:
         p = q.at
-        skip(&q, 16, "immv128")
+        skip(&q, 16, "value")
         for i in 0..16 if q.bad == "" else 0:
             word[i / 8] = word[i / 8] | (s.byte(p + i) << (i % 8 * 8))
             if kind == 102 and q.bad == "" and s.byte(p + i) > 31:
@@ -87,11 +85,11 @@ fn vec_op(s: str, f: mut Fun, q: mut Rd, m: Mod):
             gives = W_I32
         _:
             types = [W_V128, W_V128]
-    name = VEC_NAMES.split(" ")[op] if len(f.ty) - f.ctl[len(f.ctl) - 1].h < len(types) or vec_wrong(f, types) else ""
+    if not f.write:
+        wneed(s, f, &q, 0xFD00 | op, types)
     es: [Ent] = []
     for i in 0..len(types):
-        k = len(types) - 1 - i
-        es.push(pop(&f, &q, types[k], k, name))
+        es.push(pop(&f, &q, types[len(types) - 1 - i]))
     if q.bad != "":
         return
     if f.live:
@@ -122,9 +120,5 @@ fn vec_op(s: str, f: mut Fun, q: mut Rd, m: Mod):
     if gives != 0:
         push_ty(&f, gives)
 
-fn vec_wrong(f: Fun, types: [int]) bool:             # isn't that what is on the stack?
-    n = len(f.ty) - len(types)
-    for i in 0..len(types):
-        if f.ty[n + i] != types[i]:
-            return true
-    return false
+fn vec_name(op: int) str:
+    return VEC_NAMES.split(" ")[op] if op < 256 and VEC_KINDS.byte(op) != 45 else "invalid opcode"

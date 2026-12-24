@@ -22,6 +22,7 @@ const ask = (port, o) => new Promise((y) => {
       log(' own check, not asked |', await ask(port, { ca: crt('ca2'), servername, checkServerIdentity: () => log('ASKED') })); log(' check ok |', await ask(port, { ca: crt('ca'), servername: 'bad.test', checkServerIdentity: () => undefined }));
       log(' crl |', await ask(port, { ca: crt('ca'), servername, crl: all['ca.crl'] })); log(' crls |', await ask(port, { ca: crt('ca'), servername, crl: [all['ca.crl'], all['mid.crl']] })); log(' bad crl |', await ask(port, { ca: crt('ca'), servername, crl: 'nonsense' }));
     }
+    if (name === 'expired' || name === 'early') for (const [n, ca] of [['unknown too', crt('ca2')], ['by a middle one', crt('mid')]]) log('', n, '|', await ask(port, { ca, servername }));
     if (name === 'revoked') { log(' crl |', await ask(port, { ca: crt('ca'), servername, crl: all['ca.crl'] })); log(' wrong crl |', await ask(port, { ca: crt('ca'), servername, crl: all['mid.crl'] })); }
     if (name === 'self') { log(' trusted |', await ask(port, { ca: crt('self'), servername })); log(' trusted, other name |', await ask(port, { ca: crt('self'), servername: 'x.test' })); }
     if (name === 'weak' || name === 'sha1') for (const l of [0, 1, 2, 3]) log(' level', l, '|', await ask(port, { ca: crt('ca'), servername, ciphers: 'DEFAULT:@SECLEVEL=' + l }));
@@ -33,7 +34,7 @@ const ask = (port, o) => new Promise((y) => {
   const cert = crt('good', 'mid'), base = { cert, key: key('good') }, mine = (n) => ({ cert: crt(n), key: key(n) });
   for (const maxVersion of ['TLSv1.2', 'TLSv1.3']) for (const [name, o] of [['must', { requestCert: true, ca: crt('ca') }], ['may', { requestCert: true, rejectUnauthorized: false, ca: crt('ca') }], ['crl', { requestCert: true, ca: crt('ca'), crl: all['ca.crl'] }]]) {
     const s = await serve({ ...base, ...o, maxVersion }, (c) => { const p = c.getPeerCertificate(); c.end(`${c.authorized} ${c.authorizationError} ${p && p.subject && p.subject.CN}`); }), port = s.address().port;
-    for (const [who, x] of [['alice', mine('client')], ['mallory', mine('client2')], ['a server', mine('rsa')], ['revoked', mine('revoked')], ['nobody', {}]]) {
+    for (const [who, x] of [['alice', mine('client')], ['mallory', mine('client2')], ['a server', mine('rsa')], ['revoked', mine('revoked')], ['expired', mine('expired')], ['nobody', {}]]) {
       const r = await ask(port, { ca: crt('ca'), servername: 'good.test', ...x }); log(maxVersion, name, who, '|', /ECONNRESET|EPIPE|null  \w+ true null$/.test(r) ? 'cut off' : r); }
     await new Promise((y) => s.close(y)); log(' server', s.said.join(' '));
   }

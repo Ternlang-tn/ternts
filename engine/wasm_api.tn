@@ -724,7 +724,7 @@ fn get_global(vm: mut Vm, p: int) int:           # as registers have it
 
 fn const_of(vm: mut Vm, inst: int, from_: int) int:
     m = w_get(inst + IN_MOD)
-    q = Rd(from_, len(vm.wasm.mods[m].bytes), "", 0)
+    q = Rd(from_, len(vm.wasm.mods[m].bytes), "", 0, 0)
     st: [int] = []
     while q.bad == "":
         op = rd8(vm.wasm.mods[m].bytes, &q, "")
@@ -798,7 +798,7 @@ fn bare_instance(vm: Vm, thing: int, m: int) int:         # with its functions, 
 
 fn high_of(vm: Vm, inst: int, from_: int) int:   # a constant, or another global's value
     m = w_get(inst + IN_MOD)
-    q = Rd(from_ + 1, len(vm.wasm.mods[m].bytes), "", 0)
+    q = Rd(from_ + 1, len(vm.wasm.mods[m].bytes), "", 0, 0)
     x = 0
     if vm.wasm.mods[m].bytes.byte(from_) == 0x23:
         x = rdu(vm.wasm.mods[m].bytes, &q, "")

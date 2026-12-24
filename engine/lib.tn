@@ -1102,6 +1102,15 @@ fn hex_text(vm: mut Vm, o: int) int:
 
 const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
+fn b64_of(c: int) int:                           # a letter of base64, or of the kind for addresses; -1: neither
+    if c >= 97 and c <= 122:
+        return c - 71
+    if c >= 65 and c <= 90:
+        return c - 65
+    if c >= 48 and c <= 57:
+        return c + 4
+    return 62 if c == 43 or c == 45 else 63 if c == 47 or c == 95 else -1
+
 fn base64_text(vm: mut Vm, o: int) int:
     n = vm.heap[o + O_EXTRA]
     p = vm.heap[o + O_DATA]
@@ -2557,6 +2566,93 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             if not is_bytes(&vm, a0) or not is_bytes(&vm, a1):
                 return UNDEF
             return small(find_bytes(vm, addr(a0), addr(a1), as_int(arg(vm, at, n, 2))))
+        N_INTAT:  # $.int_at 3
+            # The whole number of a2 & 7 bytes at a1 (a2: + 8 signed, + 16 little end first); undefined when that isn't plainly there.
+            how = iarg(&vm, at, n, 2, 0)
+            z = how & 7
+            if n < 3 or a1 >> 48 != G_INT or not is_obj(a0) or class_of(vm, a0) != C_BYTES or elem_kind(vm, addr(a0)) != 0:
+                return UNDEF
+            i = as_int(a1)
+            if i < 0 or i + z > vm.heap[addr(a0) + O_EXTRA] or z == 0:
+                return UNDEF
+            p = vm.heap[addr(a0) + O_DATA] + i
+            x = 0
+            for k in 0..z:
+                x = x << 8 | int(vm.chars[p + (z - 1 - k if how & 16 != 0 else k)])
+            if how & 8 != 0:
+                x = (x << (64 - z * 8)) >> (64 - z * 8)
+            return int_v(x)
+        N_INTPUT:  # $.int_put 4
+            # Writes a1 at a2, as int_at reads; where it ends, or undefined when something isn't plain.
+            how = iarg(&vm, at, n, 3, 0)
+            z = how & 7
+            if n < 4 or a1 >> 48 != G_INT or vm.stack[at + 2] >> 48 != G_INT or not is_obj(a0) or class_of(vm, a0) != C_BYTES or elem_kind(vm, addr(a0)) != 0:
+                return UNDEF
+            i = as_int(vm.stack[at + 2])
+            x = as_int(a1)
+            if i < 0 or i + z > vm.heap[addr(a0) + O_EXTRA] or z == 0:
+                return UNDEF
+            if x < 0 and how & 8 == 0 or x < -(1 << (z * 8 - 1)) or x >= 1 << (z * 8 - (1 if how & 8 != 0 else 0)):
+                return UNDEF
+            p = vm.heap[addr(a0) + O_DATA] + i
+            for k in 0..z:
+                poke(&vm, p + (k if how & 16 != 0 else z - 1 - k), x >> (k * 8) & 255)
+            return small(i + z)
+        N_UNBASE64:  # $.unbase64 1
+            s = to_text(&vm, a0)                 # (what isn't one of the letters is passed over)
+            o = new_bytes(&vm, len(s) * 3 / 4 + 3)
+            if vm.throwing:
+                return UNDEF
+            p = vm.heap[addr(o) + O_DATA]
+            x = 0
+            bits = 0
+            k = 0
+            i = 0
+            while i < len(s):                    # (Node looks at the low byte of each half character, and "=" ends it)
+                c = s.byte(i)
+                i += 1
+                more = 0
+                if c >= 128:
+                    n8 = 1 if c < 0xE0 else 2 if c < 0xF0 else 3
+                    c = c & (0x3F >> n8)
+                    for q in 0..n8:
+                        c = c << 6 | s.byte(i + q) & 63
+                    i += n8
+                    if c > 0xFFFF:
+                        more = 1 + (c & 255)
+                        c = (c - 0x10000) >> 10
+                for q in 0..(2 if more > 0 else 1):
+                    c = c & 255 if q == 0 else more - 1
+                    if c == 61:
+                        i = len(s)
+                        break
+                    d = b64_of(c)
+                    if d < 0:
+                        continue
+                    x = (x << 6 | d) & 0xFFFFFF
+                    bits += 6
+                    if bits >= 8:
+                        bits -= 8
+                        vm.chars[p + k] = byte(x >> bits)
+                        k += 1
+            put_raw(&vm, addr(o) + O_EXTRA, k)
+            return o
+        N_UNHEX:  # $.unhex 1
+            s = to_text(&vm, a0)                 # (up to the first pair that isn't one)
+            o = new_bytes(&vm, len(s) / 2)
+            if vm.throwing:
+                return UNDEF
+            p = vm.heap[addr(o) + O_DATA]
+            k = 0
+            while k * 2 + 1 < len(s):
+                c = hex_of(s.byte(k * 2))
+                d = hex_of(s.byte(k * 2 + 1))
+                if c < 0 or d < 0:
+                    break
+                vm.chars[p + k] = byte(c << 4 | d)
+                k += 1
+            put_raw(&vm, addr(o) + O_EXTRA, k)
+            return o
         N_LATIN:  # $.latin 1
             if not is_bytes(&vm, a0):
                 return UNDEF

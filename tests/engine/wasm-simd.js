@@ -34,7 +34,7 @@ for (let n = 0; n < 256; n++) {
   console.log(n, kind, out.length > 400 ? require('crypto').createHash('md5').update(out).digest('hex') : out);
 }
 // vectors in locals, globals, blocks, branches, calls and select, with one's old value still wanted
-const run = (name, ...a) => { try { const e = new WebAssembly.Instance(new WebAssembly.Module(module_(...a)), {}).exports, b = new Uint8Array(e.m.buffer); inputs.slice(0, 3).forEach((x, i) => b.set(x, i * 16)); e.f(); console.log(name, Buffer.from(b.slice(64, 112)).toString('hex')); } catch (e) { console.log(name, e.name, e.message.replace(/(found|on the stack).*/, "")); } };
+const run = (name, ...a) => { try { const e = new WebAssembly.Instance(new WebAssembly.Module(module_(...a)), {}).exports, b = new Uint8Array(e.m.buffer); inputs.slice(0, 3).forEach((x, i) => b.set(x, i * 16)); e.f(); console.log(name, Buffer.from(b.slice(64, 112)).toString('hex')); } catch (e) { console.log(name, e.name, e.message); } };
 run('locals', [...load(0), 0x21, 0, 0x20, 0, 0x20, 0, 0x20, 1, ...load(16), 0x21, 0, ...op(81), 0x21, 1, 0x21, 1, ...at(64), 0x20, 1, ...store[4], ...at(80), 0x20, 0, ...store[4]], [V, V]);
 run('globals', [...at(64), 0x23, 0, ...store[4], ...load(16), 0x24, 1, ...at(80), 0x23, 1, ...store[4], ...at(96), 0x23, 2, ...store[4]], [], [[V, 0, ...op(12), ...inputs[0], 0x0b], [V, 1, ...op(12), ...inputs[1], 0x0b], [V, 0, 0x23, 0, 0x0b]]);
 run('block', [...at(64), 0x02, V, ...load(0), ...load(16), ...at(1), 0x0d, 0, 0x1a, 0x0b, ...store[4]]);

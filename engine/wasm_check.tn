@@ -1,0 +1,522 @@
+# WebAssembly: is a function's code valid? A quick look that says yes only when it is sure of it: all code of a module is checked
+# when it is made, and nearly all modules are good. When it says no, body() (wasm.tn) looks again and has the last word: it knows
+# every operation and says what is wrong, as V8 does. So what is rare isn't here: references, tail calls, very large functions.
+#
+# It keeps only types: `st` is the operand stack, `ctl` the blocks: three numbers each,
+#   how it began (2 block, 3 loop, 4 if, 5 else) | where its type is in `sig` << 8;  the height below it;  was the code around it reached
+
+const CK_ONE = 1                     # takes a, gives r
+const CK_TWO = 2                     # takes a and a, gives r
+const CK_LOAD = 3                    # gives r; a: the largest alignment
+const CK_STORE = 4                   # takes r; a: the same
+const CK_GET = 5
+const CK_SET = 6
+const CK_TEE = 7
+const CK_I32 = 8
+const CK_I64 = 9
+const CK_F32 = 10
+const CK_F64 = 11
+const CK_OPEN = 12
+const CK_ELSE = 13
+const CK_END = 14
+const CK_BR = 15
+const CK_BRIF = 16
+const CK_TABLE = 17
+const CK_RET = 18
+const CK_CALL = 19
+const CK_CALLX = 20
+const CK_DROP = 21
+const CK_SELECT = 22
+const CK_GGET = 23
+const CK_GSET = 24
+const CK_NOP = 25
+const CK_TRAP = 26
+const CK_SIZE = 27
+const CK_GROW = 28
+const CK_MORE = 29
+const CK_VEC = 30
+
+const CK_ROOM = 4000                 # values on a stack; more is for body()
+const CK_LOCALS = 28000
+
+const CHECKS = check_table()
+
+fn check_table() [int]:
+    t: [int] = [0] * 256
+    for op in 0x45..0xC5:
+        a, r, both = numeric(op)
+        t[op] = (CK_TWO if both else CK_ONE) | (a << 8) | (r << 16)
+    for i in 0..len(OPS_LOAD):
+        t[0x28 + i] = CK_LOAD | (ALIGN_LOAD[i] << 8) | (NAMES_LOAD[i] << 16)
+    for i in 0..len(OPS_STORE):
+        t[0x36 + i] = CK_STORE | (ALIGN_STORE[i] << 8) | (TYPES_STORE[i] << 16)
+    for x in [(0x20, CK_GET), (0x21, CK_SET), (0x22, CK_TEE), (0x41, CK_I32), (0x42, CK_I64), (0x43, CK_F32), (0x44, CK_F64), (0x02, CK_OPEN), (0x03, CK_OPEN), (0x04, CK_OPEN), (0x05, CK_ELSE), (0x0B, CK_END), (0x0C, CK_BR), (0x0D, CK_BRIF), (0x0E, CK_TABLE), (0x0F, CK_RET), (0x10, CK_CALL), (0x11, CK_CALLX), (0x1A, CK_DROP), (0x1B, CK_SELECT), (0x23, CK_GGET), (0x24, CK_GSET), (0x01, CK_NOP), (0x00, CK_TRAP), (0x3F, CK_SIZE), (0x40, CK_GROW), (0xFC, CK_MORE), (0xFD, CK_VEC)]:
+        t[x.0] = x.1
+    return t
+
+struct WCheck:
+    table: [int]
+    sig: [int]                       # a type: how many it takes, how many it gives, those, these. First: blocks with one result or none
+    of_type: [int]                   # where in sig each of the module's types is
+    of_fn: [int]                     #   and that of each function
+    globals: [int]                   # type | may it change << 8
+    calls: [bool]                    # tables of functions
+    mem: bool
+    st, ctl, locals: [int]
+    at: int                          # where vec_check() goes on, or -1
+
+fn checker(m: Mod) WCheck:
+    w = WCheck(CHECKS, [0, 0], [], [], [], [], len(m.mems) == 1, [0] * (CK_ROOM + 1100), [], [], 0)
+    for t in W_EXTERN..W_I32 + 1:
+        w.sig.push(0)
+        w.sig.push(1)
+        w.sig.push(t)
+    for t in m.types:
+        w.of_type.push(len(w.sig))
+        w.sig.push(len(t.ps))
+        w.sig.push(len(t.rs))
+        for x in t.ps:
+            w.sig.push(x)
+        for x in t.rs:
+            w.sig.push(x)
+    for x in m.fns:
+        w.of_fn.push(w.of_type[x])
+    for g in m.globals:
+        w.globals.push(g.type_ | (256 if g.can else 0))
+    for t in m.tables:
+        w.calls.push(t.type_ == W_FUNC)
+    return w
+
+# An unsigned number: where it ends << 32 | the number; or -1.
+fn check_leb(s: str, at: int, end: int) int:
+    if at < end and s.byte(at) < 128:
+        return ((at + 1) << 32) | s.byte(at)
+    return check_leb_long(s, at, end)
+
+fn check_leb_long(s: str, at: int, end: int) int:
+    x = 0
+    z = 0
+    i = at
+    while i < end and z < 35:
+        c = s.byte(i)
+        i += 1
+        if z == 28 and c > 15:
+            return -1
+        x |= (c & 127) << z
+        if c < 128:
+            return (i << 32) | x
+        z += 7
+    return -1
+
+fn check_const(s: str, at: int, end: int, bits: int) int:     # goes past a signed number
+    i = at
+    left = bits
+    while i < end:
+        c = s.byte(i)
+        i += 1
+        if left < 7:                             # the last one it can have: what doesn't count is all sign
+            top = ((c << 57) >> 57) >> (left - 1)
+            return i if c < 128 and (top == 0 or top == -1) else -1
+        if c < 128:
+            return i
+        left -= 7
+    return -1
+
+fn check_pop(w: WCheck, n: int, h: int, dead: bool, t: int) int:      # the height without a value of this type, or -1
+    if n > h:
+        return n - 1 if w.st[n - 1] == t else -1
+    return n if dead and n == h else -1
+
+fn check_pops(w: WCheck, n: int, h: int, dead: bool, t: int, gives: int) int:        # what a type takes (0) or gives (1)
+    i = w.sig[t + gives]
+    from_ = t + 2 + gives * w.sig[t]
+    k = n
+    while i > 0 and k >= 0:
+        i -= 1
+        k = check_pop(w, k, h, dead, w.sig[from_ + i])
+    return k
+
+fn check_push(w: mut WCheck, n: int, t: int, gives: int) int:
+    count = w.sig[t + gives]
+    from_ = t + 2 + gives * w.sig[t]
+    for i in 0..count:
+        w.st[n + i] = w.sig[from_ + i]
+    return n + count
+
+fn check_body(m: Mod, w: mut WCheck, k: int) bool:
+    s = m.bytes
+    end = m.bodies[k * 2 + 1]
+    me = w.of_fn[m.fn_imports + k]
+    while len(w.locals) > 0:
+        w.locals.pop()
+    for i in 0..w.sig[me]:
+        w.locals.push(w.sig[me + 2 + i])
+    y = check_leb(s, m.bodies[k * 2], end)
+    if y < 0:
+        return false
+    at = y >> 32
+    for i in 0..y & LOW32:
+        y = check_leb(s, at, end)
+        at = y >> 32
+        if y < 0 or (y & LOW32) + len(w.locals) > CK_LOCALS or at >= end:
+            return false
+        t = s.byte(at)
+        at += 1
+        if t < W_V128 and t != W_FUNC and t != W_EXTERN or t > W_I32:
+            return false
+        for j in 0..y & LOW32:
+            w.locals.push(t)
+    n = 0                                        # the stack's height
+    h = 0                                        #   and below this block
+    dead = false
+    while len(w.ctl) > 0:
+        w.ctl.pop()
+    while true:
+        if at >= end or n > CK_ROOM:
+            return false
+        op = s.byte(at)
+        at += 1
+        o = w.table[op]
+        a = (o >> 8) & 255
+        r = o >> 16
+        match o & 255:
+            CK_GET:
+                y = check_leb(s, at, end)
+                if y < 0 or y & LOW32 >= len(w.locals):
+                    return false
+                at = y >> 32
+                w.st[n] = w.locals[y & LOW32]
+                n += 1
+            CK_SET:
+                y = check_leb(s, at, end)
+                if y < 0 or y & LOW32 >= len(w.locals):
+                    return false
+                at = y >> 32
+                n = check_pop(w, n, h, dead, w.locals[y & LOW32])
+                if n < 0:
+                    return false
+            CK_TEE:
+                y = check_leb(s, at, end)
+                if y < 0 or y & LOW32 >= len(w.locals):
+                    return false
+                at = y >> 32
+                t = w.locals[y & LOW32]
+                n = check_pop(w, n, h, dead, t)
+                if n < 0:
+                    return false
+                w.st[n] = t
+                n += 1
+            CK_I32:
+                at = check_const(s, at, end, 32)
+                if at < 0:
+                    return false
+                w.st[n] = W_I32
+                n += 1
+            CK_ONE:
+                n = check_pop(w, n, h, dead, a)
+                if n < 0:
+                    return false
+                w.st[n] = r
+                n += 1
+            CK_TWO:
+                n = check_pop(w, n, h, dead, a)
+                n = check_pop(w, n, h, dead, a) if n >= 0 else n
+                if n < 0:
+                    return false
+                w.st[n] = r
+                n += 1
+            CK_LOAD | CK_STORE:
+                if not w.mem or at >= end or s.byte(at) > a:
+                    return false
+                y = check_leb(s, at + 1, end)
+                if y < 0:
+                    return false
+                at = y >> 32
+                if o & 255 == CK_STORE:
+                    n = check_pop(w, n, h, dead, r)
+                    if n < 0:
+                        return false
+                n = check_pop(w, n, h, dead, W_I32)
+                if n < 0:
+                    return false
+                if o & 255 == CK_LOAD:
+                    w.st[n] = r
+                    n += 1
+            CK_OPEN:
+                if at >= end:
+                    return false
+                c = s.byte(at)
+                t = 0
+                if c == 0x40:
+                    at += 1
+                elif c >= W_V128 and c <= W_I32 or c == W_FUNC or c == W_EXTERN:
+                    at += 1
+                    t = 2 + (c - W_EXTERN) * 3
+                else:
+                    y = check_leb(s, at, end)
+                    if y < 0 or c < 128 and c >= 64 or y & LOW32 >= len(w.of_type) or (y >> 32) - at > 1 and y & LOW32 >= 8192:
+                        return false
+                    at = y >> 32
+                    t = w.of_type[y & LOW32]
+                if op == 4:
+                    n = check_pop(w, n, h, dead, W_I32)
+                    if n < 0:
+                        return false
+                n = check_pops(w, n, h, dead, t, 0)
+                if n < 0:
+                    return false
+                w.ctl.push(op | (t << 8))
+                w.ctl.push(h)
+                w.ctl.push(1 if dead else 0)
+                h = n
+                dead = false
+                n = check_push(&w, n, t, 0)
+            CK_END | CK_ELSE:
+                c = len(w.ctl)
+                block = w.ctl[c - 3] if c > 0 else me << 8
+                t = block >> 8
+                if op == 5 and block & 255 != 4:
+                    return false
+                n = check_pops(w, n, h, dead, t, 1)
+                if n != h:
+                    return false
+                if op == 5:
+                    w.ctl[c - 3] = 5 | (t << 8)
+                    dead = false
+                    n = check_push(&w, n, t, 0)
+                    continue
+                if c == 0:
+                    return at == end
+                if block & 255 == 4:             # without an else what it takes is what it gives
+                    if w.sig[t] != w.sig[t + 1]:
+                        return false
+                    for i in 0..w.sig[t]:
+                        if w.sig[t + 2 + i] != w.sig[t + 2 + w.sig[t] + i]:
+                            return false
+                h = w.ctl[c - 2]
+                dead = w.ctl[c - 1] == 1
+                w.ctl.pop()
+                w.ctl.pop()
+                w.ctl.pop()
+                n = check_push(&w, n, t, 1)
+            CK_BR | CK_BRIF:
+                y = check_leb(s, at, end)
+                l = check_label(w, y & LOW32, me)
+                if y < 0 or l < 0:
+                    return false
+                at = y >> 32
+                if op == 0x0D:
+                    n = check_pop(w, n, h, dead, W_I32)
+                    if n < 0:
+                        return false
+                n = check_pops(w, n, h, dead, l >> 1, l & 1)
+                if n < 0:
+                    return false
+                if op == 0x0D:
+                    n = check_push(&w, n, l >> 1, l & 1)
+                else:
+                    n = h
+                    dead = true
+            CK_TABLE:
+                y = check_leb(s, at, end)
+                many = y & LOW32
+                if y < 0 or many > 65520:
+                    return false
+                at = y >> 32
+                n = check_pop(w, n, h, dead, W_I32)
+                if n < 0:
+                    return false
+                was = -1
+                count = -1
+                for i in 0..many + 1:
+                    y = check_leb(s, at, end)
+                    if y < 0:
+                        return false
+                    at = y >> 32
+                    if y & LOW32 == was:
+                        continue
+                    was = y & LOW32
+                    l = check_label(w, was, me)
+                    if l < 0 or count >= 0 and w.sig[(l >> 1) + (l & 1)] != count or check_pops(w, n, h, dead, l >> 1, l & 1) < 0:
+                        return false
+                    count = w.sig[(l >> 1) + (l & 1)]
+                n = h
+                dead = true
+            CK_RET:
+                if check_pops(w, n, h, dead, me, 1) < 0:
+                    return false
+                n = h
+                dead = true
+            CK_CALL | CK_CALLX:
+                y = check_leb(s, at, end)
+                x = y & LOW32
+                if y < 0 or x >= (len(w.of_fn) if op == 0x10 else len(w.of_type)):
+                    return false
+                at = y >> 32
+                t = w.of_fn[x] if op == 0x10 else w.of_type[x]
+                if op == 0x11:
+                    y = check_leb(s, at, end)
+                    if y < 0 or y & LOW32 >= len(w.calls) or not w.calls[y & LOW32]:
+                        return false
+                    at = y >> 32
+                    n = check_pop(w, n, h, dead, W_I32)
+                    if n < 0:
+                        return false
+                n = check_pops(w, n, h, dead, t, 0)
+                if n < 0:
+                    return false
+                n = check_push(&w, n, t, 1)
+            CK_DROP:
+                if n > h:
+                    n -= 1
+                elif not dead:
+                    return false
+            CK_SELECT:
+                n = check_pop(w, n, h, dead, W_I32)
+                if n < h + 2:                    # (or never reached)
+                    return false
+                t = w.st[n - 1]
+                x = w.st[n - 2]
+                if t != x or t == W_FUNC or t == W_EXTERN:
+                    return false
+                n -= 1
+            CK_GGET | CK_GSET:
+                y = check_leb(s, at, end)
+                if y < 0 or y & LOW32 >= len(w.globals):
+                    return false
+                at = y >> 32
+                g = w.globals[y & LOW32]
+                if op == 0x23:
+                    w.st[n] = g & 255
+                    n += 1
+                    continue
+                n = check_pop(w, n, h, dead, g & 255)
+                if g < 256 or n < 0:
+                    return false
+            CK_I64:
+                at = check_const(s, at, end, 64)
+                if at < 0:
+                    return false
+                w.st[n] = W_I64
+                n += 1
+            CK_F32 | CK_F64:
+                at += 4 if op == 0x43 else 8
+                w.st[n] = W_F32 if op == 0x43 else W_F64
+                n += 1
+            CK_NOP:
+                pass
+            CK_TRAP:
+                n = h
+                dead = true
+            CK_SIZE | CK_GROW:
+                if not w.mem or at >= end or s.byte(at) != 0:
+                    return false
+                at += 1
+                if op == 0x40:
+                    n = check_pop(w, n, h, dead, W_I32)
+                    if n < 0:
+                        return false
+                w.st[n] = W_I32
+                n += 1
+            CK_MORE:
+                if at >= end:
+                    return false
+                c = s.byte(at)
+                at += 1
+                if c < 8:
+                    n = check_pop(w, n, h, dead, W_F32 if c & 2 == 0 else W_F64)
+                    if n < 0:
+                        return false
+                    w.st[n] = W_I32 if c < 4 else W_I64
+                    n += 1
+                    continue
+                if c != 10 and c != 11 or not w.mem or at + 2 > end or s.byte(at) != 0 or c == 10 and s.byte(at + 1) != 0:
+                    return false
+                at += 2 if c == 10 else 1
+                for i in 0..3:
+                    n = check_pop(w, n, h, dead, W_I32) if n >= 0 else n
+                if n < 0:
+                    return false
+            CK_VEC:
+                n = vec_check(s, &w, at, end, n, h, dead)
+                if n < 0:
+                    return false
+                at = w.at
+            _:
+                return false
+    return false
+
+fn check_label(w: WCheck, x: int, me: int) int:   # what a branch takes along: a type << 1 | what it takes or gives; or -1
+    c = len(w.ctl) - (x + 1) * 3
+    if c < -3:
+        return -1
+    block = w.ctl[c] if c >= 0 else me << 8
+    t = block >> 8
+    return t * 2 if block & 255 == 3 else t * 2 + 1
+
+fn vec_check(s: str, w: mut WCheck, from_: int, end: int, n0: int, h: int, dead: bool) int:       # the new height, or -1; w.at: where it goes on
+    y = check_leb(s, from_, end)
+    op = y & LOW32
+    if y < 0 or op >= 256:
+        return -1
+    at = y >> 32
+    n = n0
+    kind = VEC_KINDS.byte(op)
+    if kind == 108 or kind == 115 or kind == 109 or kind == 110:       # l s m n
+        many = vec_bytes(op)
+        if not w.mem or at >= end or s.byte(at) > 4 or 1 << s.byte(at) > many:
+            return -1
+        y = check_leb(s, at + 1, end)
+        if y < 0:
+            return -1
+        at = y >> 32
+        if kind == 109 or kind == 110:
+            if at >= end or s.byte(at) >= 16 / many:
+                return -1
+            at += 1
+        if kind != 108:
+            n = check_pop(w, n, h, dead, W_V128)
+        n = check_pop(w, n, h, dead, W_I32) if n >= 0 else n
+        if n < 0:
+            return -1
+        w.at = at
+        if kind == 115 or kind == 110:
+            return n
+        w.st[n] = W_V128
+        return n + 1
+    if kind == 107 or kind == 102:               # k f
+        if end - at < 16:
+            return -1
+        for i in 0..16 if kind == 102 else 0:
+            if s.byte(at + i) > 31:
+                return -1
+        at += 16
+    elif kind == 120 or kind == 114:             # x r
+        if at >= end or s.byte(at) >= (16 if op < 24 else 8 if op < 27 else 4 if op < 29 or op == 31 or op == 32 else 2):
+            return -1
+        at += 1
+    gives = W_V128
+    match kind:
+        107:
+            pass
+        112:                                     # p
+            n = check_pop(w, n, h, dead, vec_lane(op))
+        114:                                     # r
+            n = check_pop(w, n, h, dead, vec_lane(op))
+            n = check_pop(w, n, h, dead, W_V128) if n >= 0 else n
+        104:                                     # h
+            n = check_pop(w, n, h, dead, W_I32)
+            n = check_pop(w, n, h, dead, W_V128) if n >= 0 else n
+        120 | 117 | 116:                         # x u t
+            n = check_pop(w, n, h, dead, W_V128)
+            gives = W_V128 if kind == 117 else W_I32 if kind == 116 else vec_lane(op)
+        98 | 102 | 101:                          # b f e
+            for i in 0..3 if kind == 101 else 2:
+                n = check_pop(w, n, h, dead, W_V128) if n >= 0 else n
+        _:
+            return -1
+    if n < 0:
+        return -1
+    w.at = at
+    w.st[n] = gives
+    return n + 1

@@ -126,6 +126,9 @@ static int js_tls_seen(int ok, X509_STORE_CTX *c) {
         if (x && js_key_bits(x) < least) why = depth ? X509_V_ERR_CA_KEY_TOO_SMALL : X509_V_ERR_EE_KEY_TOO_SMALL;
         else if (x && !(X509_get_extension_flags(x) & EXFLAG_SS) && js_sum_bits(x) < least) why = X509_V_ERR_CA_MD_TOO_WEAK;
         if (why) X509_STORE_CTX_set_error(c, why);
+    } else if (!ok && X509_STORE_CTX_get_error(c) == X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE) {   // (the library looks no further here; OpenSSL still looks at the dates, and says what it found last)
+        X509 *x = X509_STORE_CTX_get_current_cert(c); int why = !x ? 0 : X509_cmp_current_time(X509_get0_notAfter(x)) < 0 ? X509_V_ERR_CERT_HAS_EXPIRED : X509_cmp_current_time(X509_get0_notBefore(x)) > 0 ? X509_V_ERR_CERT_NOT_YET_VALID : 0;
+        if (why) X509_STORE_CTX_set_error(c, why);
     }
     return 1;                                        // (what is wrong stays in c, and goes on into the connection)
 }
