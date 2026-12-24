@@ -1,5 +1,6 @@
 # Windows: a change notification, which watches a whole tree (see events_macos.tn).
 import fs
+import time
 
 extern "windows.h":
     fn MultiByteToWideChar(page: int, flags: int, s: str, n: int, out: mut [byte], room: int) int
@@ -15,33 +16,62 @@ const TIMED_OUT = 258
 
 struct Events:
     on: bool                     # false: there are no events here, so poll
-    h: ptr
+    hs: [ptr]                    # a tree each
 
-fn open(root: str) Events:
+# Everything below these directories.
+fn open(roots: [str]) Events:
+    e = Events(true, [])
+    for root in roots:
+        if e.on:
+            open_one(&e, root)
+    e.on = e.on and len(e.hs) > 0
+    return e
+
+fn open_one(e: mut Events, root: str):
     path = fs.realpath(root)
     if path == "":
-        return Events(false, null)
+        return
     wide = [byte(0)] * (2 * len(path) + 2)
     MultiByteToWideChar(UTF8, 0, path, -1, &wide, len(path) + 1)
     h = FindFirstChangeNotificationW(wide, true, FILTER)
     r = WaitForSingleObject(h, 0)              # (it fails when h isn't a handle)
-    return Events(r == SIGNALED or r == TIMED_OUT, h)
+    if r == SIGNALED or r == TIMED_OUT:
+        e.hs.push(h)
+    else:
+        close(&e)                              # (one tree without events: poll)
 
-# A directory below the root (one made later, too); only Linux needs to be told.
+# A directory below a root (one made later, too); only Linux needs to be told.
 fn add(e: mut Events, dir: str):
     pass
 
 # Waits for an event, at most `ms`: whether there was one.
 fn wait(e: mut Events, ms: int) bool:
-    r = WaitForSingleObject(e.h, ms)
+    if len(e.hs) == 1:
+        return wait_one(&e, 0, ms)
+    until = time.mono_ns() + ms * 1000000
+    while e.on:
+        heard = false
+        for i in 0..len(e.hs):
+            if e.on and wait_one(&e, i, 0):
+                heard = true
+        if heard:
+            return true
+        left = (until - time.mono_ns()) / 1000000
+        if left <= 0:
+            return false
+        time.sleep(min(10, left))
+    return false
+
+fn wait_one(e: mut Events, i: int, ms: int) bool:
+    r = WaitForSingleObject(e.hs[i], ms)
     if r == TIMED_OUT:
         return false
     # (asked again before anyone looks, so nothing saved meanwhile is missed)
-    if r != SIGNALED or not FindNextChangeNotification(e.h):
+    if r != SIGNALED or not FindNextChangeNotification(e.hs[i]):
         close(&e)
     return r == SIGNALED
 
 fn close(e: mut Events):
-    if e.on:
-        FindCloseChangeNotification(e.h)
-    e = Events(false, null)
+    for h in e.hs:
+        FindCloseChangeNotification(h)
+    e = Events(false, [])

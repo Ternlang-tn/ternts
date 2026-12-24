@@ -83,6 +83,7 @@ fn run(opt: Options):
     split_buckets(&live)
     report(live.g, site.cfg, 0)
     n = len(first)
+    saves = watching(site)
     state = task.shared(live)
     clients = task.shared(Clients([], 1))
     reading = site.cfg
@@ -101,11 +102,13 @@ fn run(opt: Options):
     for n in notes:
         print("  note: " + n)
     os.flush()
-    read_rest(reading, state, clients, asked, later)
-    watch(site, state, clients)
+    read_rest(reading, site, state, clients, asked, later, &saves)
+    watch(site, state, clients, &saves)
 
 # Reads what's behind import() while the page is being used: first what a page asks for.
-fn read_rest(c: Config, state: shared[Live], clients: shared[Clients], asked: shared[[int]], first: [int]):
+fn read_rest(cfg: Config, s: Site, state: shared[Live], clients: shared[Clients], asked: shared[[int]], first: [int], w: mut Watching):
+    c = cfg
+    saved = false
     t0 = time.mono_ns()
     later = first
     at = 0
@@ -115,6 +118,11 @@ fn read_rest(c: Config, state: shared[Live], clients: shared[Clients], asked: sh
     saved_at = time.mono_ns()
     page_at = t0                                 # when a page last asked for something (one may be opened right away)
     while true:
+        if look_between(&w, s, state, clients, &later):
+            saved = true
+            c.res = forget(c.res)                # (files may have come or gone)
+            c.keep.recs = libraries(c.keep.recs)
+        l = state.get()
         batch: [int] = []
         for id in asked.update(fn(a) all_of(&a)):
             if id < len(l.g.mods) and not l.g.mods[id].read and not (id in batch):
@@ -145,7 +153,7 @@ fn read_rest(c: Config, state: shared[Live], clients: shared[Clients], asked: sh
         if time.mono_ns() - saved_at > SAVE_EVERY:
             save_plugins(c)
             saved_at = time.mono_ns()
-    if n > 0:                                    # (what a plugin makes of all the files, now that they're all read)
+    if n > 0 or saved:                           # (what a plugin makes of all the files, now that they're all read)
         before = len(l.g.mods)
         again = remade(&l.g, c)
         if len(again) > 0:
@@ -157,7 +165,8 @@ fn read_rest(c: Config, state: shared[Live], clients: shared[Clients], asked: sh
                 if l.g.mods[id].kind != K_ASSET:
                     ids.push(id)
             broadcast(clients, update_of(l, again, ids))
-    write_keep(c, l.g)
+    if not saved:                                # (else what was found is of two times: the next start does it)
+        write_keep(c, l.g)
     save_plugins(c)
     part_ways(c.plugins)
     if n > 0:
@@ -566,25 +575,83 @@ fn app_file(m: Mod) str:
     f = disk_path(m.path) if m.user else ""
     return f if not is_plugged(m.path) or is_file(f) else ""
 
-# The directory all the app's own files are below ("" when that's no closer than the home directory).
-fn common_dir(l: Live, root: str) str:
-    d = root
-    for m in l.g.mods:
-        f = app_file(m)
-        while f != "" and d != "" and not f.starts_with(d + "/"):
-            d = tsconfig.dir_of(d) if d.find("/") >= 0 and d != "/" else ""
-            if d == "/":
-                d = ""
-    return "" if d == "" or (os.env("HOME", "") + "/").starts_with(d + "/") else d
+# What the watching goes by: the trees the system reports changes in, and what was seen last.
+struct Watching:
+    ev: events.Events
+    roots: [str]                 # the app's directory, and those of the packages linked from elsewhere
+    dirs: {str: bool}            # every directory with a file of the app
+    version: int                 # of the graph these are for
+    set_at: float
+    page_at: float
+    every: int                   # ms between looks, without events
+    saved_at: int                # when the plugins last had something to do
+    looked_at: int
 
-fn new_dirs(e: mut events.Events, l: Live, seen: mut {str: bool}):
+fn watching(s: Site) Watching:
+    root = s.cfg.root
+    w = Watching(events.open([root]), [root], {root: true}, 0, fs.stat(s.set.file).modified, fs.stat(root + "/index.html").modified, 50, time.mono_ns(), 0)
+    events.add(&w.ev, root)
+    return w
+
+fn below_any(roots: [str], d: str) bool:
+    for r in roots:
+        if d == r or d.starts_with(r + "/"):
+            return true
+    return false
+
+# Too much to watch: the home directory, and what it's in.
+fn too_high(d: str) bool:
+    return d == "" or d == "/" or (os.env("HOME", "") + "/").starts_with(d + "/")
+
+# The package a directory belongs to, which is watched as a whole; the directory itself if there's none.
+fn package_of(d: str) str:
+    at = d
+    while not too_high(at):
+        if is_file(at + "/package.json"):
+            return at
+        up = tsconfig.dir_of(at)
+        if up == at or up.find("/") < 0:
+            break
+        at = up
+    return d
+
+# Listens where the app's files are, those read since last time too. True: some may have changed before
+# it did, so look.
+fn listen(w: mut Watching, l: Live) bool:
+    if l.version == w.version:
+        return false
+    w.version = l.version
+    fresh: [str] = []
     for m in l.g.mods:
         f = app_file(m)
         if f != "":
-            d = tsconfig.dir_of(f)
-            if not (d in seen):
-                seen[d] = true
-                events.add(&e, d)
+            see_dir(&w, tsconfig.dir_of(f), &fresh)
+        if m.user:
+            for x in m.files:
+                see_dir(&w, tsconfig.dir_of(x), &fresh)
+    roots = w.roots
+    for d in fresh:
+        if not below_any(roots, d) and not too_high(d):      # (what's in none is looked at every SLOW_LOOK)
+            top = package_of(d)
+            roots = roots.filter(fn(r) not r.starts_with(top + "/"))
+            roots.push(top)
+    if roots != w.roots:
+        w.roots = roots
+        events.close(&w.ev)
+        w.ev = events.open(roots)
+        for d in w.dirs.keys():
+            if w.ev.on:
+                events.add(&w.ev, d)
+        return true
+    for d in fresh:
+        if w.ev.on:
+            events.add(&w.ev, d)
+    return false
+
+fn see_dir(w: mut Watching, d: str, fresh: mut [str]):
+    if not (d in w.dirs):
+        w.dirs[d] = true
+        fresh.push(d)
 
 # Waits for an event, at most SLOW_LOOK. It sleeps between asking: waiting in the system would hold
 # up the tasks that share this thread (sending a page its update).
@@ -600,108 +667,118 @@ fn heard(e: mut events.Events) bool:
 const QUIET = 60000000000        # ns without a save after which the plugins' engine gives its memory back
 const SLOW_LOOK = 1000           # ms: for files the system says nothing about (linked from elsewhere)
 
-# Looks at the app's own files when the system says something below their directory changed, or by
+# Looks at the app's own files when the system says something below their directories changed, or by
 # polling where it doesn't say. npm's files don't change under a running server.
-fn watch(s: Site, state: shared[Live], clients: shared[Clients]):
-    set_at = fs.stat(s.set.file).modified
-    page_at = fs.stat(s.cfg.root + "/index.html").modified
-    every = 50
-    top = common_dir(state.get(), s.cfg.root)
-    ev = events.open(top if top != "" else s.cfg.root)
-    if top == "":
-        events.close(&ev)
-    dirs: {str: bool} = {}
-    dirs[s.cfg.root] = true
-    events.add(&ev, s.cfg.root)
-    saved_at = time.mono_ns()    # when the plugins last had something to do
+fn watch(s: Site, state: shared[Live], clients: shared[Clients], w: mut Watching):
     idle = false                 # an event came and nothing of the app's had changed
     while true:
-        if ev.on:
-            new_dirs(&ev, state.get(), &dirs)
-            if idle:
-                time.sleep(min(every, 100))      # (something else is busy there: a build, git)
-            idle = heard(&ev)
-        else:
-            time.sleep(every)
-        t0 = time.mono_ns()
-        l = state.get()
-        changed: [int] = []
-        for id in 0..len(l.g.mods):
-            if l.g.mods[id].user:
-                st = fs.stat(disk_path(l.g.mods[id].path))
-                if st.exists and (st.modified != l.g.mods[id].modified or st.size != l.g.mods[id].size or (len(l.g.mods[id].files) > 0 and newest(l.g.mods[id].files) != l.g.mods[id].files_at)):
-                    changed.push(id)
-        at = fs.stat(s.cfg.root + "/index.html").modified
-        every = max(50, (time.mono_ns() - t0) / 1000000 * 50)
-        if at != page_at:
-            page_at = at
-            seen_notes: [str] = []
-            sheets = find_classes(&l.g, s.cfg, [], false, &seen_notes)
-            if len(sheets) > 0:
-                read_from(&l.g, s.cfg, sheets)
-                state.set(l)
-            broadcast(clients, "{\"type\":\"reload\"}")
-        if s.set.file != "" and fs.stat(s.set.file).modified != set_at:
-            set_at = fs.stat(s.set.file).modified
-            print(f"  {name_of(s.cfg, s.set.file)} changed: restart to use it")
-            os.flush()
-        if len(changed) == 0:
-            if s.cfg.plugins.alone and saved_at > 0 and time.mono_ns() - saved_at > QUIET:
-                s.cfg.plugins.host.update(fn(h) engine.rest(&h))
-                saved_at = 0
-            continue
-        idle = false
-        time.sleep(5)                            # (an editor may still be writing)
-        t1 = time.mono_ns()
-        cfg = s.cfg
-        cfg.res = forget(cfg.res)        # (files may have come or gone)
-        before = len(l.g.mods)
-        if cfg.plugins.on:
-            cfg.plugins.host.update(fn(h) engine.look_again(&h))
-            if cfg.plugins.hot:
-                for id in changed:
-                    f = disk_path(l.g.mods[id].path)
-                    said = cfg.plugins.host.update(fn(h) engine.changed(&h, f))
-                    if said != "[]":
-                        broadcast(clients, "{\"type\":\"custom\",\"list\":" + said + "}")
+        if not listen(&w, state.get()):
+            if w.ev.on:
+                if idle:
+                    time.sleep(min(w.every, 100))      # (something else is busy there: a build, git)
+                idle = heard(&w.ev)
+            else:
+                time.sleep(w.every)
+        none: [int] = []
+        if look(&w, s, state, clients, &none, false):
+            idle = false
+
+# Between two batches of the first start's reading: a save shouldn't wait for all of it. Whether there was one.
+fn look_between(w: mut Watching, s: Site, state: shared[Live], clients: shared[Clients], later: mut [int]) bool:
+    due = listen(&w, state.get())
+    if w.ev.on and events.wait(&w.ev, 0):
+        due = true
+    if time.mono_ns() - w.looked_at > (SLOW_LOOK if w.ev.on else w.every) * 1000000:
+        due = true
+    return due and look(&w, s, state, clients, &later, true)
+
+# Takes the saves since the last look; whether there were any. `starting`: the rest is still being read, so
+# what only import() leads to is left for `later`.
+fn look(w: mut Watching, s: Site, state: shared[Live], clients: shared[Clients], later: mut [int], starting: bool) bool:
+    t0 = time.mono_ns()
+    l = state.get()
+    changed: [int] = []
+    for id in 0..len(l.g.mods):
+        if l.g.mods[id].user and l.g.mods[id].read:
+            st = fs.stat(disk_path(l.g.mods[id].path))
+            if st.exists and (st.modified != l.g.mods[id].modified or st.size != l.g.mods[id].size or (len(l.g.mods[id].files) > 0 and newest(l.g.mods[id].files) != l.g.mods[id].files_at)):
+                changed.push(id)
+    at = fs.stat(s.cfg.root + "/index.html").modified
+    w.looked_at = time.mono_ns()
+    w.every = max(50, (time.mono_ns() - t0) / 1000000 * 50)
+    if at != w.page_at:
+        w.page_at = at
+        seen_notes: [str] = []
+        sheets = find_classes(&l.g, s.cfg, [], false, &seen_notes)
+        if len(sheets) > 0:
+            read_from(&l.g, s.cfg, sheets)
+            state.set(l)
+        broadcast(clients, "{\"type\":\"reload\"}")
+    if s.set.file != "" and fs.stat(s.set.file).modified != w.set_at:
+        w.set_at = fs.stat(s.set.file).modified
+        print(f"  {name_of(s.cfg, s.set.file)} changed: restart to use it")
+        os.flush()
+    if len(changed) == 0:
+        if not starting and s.cfg.plugins.alone and w.saved_at > 0 and time.mono_ns() - w.saved_at > QUIET:
+            s.cfg.plugins.host.update(fn(h) engine.rest(&h))
+            w.saved_at = 0
+        return false
+    time.sleep(5)                            # (an editor may still be writing)
+    t1 = time.mono_ns()
+    cfg = s.cfg
+    cfg.res = forget(cfg.res)        # (files may have come or gone)
+    before = len(l.g.mods)
+    if cfg.plugins.on:
+        cfg.plugins.host.update(fn(h) engine.look_again(&h))
+        if cfg.plugins.hot:
+            for id in changed:
+                f = disk_path(l.g.mods[id].path)
+                said = cfg.plugins.host.update(fn(h) engine.changed(&h, f))
+                if said != "[]":
+                    broadcast(clients, "{\"type\":\"custom\",\"list\":" + said + "}")
+    if starting:
+        read_now(&l.g, cfg, changed, &later)
+    else:
         read_from(&l.g, cfg, changed)
-        for id in remade(&l.g, cfg):
+        for id in remade(&l.g, cfg):             # (after the start's reading that's done once, for all of it)
             if not (id in changed):
                 changed.push(id)
-        save_plugins(cfg)
-        looked = changed
-        for id in before..len(l.g.mods):
+    save_plugins(cfg)
+    looked = changed
+    for id in before..len(l.g.mods):
+        if l.g.mods[id].read:
             looked.push(id)
-        seen_notes: [str] = []
-        sheets = find_classes(&l.g, cfg, looked, false, &seen_notes)
-        read_from(&l.g, cfg, sheets)
-        l.version += 1
-        split_buckets(&l)
-        state.set(l)
-        moved = changed
-        for id in sheets:
-            if not (id in moved):
-                moved.push(id)
-        ids = moved
-        for id in before..len(l.g.mods):
-            if l.g.mods[id].kind != K_ASSET:
-                ids.push(id)
-        names: [str] = []
-        err = ""
-        for id in changed:
-            f = name_of(s.cfg, l.g.mods[id].path).split("?")[0]      # (App.vue?type=style is App.vue)
-            if not (f in names):
-                names.push(f)
-            report_one(l.g, s.cfg, id)
-            if l.g.mods[id].err != "":
-                err = l.g.mods[id].err
-        report(l.g, s.cfg, before)
-        what = ", ".join(names)
-        print(f"  update {what} ({(time.mono_ns() - t1) / 1000000} ms)")
-        os.flush()
-        if err != "":
-            broadcast(clients, "{\"type\":\"error\",\"message\":" + json.encode(err) + "}")
-        else:
-            broadcast(clients, update_of(l, moved, ids))
-        part_ways(s.cfg.plugins)
-        saved_at = time.mono_ns()
+    seen_notes: [str] = []
+    sheets = find_classes(&l.g, cfg, looked, false, &seen_notes)
+    read_from(&l.g, cfg, sheets)
+    l.version += 1
+    split_buckets(&l)
+    state.set(l)
+    moved = changed
+    for id in sheets:
+        if not (id in moved):
+            moved.push(id)
+    ids = moved
+    for id in before..len(l.g.mods):
+        if l.g.mods[id].kind != K_ASSET and l.g.mods[id].read:
+            ids.push(id)
+    names: [str] = []
+    err = ""
+    for id in changed:
+        f = name_of(s.cfg, l.g.mods[id].path).split("?")[0]      # (App.vue?type=style is App.vue)
+        if not (f in names):
+            names.push(f)
+        report_one(l.g, s.cfg, id)
+        if l.g.mods[id].err != "":
+            err = l.g.mods[id].err
+    report(l.g, s.cfg, before)
+    what = ", ".join(names)
+    print(f"  update {what} ({(time.mono_ns() - t1) / 1000000} ms)")
+    os.flush()
+    if err != "":
+        broadcast(clients, "{\"type\":\"error\",\"message\":" + json.encode(err) + "}")
+    else:
+        broadcast(clients, update_of(l, moved, ids))
+    part_ways(s.cfg.plugins)
+    w.saved_at = time.mono_ns()
+    return true

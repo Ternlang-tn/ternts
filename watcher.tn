@@ -78,7 +78,7 @@ fn is_source(f: str) bool:
 
 # Call it before the build that reads the files, so a save during the build is noticed after it.
 fn start(src: str, config: [str]) Watcher:
-    w = Watcher(src, [], [], {}, [], [], {}, [], [], [], [], [], 0, 4000, 0, 0, 0, time.mono_ns(), time.mono_ns(), 0, events.open(src), false, 0, time.mono_ns())
+    w = Watcher(src, [], [], {}, [], [], {}, [], [], [], [], [], 0, 4000, 0, 0, 0, time.mono_ns(), time.mono_ns(), 0, events.open([src]), false, 0, time.mono_ns())
     c = nothing()
     add_dir(&w, src, &c)
     at = w.stamps

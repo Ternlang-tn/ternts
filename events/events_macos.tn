@@ -34,20 +34,25 @@ struct Events:
     loop: ptr                    # the run loop (a thread's own) the stream is scheduled on
     mode: ptr
 
-fn open(root: str) Events:
+# Everything below these directories.
+fn open(roots: [str]) Events:
     e = Events(false, null, null, null)
-    path = fs.realpath(root)
-    if path == "":
-        return e
-    p = CFStringCreateWithCString(null, path, UTF8)
-    if p.is_null():
-        return e
     paths = CFArrayCreateMutable(null, 0, null)
-    CFArrayAppendValue(paths, p)
+    n = 0
+    for root in roots:
+        path = fs.realpath(root)
+        if path != "":
+            p = CFStringCreateWithCString(null, path, UTF8)
+            if not p.is_null():
+                CFArrayAppendValue(paths, p)
+                n += 1
+    if n == 0:
+        CFRelease(paths)
+        return e
     # FSEvents insists on a function to call. The run loop waking up says enough, so it gets
     # one of the system's that does nothing here (getpid).
     e.stream = FSEventStreamCreate(null, dlsym(dlopen(null, 1), "getpid"), null, paths, SINCE_NOW, 0.0, NO_DEFER | FILE_EVENTS)
-    CFRelease(paths)             # (p isn't released: the array has no callbacks that retain it)
+    CFRelease(paths)             # (the strings aren't released: the array has no callbacks that retain it)
     if e.stream.is_null():
         return e
     e.mode = CFStringCreateWithCString(null, "kCFRunLoopDefaultMode", UTF8)
@@ -56,7 +61,7 @@ fn open(root: str) Events:
     e.on = FSEventStreamStart(e.stream)
     return e
 
-# A directory below the root (one made later, too); only Linux needs to be told.
+# A directory below a root (one made later, too); only Linux needs to be told.
 fn add(e: mut Events, dir: str):
     pass
 

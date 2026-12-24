@@ -2,7 +2,7 @@
 struct Events:
     on: bool
 
-fn open(root: str) Events:
+fn open(roots: [str]) Events:
     return Events(false)
 
 fn add(e: mut Events, dir: str):

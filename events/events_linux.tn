@@ -18,11 +18,11 @@ struct Events:
     fd: int
     buf: [byte]
 
-fn open(root: str) Events:
+fn open(roots: [str]) Events:
     fd = inotify_init1(NONBLOCK_CLOEXEC)
     return Events(fd >= 0, fd, [byte(0)] * 65536)
 
-# A directory below the root. Past the system's limit (fs.inotify.max_user_watches) it polls.
+# A directory below a root. Past the system's limit (fs.inotify.max_user_watches) it polls.
 fn add(e: mut Events, dir: str):
     if e.on and inotify_add_watch(e.fd, dir, MASK) < 0:
         close(&e)
