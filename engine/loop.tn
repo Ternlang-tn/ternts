@@ -371,11 +371,7 @@ fn handle(vm: mut Vm, e: Event):
             s = str_v(&vm, e.s)
             turn(&vm, ON_REFUSED, [id, s])
         E_SECURE:
-            if e.id in vm.loop.socks:
-                vm.loop.socks[e.id].busy = false
-                vm.loop.socks[e.id].armed = false        # (what was asked for before is the plain socket's)
-                vm.loop.socks[e.id].ready = true         # (it may have read more than the handshake)
-                turn(&vm, ON_SECURE, [id])
+            shaken(&vm, e.id, e.n, e.s)
         E_DONE:
             s = str_v(&vm, e.s)
             turn(&vm, ON_DONE, [id, int_v(e.n), s])

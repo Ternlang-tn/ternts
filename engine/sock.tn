@@ -45,7 +45,21 @@ extern "sock_tls.h":
     fn js_tls_recv(fd: int, p: ptr, n: int) int
     fn js_tls_send(fd: int, s: str, n: int) int
     fn js_tls_more(fd: int) int
-    fn js_tls(fd: int, host: str, ca: str, n: int) int
+    fn js_tls_begin(fd: int, ctx: int, flags: int, host: str, nh: int, alpn: str, na: int, old: str, no: int, early: str, ne: int) int
+    fn js_tls_step(fd: int) int
+    fn js_tls_answer(fd: int, ctx: int, pick: int, ocsp: str, n: int) int
+    fn js_tls_get(fd: int, what: int, n: int, a: str, na: int, b: str, nb: int) int
+    fn js_tls_got() ptr
+    fn js_to_len() int
+    fn js_tls_why() ptr
+    fn js_tls_fresh(fd: int) int
+    fn js_tls_bye(fd: int)
+    fn js_tls_roots(which: int) int
+    fn js_tls_set_roots(pem: str, n: int) int
+    fn js_ctx_new(least: int, most: int) int
+    fn js_ctx_free(ctx: int)
+    fn js_ctx_set(ctx: int, what: int, a: str, n: int, b: str, nb: int) int
+    fn js_pair(which: int) int
 
 extern "unix.h":
     struct Info = "struct addrinfo":
@@ -178,6 +192,18 @@ fn read_now(vm: mut Vm, id: int):
     p = js_poll_room(vm.loop.bell)
     n = js_tls_recv(fd, p, SOCK_ROOM) if vm.loop.socks[id].tls else js_recv(fd, p, SOCK_ROOM)
     why = error_name(0 - n) if n < 0 else ""
+    if n == -4096:
+        why = tls_why()
+    if vm.loop.socks[id].tls and js_tls_fresh(fd) != 0:
+        s = string_at(p, n) if n > 0 else ""     # (what was read is in a place all sockets share)
+        turn(&vm, ON_SECURE, [small(id), small(3)])
+        if not (id in vm.loop.socks):
+            return
+        if n > 0:
+            vm.loop.socks[id].armed = false
+            vm.loop.socks[id].ready = true
+            got_data(&vm, id, s)
+            return
     if why == "EAGAIN":
         vm.loop.socks[id].ready = false
         await_sock(&vm, id)
@@ -187,7 +213,7 @@ fn read_now(vm: mut Vm, id: int):
         vm.loop.socks[id].ready = n == SOCK_ROOM or vm.loop.socks[id].over or vm.loop.socks[id].tls and js_tls_more(fd) != 0
         s = string_at(p, n)
         got_data(&vm, id, s)
-    elif n == 0 or vm.loop.socks[id].tls and js_ended(fd) != 0:
+    elif n == 0 or n != -4096 and vm.loop.socks[id].tls and js_ended(fd) != 0:
         got_end(&vm, id)
         turn(&vm, ON_END, [small(id)])
     else:
@@ -275,6 +301,8 @@ fn wrote(vm: mut Vm, id: int, n: int, why: str):
 
 fn end_writing(vm: mut Vm, id: int):             # the other side reads the end, after what is still to be written
     if vm.loop.socks[id].shut and not vm.loop.socks[id].writing:
+        if vm.loop.socks[id].tls:
+            js_tls_bye(vm.loop.socks[id].c.fd)
         c_shutdown(vm.loop.socks[id].c.fd, 1)
 
 # While a task waits on a descriptor its number must not be free for another socket: the connection is shut down, which
@@ -544,18 +572,42 @@ fn connect_to(to: Inbox, id: int, host: str, port: int, path: str) int:
         tell(to, Event(E_REFUSED, id, 0, code_of(net.error())))
     return 0
 
-# TLS over an open socket: a task does the handshake; then the socket is the loop's again.
-fn secure(vm: mut Vm, id: int, host: str, verify: bool, ca: str, ctx: int):
+# TLS over an open socket: a task does the handshake; then the socket is the loop's again. It may stop once, for
+# JavaScript to say what the hello of a client is answered with, and goes on when it has (sock_tls.h).
+fn shake(vm: mut Vm, id: int):
     vm.loop.socks[id].tls = true
     vm.loop.socks[id].busy = true
-    c = vm.loop.socks[id].c
+    vm.loop.socks[id].waiting = true             # (closing the socket waits for the task, close_sock)
+    fd = vm.loop.socks[id].c.fd
     to = inbox(vm)
-    task.spawn(fn() shake_hands(to, id, c, host, verify, ca, ctx))
+    task.spawn(fn() shake_hands(to, id, fd))
 
-fn shake_hands(to: Inbox, id: int, c: net.Conn, host: str, verify: bool, ca: str, ctx: int) int:
-    ok = tls.accept(c, tls.Server(ctx)) if ctx != 0 else js_tls(c.fd, host, ca, len(ca)) == 1 if verify and ca != "" else net.starttls(c, host, verify)
-    tell(to, Event(E_SECURE if ok else E_REFUSED, id, 0, "" if ok else net.error()))
+fn shake_hands(to: Inbox, id: int, fd: int) int:
+    r = js_tls_step(fd)
+    tell(to, Event(E_SECURE, id, r, "" if r != 0 else tls_why()))
     return 0
+
+fn tls_why() str:                                # why the library's last call failed, "where|what"
+    s = string_at(js_tls_why(), 300)
+    return s[..s.find(chr(0))]
+
+fn shaken(vm: mut Vm, id: int, r: int, why: str):
+    if id in vm.loop.leaving:
+        net.close(net.Conn(vm.loop.leaving[id]))
+        vm.loop.leaving.remove(id)
+        return
+    if not (id in vm.loop.socks):
+        return
+    vm.loop.socks[id].waiting = false
+    if r == 0:
+        s = str_v(&vm, why)
+        turn(&vm, ON_REFUSED, [small(id), s])
+        return
+    if r == 1:
+        vm.loop.socks[id].busy = false
+        vm.loop.socks[id].armed = false          # (what was asked for before is the plain socket's)
+        vm.loop.socks[id].ready = true           # (it may have read more than the handshake)
+    turn(&vm, ON_SECURE, [small(id), small(r)])
 
 # ---------------------------------------------------------------- what came
 

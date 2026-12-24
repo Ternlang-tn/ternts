@@ -6,7 +6,6 @@ import net
 import os
 import task
 import time
-import tls
 
 extern "unix.h":
     fn c_write(fd: int, s: str, n: int) int = "write"
@@ -283,26 +282,63 @@ fn syscall(vm: mut Vm, op: int, at: int, n: int) int:
             s = to_text(&vm, a0)
             b = ip_bytes(s)
             return small(4 if len(b) == 4 else 6 if len(b) == 16 else 0)
-        S_TLS:  # tls 4
-            h = to_text(&vm, a1)
-            ca = to_text(&vm, arg(vm, at, n, 3))
-            if id in vm.loop.socks:
-                secure(&vm, id, h, a2 == TRUE, ca, 0)
+        S_TLS:  # tls 7
+            if not (id in vm.loop.socks):        # (context, flags, host, protocols, session, what was read)
+                return FALSE
+            fd = vm.loop.socks[id].c.fd
+            h = to_text(&vm, arg(vm, at, n, 3))
+            v = arg(vm, at, n, 4)
+            w = arg(vm, at, n, 5)
+            p = "" if v == UNDEF else payload(&vm, v, true)
+            old = "" if w == UNDEF else payload(&vm, w, true)
+            x = arg(vm, at, n, 6)
+            early = "" if x == UNDEF else payload(&vm, x, true)
+            if js_tls_begin(fd, whole_of(&vm, a1), whole_of(&vm, a2), h, len(h), p, len(p), old, len(old), early, len(early)) == 0:
+                return str_v(&vm, tls_why())
+            shake(&vm, id)
+            return TRUE
+        S_TLSGO:  # tlsgo 4
+            if not (id in vm.loop.socks) or not vm.loop.socks[id].busy or vm.loop.socks[id].waiting:
+                return FALSE
+            v = arg(vm, at, n, 3)
+            s = "" if v == UNDEF else payload(&vm, v, true)
+            fd = vm.loop.socks[id].c.fd
+            r = js_tls_answer(fd, whole_of(&vm, a1), whole_of(&vm, a2), s, len(s))
+            shake(&vm, id)
+            return bool_v(r == 1)
+        S_TLSGET:  # tlsget 5
+            if not (id in vm.loop.socks) or not vm.loop.socks[id].tls or vm.loop.socks[id].busy and vm.loop.socks[id].waiting:
+                return NULL
+            v = arg(vm, at, n, 3)                # (what: JG_ in sock_tls.h, a number, two texts or bytes)
+            w = arg(vm, at, n, 4)
+            s = "" if v == UNDEF else payload(&vm, v, true)
+            t = "" if w == UNDEF else payload(&vm, w, true)
+            fd = vm.loop.socks[id].c.fd
+            k = js_tls_get(fd, whole_of(&vm, a1), whole_of(&vm, a2), s, len(s), t, -1 if w == UNDEF else len(t))
+            return NULL if k < 0 else buffer_of(&vm, string_at(js_tls_got(), k))
+        S_CTXNEW:  # ctxnew 2
+            k = js_ctx_new(whole_of(&vm, a0), whole_of(&vm, a1))
+            return int_v(k) if k > 0 else str_v(&vm, tls_why())
+        S_CTXSET:  # ctxset 4
+            v = arg(vm, at, n, 2)
+            w = arg(vm, at, n, 3)
+            s = "" if v == UNDEF else payload(&vm, v, true)
+            t = "" if w == UNDEF else payload(&vm, w, true)
+            return TRUE if js_ctx_set(whole_of(&vm, a0), whole_of(&vm, a1), s, len(s), t, -1 if w == UNDEF else len(t)) == 1 else str_v(&vm, tls_why())
+        S_CTXGET:  # ctxget 2
+            return NULL if js_ctx_set(whole_of(&vm, a0), whole_of(&vm, a1), "", 0, "", 0) != 1 else buffer_of(&vm, string_at(js_tls_got(), js_to_len()))
+        S_CTXFREE:  # ctxfree 1
+            js_ctx_free(whole_of(&vm, a0))
             return UNDEF
-        S_TLSCTX:  # tlsctx 2
-            c = to_text(&vm, a0)
-            k = to_text(&vm, a1)
-            return int_v(tls_context(c, k))
-        S_TLSACCEPT:  # tlsaccept 2
-            if id in vm.loop.socks:
-                secure(&vm, id, "", false, "", int(num_of(a1)))
-            return UNDEF
-        S_TLSINFO:  # tlsinfo 1
-            if not (id in vm.loop.socks):
-                return UNDEF
-            v = str_v(&vm, tls.version(vm.loop.socks[id].c))
-            p = str_v(&vm, tls.alpn(vm.loop.socks[id].c))
-            return array_v(&vm, [v, p])
+        S_ROOTS:  # roots 1
+            if a0 >> 48 == G_INT:
+                k = js_tls_roots(as_int(a0))
+                return buffer_of(&vm, string_at(js_tls_got(), k))
+            s = payload(&vm, a0, true)
+            return TRUE if js_tls_set_roots(s, len(s)) == 1 else str_v(&vm, tls_why())
+        S_PAIR:  # pair 0
+            k = js_pair(0)
+            return UNDEF if k < 0 else array_v(&vm, [small(k), small(js_pair(1))])
         # ------------------------------------------------ HTTP
         S_HTTP:  # http 3
             if id in vm.loop.socks:              # 1: requests come from now on, 2: responses
@@ -597,18 +633,5 @@ fn utf8_size(vm: mut Vm, v: int) int:
             out += 1 + (int(vm.chars[i]) >> 7)
         return out
     return len(text(&vm, v))
-
-# A server's certificate and key: a file, or PEM text, which is put into files only its owner can read while they're
-# being loaded.
-fn tls_context(cert: str, key: str) int:
-    if fs.exists(cert) and fs.exists(key):
-        return tls.server(cert, key).ctx
-    d = fs.temp_dir("js-tls")
-    fs.chmod(d, 448)
-    fs.write(d + "/c", cert)
-    fs.write(d + "/k", key)
-    s = tls.server(d + "/c", d + "/k")
-    fs.remove_all(d)
-    return s.ctx
 
 # One question to the name servers: each answer on a line, as text.
