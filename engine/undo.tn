@@ -126,6 +126,7 @@ fn undo(vm: mut Vm):
         k = vm.trans_new[z]
         vm.trans.remove(k)
     vm.trans_new = []
+    undo_crypt(&vm, m.top)
     # atoms, newest first: that empties an open-addressed table correctly
     if vm.tab_grown:
         size = len(vm.atom_tab)

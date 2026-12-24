@@ -1082,7 +1082,11 @@ fn compile_fn(vm: mut Vm, id: int):
     vm.finfo[id * 8 + 1] = c.maxreg + 1
     vm.finfo[id * 8 + 2] = np
     vm.finfo[id * 8 + 3] = fill
-    vm.finfo[id * 8 + 4] = argv if argv < 0 or rest < 0 or all else argv | (np << 32)
+    if all and f.body != 0:
+        argv = argv | (A_STRICT if f.kind & F_STRICT != 0 or rest >= 0 or -1 in names else A_SLOPPY)
+    elif rest >= 0 and not all:
+        argv = argv | (np << 32)
+    vm.finfo[id * 8 + 4] = argv
     vm.fns[id].code = len(vm.code)
     vm.fns[id].regs = len(c.code)                # (its size)
     vm.fns_new.push(id)

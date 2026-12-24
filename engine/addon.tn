@@ -508,7 +508,7 @@ fn about(vm: mut Vm, what: int, v: int, b: int, c: int, d: int) int:     # quest
             k = class_of(vm, v)
             match b:
                 AK_ARRAY:
-                    return 1 if k == C_ARRAY else 0
+                    return 1 if is_list(vm, v) else 0
                 AK_BUFFER:
                     return 1 if k == C_BYTES and elem_kind(vm, addr(v)) == E_BUFFER else 0
                 AK_TYPED:

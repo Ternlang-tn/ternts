@@ -84,13 +84,30 @@ struct Jit:
     enters: [int]                    # the places of all ENTERs
     mem, top: int                    # its address; instructions written
     stubs: [int]                     # places of the shared pieces (S_)
-    shapes: [int]                    # those new objects, arrays and functions start with
+    shapes: [int]                    # those new objects, arrays and functions start with; arguments', sloppy and strict, and
+                                     #   what they are iterated with
     stale: bool                      # they may have moved
     fulls: int                       # how often the memory was full
     m_fns, m_enters, m_top: int      # the lengths of all this at the mark
 
 fn new_jit() Jit:
-    return Jit(true, CALLS, LOOPS, 0, {}, -1, {}, [], [], 0, 0, [], [0, 0, 0], true, 0, 0, 0, 0)
+    return Jit(true, CALLS, LOOPS, 0, {}, -1, {}, [], [], 0, 0, [], [0, 0, 0, 0, 0, 0], true, 0, 0, 0, 0)
+
+fn first_shapes(vm: mut Vm):
+    p = vm.p_object
+    o = root_shape(&vm, p)
+    vm.jit.shapes[0] = o
+    p = vm.p_array
+    vm.jit.shapes[1] = root_shape(&vm, p)
+    a = vm.sym_iter
+    vm.jit.shapes[5] = get(&vm, p, a)
+    p = vm.p_function
+    vm.jit.shapes[2] = root_shape(&vm, p)
+    vm.jit.shapes[4] = next_shape(&vm, o, a, A_HIDDEN)
+    callee = atom(&vm, "callee")
+    o = next_shape(&vm, o, callee, A_HIDDEN)
+    vm.jit.shapes[3] = next_shape(&vm, o, a, A_HIDDEN)
+    vm.jit.stale = false
 
 # What the assembler has at hand while it writes a function.
 struct As:
@@ -188,13 +205,7 @@ fn saw_double(vm: mut Vm, pc: int):
 # Runs machine code from an ENTER on. Gives the place in the bytecode where the interpreter goes on.
 fn enter(vm: mut Vm, w: int, fp: mut int) int:
     if vm.jit.stale:
-        p = vm.p_object
-        vm.jit.shapes[0] = root_shape(&vm, p)
-        p = vm.p_array
-        vm.jit.shapes[1] = root_shape(&vm, p)
-        p = vm.p_function
-        vm.jit.shapes[2] = root_shape(&vm, p)
-        vm.jit.stale = false
+        first_shapes(&vm)
     limit = 1 << 60
     if vm.busy == 0 and (vm.gen or vm.mark == 0):
         limit = vm.limit if vm.ctop <= vm.climit else -1

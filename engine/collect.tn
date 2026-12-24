@@ -136,7 +136,7 @@ fn see_table(vm: mut Vm, g: mut Live, t: int) bool:  # a map's
 fn hold_table(vm: mut Vm, g: mut Live, t: int):
     hold(&g, vm.heap[t + 3], vm.heap[t] + 1)
     n = vm.heap[t + 1]
-    if n < vm.heap[t + 5] and vm.heap[t + 4] >= g.base and (n < ROOMY or n < vm.heap[t + 5] / 2):
+    if n < vm.heap[t + 5] and vm.heap[t + 4] >= g.base and (n < ROOMY / 16 or n < vm.heap[t + 5] / 2):   # (making room again takes ten words an entry)
         vm.heap[t + 5] = n
     hold(&g, vm.heap[t + 4], vm.heap[t + 5] * 4)
 
@@ -520,6 +520,8 @@ fn find_live(vm: mut Vm, g: mut Live, used: int):
 # frames may hold an address: no built-in that called back into a script and still has one in hand (vm.busy).
 # What a register held before counts too; it was moved along, so it is at worst something kept too long.
 fn collect_from(vm: mut Vm, used: int, base: int, cbase: int):
+    if vm.loop.finals and base == FIRST:
+        tell(inbox(vm), Event(E_CALL, -2, 0, ""))
     if not vm.loop.watch:
         look_from(&vm, used, base, cbase)
         return
@@ -561,6 +563,8 @@ fn look_from(vm: mut Vm, used: int, base: int, cbase: int):
         sweep_share(&vm, g)
     live = counts(g.bits, &g.rank)
     ctext = counts(g.cbits, &g.crank)
+    if len(vm.crypt.of) > 0:
+        sweep_crypt(&vm, g, base == FIRST)
     # shapes by how they are reached, and the caches
     again: [int] = []
     if base > FIRST:

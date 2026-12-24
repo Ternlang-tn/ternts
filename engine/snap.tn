@@ -162,6 +162,7 @@ fn frozen(v: Vm, key: str) str:
     r.seen = {}
     r.clock = []
     r.loop = no_loop()
+    r.crypt = no_crypt(v.crypt.first + len(v.crypt.at))
     r.slot_bits = []
     r.thing_bits = []
     r.mono += float(time.mono_ns()) / 1000000.0  # (its clock goes on from here)

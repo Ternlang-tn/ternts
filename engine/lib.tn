@@ -800,7 +800,7 @@ fn json_write(vm: mut Vm, holder: int, key: int, v0: int, f: int, only: [int], g
         type_error(&vm, "Converting circular structure to JSON")
         return false
     deep = pad + gap
-    if class_of(vm, v) == C_ARRAY:
+    if is_list(vm, v):
         n = vm.heap[addr(v) + O_EXTRA]
         out += "["
         for i in 0..n:
@@ -1322,7 +1322,7 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             elif is_obj(v):
                 match class_of(vm, v):
                     C_ARRAY:
-                        name = "Array"
+                        name = "Array" if is_list(vm, v) else "Arguments"
                     C_ERROR:
                         name = "Error"
                     C_DATE:
@@ -1466,7 +1466,7 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
         N_ISARRAY:  # Array.isArray 1
             while is_proxy(vm, a0):
                 a0 = proxy_target(vm, a0)
-            return bool_v(is_obj(a0) and class_of(vm, a0) == C_ARRAY)
+            return bool_v(is_list(vm, a0))
         N_OF:  # Array.of 0
             return array_v(&vm, vm.stack[at..at + n])
         N_LIST:  # $.list 1
@@ -1570,7 +1570,7 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             r = array_v(&vm, list_like(&vm, this))
             for i in 0..n:
                 x = vm.stack[at + i]
-                if is_obj(x) and class_of(vm, x) == C_ARRAY:
+                if is_list(vm, x):
                     for y in items_of(vm, x):
                         array_push(&vm, r, y)
                 else:
@@ -1691,7 +1691,8 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
         N_ABOUT:  # $.about 1
             return parts_of(&vm, a0)
         N_CLASSOF:  # $.class 1
-            return small(class_of(vm, a0)) if is_obj(a0) else small(-1)
+            c = class_of(vm, a0) if is_obj(a0) else -1
+            return small(C_ARGS if c == C_ARRAY and not is_list(vm, a0) else c)
         # ------------------------------------------------ String
         N_STRING:  # String 1
             s = vm.one[256]
@@ -2057,7 +2058,7 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             elif is_str(g):
                 gap = text(&vm, g)
             only: [int] = []
-            if is_obj(a1) and class_of(vm, a1) == C_ARRAY:
+            if is_list(vm, a1):
                 for x in items_of(vm, a1):
                     only.push(to_key(&vm, x))
             out = ""
@@ -2101,6 +2102,14 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
                 if vm.heap[e] != HOLE:
                     k = vm.heap[e]
                     map_drop(&vm, t, k)
+            return UNDEF
+        N_WEAK:  # $.weak 1
+            # what a weak set of one still holds
+            t = vm.heap[addr(a0) + O_DATA]
+            x = vm.heap[vm.heap[t + 4]] if vm.heap[t + 1] > 0 else HOLE
+            return x if x != HOLE else UNDEF
+        N_FINALS:  # $.finals 0
+            vm.loop.finals = true
             return UNDEF
         N_MSIZE:  # $.map_size 0
             t = table_of(&vm, this)
@@ -2523,26 +2532,28 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
         N_SECURE:  # $.random 1
             vm.diced = true
             return bytes_of(&vm, crypto.random_bytes(int(to_num(&vm, a0))))
-        N_PBKDF2:  # $.pbkdf2 4
-            # (password, salt, rounds, length), with SHA-256
-            rounds = vm.stack[at + 2]
-            length = vm.stack[at + 3]
-            count = int(to_num(&vm, rounds))
-            size = int(to_num(&vm, length))
-            return bytes_of(&vm, crypto.pbkdf2_sha256(bytes_text(vm, a0), bytes_text(vm, a1), count, size))
-        N_HASH:  # $.hash 2
-            s = bytes_text(vm, a1)
-            match to_text(&vm, a0):
-                "sha256":
-                    return bytes_of(&vm, crypto.sha256(s))
-                "sha1":
-                    return bytes_of(&vm, crypto.sha1(s))
-                "sha512":
-                    return bytes_of(&vm, crypto.sha512(s))
-                "md5":
-                    return bytes_of(&vm, md5(s))
-                _:
-                    return UNDEF
+        N_CRYPT:  # $.crypt 2
+            return crypt(&vm, at, n)
+        N_CRYPTED:  # $.crypted 1
+            return crypted(&vm, int(num_of(a0)))
+        N_OWNS:  # $.owns 2
+            i = int(num_of(a1)) - vm.crypt.first
+            if i >= 0 and i < len(vm.crypt.of):
+                vm.crypt.of[i] = a0
+            return a0
+        N_DROP:  # $.drop 1
+            i = int(num_of(a0)) - vm.crypt.first
+            if i >= 0 and i < len(vm.crypt.of):
+                drop_thing(&vm, i)
+            return UNDEF
+        N_CIPHER:  # $.update 2
+            return cipher_add(&vm, int(num_of(a0)), a1)
+        N_UUID:  # $.uuid 0
+            return uuid(&vm)
+        N_SAME:  # $.same 2
+            return bool_v(js_same(vm.chars, vm.heap[addr(a0) + O_DATA], vm.heap[addr(a1) + O_DATA], vm.heap[addr(a0) + O_EXTRA]) != 0)
+        N_DIGEST:  # $.digest 4
+            return digest(&vm, iarg(&vm, at, n, 0, 0), a1, iarg(&vm, at, n, 2, 0), arg(vm, at, n, 3))
         N_WRITE:  # $.write 3
             add = truthy(vm, vm.stack[at + 2]) if n > 2 else false
             p = to_text(&vm, a0)

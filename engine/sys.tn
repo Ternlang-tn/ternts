@@ -1,7 +1,6 @@
 # What loop.js and net.js ask of the system. gen.py numbers the S_ arms below from their comments, as it does for
 # lib.tn; JavaScript has them as the methods of one object, $.sys().
 import compress
-import crypto
 import fs
 import net
 import os
@@ -82,7 +81,6 @@ const J_PART = 5
 const J_REAL = 6
 const J_ZIP = 7
 const J_UNZIP = 8
-const J_PBKDF = 9
 
 fn file_job(what: int, a: str, b: str, x: int, y: int) (int, str):
     match what:
@@ -117,8 +115,6 @@ fn file_job(what: int, a: str, b: str, x: int, y: int) (int, str):
             r = unzipped(a, b, x)
             return r.0, r.1
         _:
-            if a.starts_with("256:"):
-                return 1, crypto.pbkdf2_sha256(b, a[4..], x, y)
             return 0, ""
 
 fn zipped(kind: str, s: str, level: int) str:

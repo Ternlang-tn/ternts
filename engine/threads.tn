@@ -359,6 +359,7 @@ fn run_worker(id: int, thread: int, h: Hand) int:
             c_shutdown(s.c.fd, 2)
     js_thread_ends()
     let_go(&vm)
+    end_crypt(&vm)
     close_inbox(vm.loop.bell)
     drop_share(&vm)
     s = Spare(vm.heap, vm.chars, vm.stack, vm.frames)

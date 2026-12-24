@@ -40,9 +40,10 @@ fn push_frame(vm: mut Vm, pc: int, fp: int, dst: int, base: int, argc: int, flag
     vm.deep = max(vm.deep, base + 2 + max(argc, vm.finfo[f * 8 + 1]))
     a = UNDEF
     if argv >= 0:
-        from_ = argv >> 32                       # (the parameters before ...rest)
+        from_ = (argv >> 32) & 0xFFFF            # (the parameters before ...rest)
         n = max(argc - from_, 0)
-        a = new_array(&vm, n)
+        me = vm.stack[base]
+        a = new_array(&vm, n) if argv >> 48 == 0 else new_arguments(&vm, n, me, argv & A_STRICT != 0)
         e = vm.heap[addr(a) + O_DATA]
         for i in 0..n:
             vm.heap[e + i] = vm.stack[base + 2 + from_ + i]
@@ -57,6 +58,23 @@ fn push_frame(vm: mut Vm, pc: int, fp: int, dst: int, base: int, argc: int, flag
 # Whether the callee at b, Function.prototype.call, was called on a function that can run in this very loop.
 fn by_call(vm: Vm, b: int) bool:
     return runs_here(vm, vm.stack[b + 1])
+
+fn new_arguments(vm: mut Vm, n: int, f: int, strict: bool) int:
+    if vm.jit.stale or vm.jit.shapes[5] == UNDEF:    # (the library is still being made)
+        first_shapes(&vm)
+    s = vm.jit.shapes[4 if strict else 3]
+    o = new_obj(&vm, s, C_ARRAY, 2)
+    vm.heap[o + O_META] = vm.heap[o + O_META] | F_ARGS
+    p = o + O_WORDS
+    if not strict:
+        vm.heap[p] = f
+        p += 1
+    vm.heap[p] = vm.jit.shapes[5]
+    c = max(n, 2)
+    e = alloc(&vm, c + 1)
+    vm.heap[e] = c
+    vm.heap[o + O_DATA] = e + 1
+    return T_OBJ | o
 
 fn runs_here(vm: Vm, f: int) bool:
     if f >> 48 != G_OBJ or vm.heap[(f & LOW48) + O_META] & 0xFF != C_FUNC:

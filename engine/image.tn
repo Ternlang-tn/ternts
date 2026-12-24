@@ -118,6 +118,7 @@ fn save_image(v: mut Vm, path: str) bool:
     r.consts = []
     r.nums = []
     r.addon = no_addon()
+    r.crypt = no_crypt(v.crypt.first + len(v.crypt.at))
     r.out = ""
     r.seen = {}
     r.clock = []

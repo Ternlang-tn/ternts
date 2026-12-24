@@ -63,11 +63,14 @@ const C_WEAKSET = 15
 const C_ITER = 16                    # an array's, map's or string's iterator
 const C_BOUND = 17                   # data: [function, this, arguments]
 
+const A_SLOPPY = 1 << 48             # in Fn.argv
+const A_STRICT = 1 << 49
 const F_LAZY = 256                   # a function whose name, length and prototype aren't made yet
 const F_FROZEN = 512                 # not extensible
 const F_PROTO = 1024                 # something inherits from it: changing its keys moves the epoch
 const F_NOWRITE = 2048               # Object.freeze on an array's elements
 const F_CLASS = 4096                 # a class: needs `new`
+const F_ARGS = 8192                  # an array that is a function's `arguments`
 
 # Shapes: [parent, key, attributes, count, prototype, table, dictionary?, keys by slot]
 const H_PARENT = 0
@@ -200,6 +203,7 @@ struct Vm:
     lock: Lock
     jit: Jit                         # machine code for hot functions (jit.tn)
     addon: Addon
+    crypt: Crypt                     # what crypto.js left with scripts (crypt.tn)
     share: Share                     # share.tn
     texts: [byte]                    # the sources' texts of the image it started from (image.tn)
     kept: Kept                       # code.tn
@@ -234,7 +238,8 @@ struct Fn:                           # a function, compiled when it is first cal
     start: int                       # its first token, for toString
     cls: int                         # a constructor's fields: the class body's "{"
     fill: int                        # registers that start as undefined
-    argv: int                        # the register that gets every argument in an array (from the one at bit 32 on), or -1
+    argv: int                        # the register that gets every argument in an array (from the one at bit 32 on), or -1;
+                                     #   A_SLOPPY, A_STRICT: that is `arguments`
 
 struct Scope:
     parent: int
@@ -281,7 +286,7 @@ fn new_vm() Vm:
     return vm_with([0] * 268435456, [byte(0)] * (TEXT + SHARE), [0] * 1048576, [0] * 262144)
 
 fn vm_with(heap: [int], chars: [byte], stack: [int], frames: [int]) Vm:       # (such big arrays are free only while nothing of their size was given back)
-    return Vm(heap, FIRST, 0, [], 0, [], Mark(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), [], false, [], [], [], 0, 0, false, false, chars, 0, stack, 0, frames, 0, [], [], [], [0] * 32768, [], 1, [], [], [-1] * 8192, 0, [], {}, [], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, UNDEF, [], [], [], [], "", -1, 0, 1, [], 0, 0, 0, [], [], [], [], [], [], [], 0, false, false, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, [], 0, [-1] * 4096, 0, 0, 0, 0, 0, 0, 0, "", 88172645463325252, [], {}, {}, {}, 0, {}, false, 0, 16, FIRST + 524288, 4194304, [], 0, false, false, [], [], [], 0, 0, 0, 0, [], os.cwd(), false, [], {}, [], false, 0.0, 0.0, 0.0, no_lock(), new_jit(), no_addon(), no_share(), [], nothing_kept(), no_loop(), not_asked(), 0, false)
+    return Vm(heap, FIRST, 0, [], 0, [], Mark(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), [], false, [], [], [], 0, 0, false, false, chars, 0, stack, 0, frames, 0, [], [], [], [0] * 32768, [], 1, [], [], [-1] * 8192, 0, [], {}, [], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, UNDEF, [], [], [], [], "", -1, 0, 1, [], 0, 0, 0, [], [], [], [], [], [], [], 0, false, false, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, [], 0, [-1] * 4096, 0, 0, 0, 0, 0, 0, 0, "", 88172645463325252, [], {}, {}, {}, 0, {}, false, 0, 16, FIRST + 524288, 4194304, [], 0, false, false, [], [], [], 0, 0, 0, 0, [], os.cwd(), false, [], {}, [], false, 0.0, 0.0, 0.0, no_lock(), new_jit(), no_addon(), no_crypt(1), no_share(), [], nothing_kept(), no_loop(), not_asked(), 0, false)
 
 # ---------------------------------------------------------------- values
 
@@ -908,6 +913,9 @@ fn new_of(vm: mut Vm, proto: int, class_: int) int:
 
 fn class_of(vm: Vm, v: int) int:                 # of an object value
     return vm.heap[(v & LOW48) + O_META] & 0xFF
+
+fn is_list(vm: Vm, v: int) bool:                 # an array, as Array.isArray means it
+    return is_obj(v) and vm.heap[(v & LOW48) + O_META] & (0xFF | F_ARGS) == C_ARRAY
 
 fn proto_of(vm: Vm, o: int) int:
     return vm.heap[vm.heap[o] + H_PROTO]

@@ -1,0 +1,241 @@
+# The engine's side of crypt.h: $.crypt(op, id, ...) and the things it leaves with scripts.
+#
+# A script has a thing (a key, a hash halfway) by its number, which it gives to an object with $.owns(object, number).
+# When the collector finds that object gone, the thing goes too. crypto.js may let go of one earlier, with $.drop().
+import crypto
+import task
+
+extern "crypt.h":
+    fn js_box_drop(b: int)
+    fn js_box_weight(b: int) int
+    fn js_crypt_new(op: int) int
+    fn js_crypt_none(j: int)
+    fn js_crypt_num(j: int, x: int)
+    fn js_crypt_bytes(j: int, at: int, n: int)
+    fn js_crypt_text(j: int, s: str, n: int)
+    fn js_crypt_box(j: int, b: int)
+    fn js_crypt_base(j: int, chars: mut [byte], keep: int)
+    fn js_crypt_run(j: int) int
+    fn js_crypt_free(j: int)
+    fn js_crypt_count(j: int) int
+    fn js_crypt_kind(j: int, i: int) int
+    fn js_crypt_size(j: int, i: int) int
+    fn js_crypt_take(j: int, i: int, to: mut [byte], at: int)
+    fn js_crypt_where(j: int, i: int) ptr
+    fn js_crypt_give(j: int, i: int) int
+    fn js_crypt_why(j: int) ptr
+    fn js_crypt_why_size(j: int) int
+    fn js_cipher_add(b: int, chars: mut [byte], from_: int, n: int, to: int) int
+    fn js_uuid(chars: mut [byte], to: int, random: str)
+    fn js_same(chars: [byte], a: int, b: int, n: int) int
+    fn js_digest_to(md: int, chars: mut [byte], at: int, n: int, key: int, nkey: int, b: int, way: int, to: int) int
+
+struct Crypt:
+    first: int                       # the first one's number: an engine that was saved and goes on (snap.tn) gives out others, as it lost those it had
+    of: [int]                        # whose each is; 0: nobody's yet, or nobody's any more
+    at: [int]                        # where: 0 if gone
+    spare: [int]                     # places to use again
+    weight: int                      # how many bytes all take
+    most: int                        # when it is worth collecting for them
+
+const CRYPT_LEAST = 16777216
+
+fn no_crypt(first: int) Crypt:
+    return Crypt(first, [], [], [], 0, CRYPT_LEAST)
+
+fn add_thing(vm: mut Vm, b: int) int:
+    vm.crypt.weight += js_box_weight(b)
+    if vm.crypt.weight > vm.crypt.most:          # (as soon as there can be a collection, and of everything: keys get old)
+        vm.limit = 0
+        vm.major = 0
+        vm.crypt.most = vm.crypt.weight * 2
+    if len(vm.crypt.spare) > 0:
+        i = vm.crypt.spare.pop()
+        vm.crypt.at[i] = b
+        vm.crypt.of[i] = 0
+        return vm.crypt.first + i
+    vm.crypt.at.push(b)
+    vm.crypt.of.push(0)
+    return vm.crypt.first + len(vm.crypt.at) - 1
+
+fn thing_at(vm: Vm, n: int) int:                 # where thing n is, or 0
+    i = n - vm.crypt.first
+    return vm.crypt.at[i] if i >= 0 and i < len(vm.crypt.at) else 0
+
+fn drop_thing(vm: mut Vm, i: int):
+    b = vm.crypt.at[i]
+    if b != 0:
+        vm.crypt.weight -= js_box_weight(b)
+        js_box_drop(b)
+        vm.crypt.at[i] = 0
+        vm.crypt.of[i] = 0
+        vm.crypt.spare.push(i)
+
+# The collector's part (collect.tn), and undo.tn's: what is made after the mark goes with it.
+fn sweep_crypt(vm: mut Vm, g: Live, all: bool):
+    for i in 0..len(vm.crypt.of):
+        o = vm.crypt.of[i]
+        if o != 0 and not lives(g, addr(o)):
+            drop_thing(&vm, i)
+        elif o != 0:
+            vm.crypt.of[i] = shifted_thing(g, o)
+    if all:
+        vm.crypt.most = max(CRYPT_LEAST, vm.crypt.weight * 2)
+
+fn shifted_thing(g: Live, o: int) int:
+    return T_OBJ | slid(g, addr(o))
+
+fn undo_crypt(vm: mut Vm, top: int):
+    for i in 0..len(vm.crypt.of):
+        if vm.crypt.of[i] != 0 and addr(vm.crypt.of[i]) >= top:
+            drop_thing(&vm, i)
+
+fn end_crypt(vm: mut Vm):                        # a worker ends
+    for i in 0..len(vm.crypt.of):
+        drop_thing(&vm, i)
+
+# Where in vm.chars a value's bytes are, and how many: a buffer's, or a text's as UTF-8 (put past the end, for now, if
+# they aren't there as such). -1: it has none.
+fn bytes_at(vm: mut Vm, v: int) (int, int):
+    if is_obj(v) and class_of(vm, v) == C_BYTES:
+        o = addr(v)
+        return vm.heap[o + O_DATA], vm.heap[o + O_EXTRA] * elem_size(elem_kind(vm, o))
+    if not is_str(v):
+        return -1, 0
+    p = flat(&vm, v)
+    n = vm.heap[p + 1]
+    if vm.heap[p] == S_ONE:
+        a = vm.heap[p + 2]
+        all = 0
+        for i in a..a + n:
+            all = all | int(vm.chars[i])
+        if all < 128:
+            return a, n
+    s = text(&vm, v)
+    if vm.ctop + len(s) > len(vm.chars) - 1048576:
+        vm.climit = 0                            # (all is collected as soon as that can be done)
+        throw_error(&vm, "RangeError", "Array buffer allocation failed")
+        return -1, 0
+    js_copy_in(&vm.chars, vm.ctop, s, len(s))
+    return vm.ctop, len(s)
+
+# A random UUID (version 4), written.
+fn uuid(vm: mut Vm) int:
+    off = vm.ctop
+    vm.diced = true
+    js_uuid(&vm.chars, off, crypto.random_bytes(16))
+    vm.ctop += 36
+    return str_cell(&vm, S_ONE, 36, off)
+
+# $.digest(hash, message, way, key): a whole message's hash, or its HMAC. The ways are crypt.h's.
+fn digest(vm: mut Vm, md: int, data: int, way: int, key: int) int:
+    b = 0
+    k = -1, 0
+    if key != UNDEF:
+        if is_num(key):
+            b = thing_at(vm, int(num_of(key)))
+        else:
+            k = bytes_at(&vm, key)
+    if k.0 == vm.ctop:                           # (both could need that place)
+        return NULL
+    d = bytes_at(&vm, data)
+    if d.0 < 0 or key != UNDEF and b == 0 and k.0 < 0:
+        return NULL
+    if way > 0:
+        n = js_digest_to(md, &vm.chars, d.0, d.1, k.0, k.1, b, way, vm.ctop)
+        if n < 0:
+            return NULL
+        off = vm.ctop
+        vm.ctop += n
+        return str_cell(&vm, S_ONE, n, off)
+    n = js_digest_to(md, &vm.chars, d.0, d.1, k.0, k.1, b, 0, vm.ctop)
+    if n < 0:
+        return NULL
+    from_ = vm.ctop
+    vm.ctop += n                                 # (kept while room is made for the answer)
+    o = new_bytes(&vm, n)
+    to = vm.heap[addr(o) + O_DATA]
+    for i in 0..n:
+        vm.chars[to + i] = vm.chars[from_ + i]
+    return o
+
+# $.update(thing, bytes): what a cipher makes of a piece, or why it can't: -1, -2.
+fn cipher_add(vm: mut Vm, thing: int, data: int) int:
+    b = thing_at(vm, thing)
+    d = bytes_at(&vm, data)
+    if b == 0 or d.0 < 0:
+        return small(-1)
+    if d.0 == vm.ctop:
+        vm.ctop += d.1
+    o = new_bytes(&vm, d.1 + 32)
+    if vm.throwing:
+        return UNDEF
+    n = js_cipher_add(b, &vm.chars, d.0, d.1, vm.heap[addr(o) + O_DATA])
+    if n < 0:
+        return small(n)
+    put_raw(&vm, addr(o) + O_EXTRA, n)
+    return o
+
+# $.crypt(op, id, ...): with an id it is done elsewhere, and the loop told when it is; what came of it: $.crypted(n).
+fn crypt(vm: mut Vm, at: int, n: int) int:
+    op = vm.stack[at]
+    id = vm.stack[at + 1]
+    if as_int(op) in [21, 25, 26, 27, 30, 32, 33, 34]:         # keys, signatures, primes: what random numbers go into
+        vm.diced = true
+    j = js_crypt_new(as_int(op))
+    for i in 2..n:
+        v = vm.stack[at + i]
+        if v == UNDEF or v == NULL:
+            js_crypt_none(j)
+        elif is_num(v):
+            js_crypt_num(j, int(num_of(v)))
+        elif v == TRUE or v == FALSE:
+            js_crypt_num(j, 1 if v == TRUE else 0)
+        elif is_obj(v) and class_of(vm, v) == C_BYTES:
+            js_crypt_bytes(j, vm.heap[addr(v) + O_DATA], vm.heap[addr(v) + O_EXTRA] * elem_size(elem_kind(vm, addr(v))))
+        elif is_obj(v) and class_of(vm, v) == C_ARRAY and vm.heap[addr(v) + O_EXTRA] == 1:
+            b = thing_at(vm, int(num_of(vm.heap[vm.heap[addr(v) + O_DATA]])))      # [number]: a thing
+            if b == 0:
+                js_crypt_none(j)
+            else:
+                js_crypt_box(j, b)
+        else:
+            s = to_text(&vm, v)
+            js_crypt_text(j, s, len(s))
+    js_crypt_base(j, &vm.chars, 0 if id == UNDEF else 1)
+    if id != UNDEF:
+        job(&vm, as_int(id), false, fn() (js_crypt_run(j), ""))
+        return UNDEF
+    js_crypt_run(j)
+    return crypted(&vm, j)
+
+# What came of it: nothing, one value, or several in an array; why it failed, as text. A thing is its number in an array.
+fn crypted(vm: mut Vm, j: int) int:
+    n = js_crypt_count(j)
+    out: [int] = []
+    if n < 0:
+        s = string_at(js_crypt_why(j), js_crypt_why_size(j))
+        js_crypt_free(j)
+        return str_v(&vm, s)
+    for i in 0..n:
+        k = js_crypt_size(j, i)
+        v = UNDEF
+        match js_crypt_kind(j, i):
+            1:
+                v = int_v(k)
+            2:
+                v = new_bytes(&vm, k)
+                if not vm.throwing:
+                    js_crypt_take(j, i, &vm.chars, vm.heap[addr(v) + O_DATA])
+            3:
+                x = int_v(add_thing(&vm, js_crypt_give(j, i)))
+                v = array_v(&vm, [x])
+            4:
+                v = str_v(&vm, string_at(js_crypt_where(j, i), k))
+            _:
+                v = UNDEF
+        out.push(v)
+    js_crypt_free(j)
+    if len(out) == 1:
+        return out[0]
+    return array_v(&vm, out) if len(out) > 0 else UNDEF
