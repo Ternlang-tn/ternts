@@ -1,0 +1,252 @@
+# What plugins may touch. A plugin is anybody's code with a developer's (or an agent's) rights, so it gets what
+# plugins need and no more:
+#   files      read in the project's checkout, node_modules and what that links to; written there too, but not what
+#              runs or is believed later (.git, package.json, installed packages, editors' and agents' settings)
+#   variables  the harmless ones, and those the config names itself
+#   commands   the ones written out in the config
+# There is no network (prelude.js). Nothing needs to be set: the config is the project's own, and is read before any
+# plugin runs. The checks are made here and not in JavaScript, which plugins could change.
+import fs
+import os
+import re
+
+struct Lock:
+    on: bool
+    roots: [str]                                 # directories, as they really are
+    tmp: str
+    home: str
+    cwd: str                                     # where a command may run
+    text: str                                    # the config, and the project's files it imports
+    words: {str: bool}                           # in it
+    dirs: {str: str}                             # where a directory really is
+    fine: {str: bool}                            # files found to be allowed, or not
+    said: {str: bool}
+
+const OPEN_ENV = " NODE_ENV BABEL_ENV CI PATH HOME USER TMPDIR TMP TEMP TERM TERM_PROGRAM COLORTERM COLORFGBG FORCE_COLOR NO_COLOR CLICOLOR CLICOLOR_FORCE DEBUG LANG LC_ALL TZ SHELL EDITOR PWD VITEST NODE_DEBUG BROWSERSLIST_ENV npm_package_name npm_package_version npm_lifecycle_event npm_config_user_agent npm_execpath "
+
+fn no_lock() Lock:
+    return Lock(false, [], "", "", "", "", {}, {}, {}, {})
+
+fn new_lock(root: str, base: str) Lock:
+    home = fs.realpath(os.env("HOME", ""))
+    top = base if home == "" or not within(home, base) else root      # (a home directory kept in git isn't a project)
+    if not fs.exists(top + "/.git"):             # a copy without its history, as in a container: the workspace it's in
+        d = folder(root)
+        while d != "" and not within(home, d):
+            if fs.exists(d + "/pnpm-workspace.yaml") or fs.exists(d + "/lerna.json") or fs.read(d + "/package.json").contains("\"workspaces\""):
+                top = d
+            d = folder(d)
+    l = Lock(true, [top], fs.realpath(os.env("TMPDIR", "/tmp")), home, root, "", {}, {}, {}, {})
+    todo: [str] = []
+    for e in ["ts", "mts", "cts", "js", "mjs", "cjs"]:
+        if fs.exists(root + "/vite.config." + e):
+            todo.push(root + "/vite.config." + e)
+    froms = re.must("(?:from|import|require)\\s*\\(?\\s*[\"'`](\\.[^\"'`\\n]*)[\"'`]")
+    seen: {str: bool} = {}
+    i = 0
+    while i < len(todo) and i < 50:
+        f = fs.realpath(todo[i])
+        i += 1
+        if f == "" or f in seen or f.contains("/node_modules/"):
+            continue
+        if not within(f, top):
+            allow(&l, folder(f))
+        seen[f] = true
+        t = fs.read(f)
+        l.text += t + "\n"
+        for m in froms.find_all(t):
+            p = folder(f) + "/" + m.groups[1]
+            for e in ["", ".ts", ".mts", ".js", ".mjs", ".cjs", ".tsx", "/index.ts", "/index.js"]:
+                if path_kind(p + e) == 1:
+                    todo.push(p + e)
+                    break
+    for m in re.must("[A-Za-z_][A-Za-z0-9_]*").find_all(l.text):
+        l.words[m.text] = true
+    return l
+
+fn allow(l: mut Lock, p: str):                   # what the config itself leads to: an alias to another project
+    r = fs.realpath(p)
+    if l.on and r != "" and r != "/" and not within(l.home, r):
+        l.roots.push(r)
+
+fn folder(p: str) str:
+    i = len(p) - 1
+    while i > 0 and p.byte(i) != 47:
+        i -= 1
+    return p[..max(i, 0)]
+
+fn within(p: str, dir: str) bool:
+    return dir != "" and (p == dir or dir == "/" or p.starts_with(dir + "/"))
+
+# Where p is once links are followed, also when it isn't there yet.
+fn real_place(l: mut Lock, p: str) str:
+    d = folder(p)
+    name = p[len(d)..]
+    if d == "" or name == "/" or name == "/." or name == "/..":
+        r = fs.realpath(p)
+        return r if r != "" else real_place(&l, d) if name == "/" or name == "/." else folder(real_place(&l, d)) if d != "" else "/"
+    if not (d in l.dirs):
+        r = fs.realpath(d)
+        if r == "":                              # (not remembered: it may be made later)
+            return real_place(&l, d) + name
+        l.dirs[d] = r
+    at = l.dirs[d]
+    r = fs.realpath(at + name)
+    return r if r != "" else at + name
+
+# May it be read? p is a full path, and something is there.
+fn may_read(l: mut Lock, p: str) bool:
+    if not l.on:
+        return true
+    if p in l.fine:
+        return l.fine[p]
+    r = real_place(&l, p)
+    ok = within(r, l.tmp) or (r + "/").contains("/node_modules/")
+    for x in l.roots:
+        ok = ok or within(r, x) or within(x, r) and path_kind(r) == 2         # (that the directories above exist is no secret)
+    if not ok:                                   # what says how a project above is laid out
+        for n in ["/package.json", "/pnpm-workspace.yaml", "/lerna.json", "/nx.json", "/tsconfig.json"]:
+            ok = ok or r.ends_with(n) and within(l.roots[0], folder(r))
+    if not ok:
+        k = linked_package(p)                    # a package linked into node_modules from elsewhere
+        if k != "":
+            at = fs.realpath(k)
+            if at != "" and within(r, at) and fs.exists(at + "/package.json") and not within(l.home, at):
+                l.roots.push(at)
+                ok = true
+    l.fine[p] = ok
+    return ok
+
+# May a module of the app have this file read by the server? `spec` is how it asked and `from_` the module: a linked
+# package has been followed to where it is by now, and so have its own files.
+fn may_import(l: mut Lock, p: str, spec: str, from_: str) bool:
+    if may_read(&l, p):
+        return true
+    d = folder(from_)
+    if not may_read(&l, from_):                  # (it was let in: a linked package's file, which may use the rest of it)
+        while d != "" and not fs.exists(d + "/package.json"):
+            d = folder(d)
+        return d != "" and not within(l.home, d) and within(real_place(&l, p), fs.realpath(d))
+    if spec == "" or spec.starts_with(".") or spec.starts_with("/"):
+        return false
+    parts = spec.split("/")
+    name = parts[0] + "/" + parts[1] if spec.starts_with("@") and len(parts) > 1 else parts[0]
+    while d != "" and name != ".." and not name.ends_with("/.."):
+        if fs.exists(d + "/node_modules/" + name):
+            if may_read(&l, d + "/node_modules/" + name + "/package.json"):
+                l.fine = {}
+                return may_read(&l, p)
+            return false
+        d = folder(d)
+    return false
+
+fn linked_package(p: str) str:                   # .../node_modules/name or .../node_modules/@who/name
+    i = p.find("/node_modules/")
+    if i < 0 or p.contains("/../") or p.ends_with("/.."):
+        return ""
+    k = i + 14
+    more = 2 if k < len(p) and p.byte(k) == 64 else 1
+    while k < len(p):
+        if p.byte(k) == 47:
+            more -= 1
+            if more == 0:
+                break
+        k += 1
+    return p[..k]
+
+const LATER = " .git .hg .husky .github .gitlab .circleci .vscode .idea .zed .cursor .claude .codex .gemini .devcontainer .npmrc .yarnrc .yarnrc.yml .envrc .mcp.json package.json package-lock.json npm-shrinkwrap.json pnpm-lock.yaml pnpm-workspace.yaml yarn.lock bun.lock bun.lockb claude.md agents.md gemini.md makefile justfile .gitmodules .gitattributes .pnpmfile.cjs "
+
+fn may_write(l: mut Lock, p: str) bool:          # (what the project only links to is read, not written)
+    if not l.on:
+        return true
+    r = real_place(&l, p)
+    if within(r, l.tmp) or (r + "/").contains("/node_modules/.vite/") or (r + "/").contains("/node_modules/.cache/"):
+        return true                              # (those also where node_modules is linked from another checkout)
+    if not within(r, l.roots[0]) or r == l.roots[0]:
+        return false
+    parts = r[len(l.roots[0]) + 1..].lower().split("/")
+    for i in 0..len(parts):
+        if LATER.contains(" " + parts[i] + " ") or parts[i].starts_with(".env") or parts[i].starts_with("vite.config."):
+            return false
+        if parts[i] == "node_modules":           # (a tool's own directory there is a cache)
+            n = parts[i + 1] if i + 1 < len(parts) else ""
+            if not n.starts_with(".") or n in [".bin", ".pnpm", ".bun", ".store"] or n.starts_with(".package-lock") or n.starts_with(".yarn") or n.starts_with(".modules"):
+                return false
+    return true
+
+fn may_know(l: Lock, name: str) bool:            # a variable
+    if not l.on or name.starts_with("VITE_") or OPEN_ENV.contains(" " + name + " ") or name in l.words:
+        return true
+    i = name.find("_")                           # (envPrefix: 'APP_')
+    while i > 0 and i + 1 < len(name):
+        if name[..i + 1] in l.words and is_written(l, name[..i + 1]):
+            return true
+        j = name[i + 1..].find("_")
+        i = i + 1 + j if j >= 0 else -1
+    return false
+
+fn is_written(l: Lock, s: str) bool:             # as a whole string in the config
+    return l.text.contains("'" + s + "'") or l.text.contains("\"" + s + "\"") or l.text.contains("`" + s + "`")
+
+fn may_run(l: Lock, cmd: str, args: [str], dir: str) bool:
+    if not l.on:
+        return true
+    if not l.text.contains("child_process") or dir != "" and fs.realpath(dir) != l.cwd:   # (git, say, runs what a directory's settings say)
+        return false
+    if cmd == "/bin/sh" and len(args) == 2 and args[0] == "-c":
+        return is_written(l, args[1])
+    for a in args:
+        if not is_written(l, a):
+            return false
+    return is_written(l, cmd)
+
+fn kept_from(vm: mut Vm, key: str, what: str):      # says so, once
+    if key in vm.lock.said:
+        return
+    vm.lock.said[key] = true
+    t = trace(&vm)
+    who = "a plugin"
+    for line in t.split("\n"):
+        x = line
+        i = x.find("/node_modules/")
+        if i >= 0:
+            k = linked_package(x)
+            while k[i + 14..].starts_with(".") and x[len(k)..].find("/node_modules/") >= 0:       # (pnpm: .pnpm/x@1/node_modules/x)
+                x = x[len(k)..]
+                i = x.find("/node_modules/")
+                k = linked_package(x)
+            who = k[i + 14..]
+            break
+    os.eprint(f"  note: {who} {what}")
+
+fn read_ok(vm: mut Vm, p: str) bool:
+    if not vm.lock.on:
+        return true
+    q = full_path(vm, p)
+    if may_read(&vm.lock, q):
+        return true
+    kept_from(&vm, "R " + q, f"wanted to read {q}: plugins get the project's files only")
+    return false
+
+fn write_ok(vm: mut Vm, p: str) bool:
+    if not vm.lock.on:
+        return true
+    q = full_path(vm, p)
+    if may_write(&vm.lock, q):
+        return true
+    kept_from(&vm, "W " + q, f"wanted to write {q}: plugins can't")
+    return false
+
+fn env_ok(vm: mut Vm, name: str) bool:
+    if may_know(vm.lock, name):
+        return true
+    if os.env(name, "\x01") != "\x01":
+        kept_from(&vm, "E " + name, f"wanted the variable {name}: plugins get it only if vite.config names it")
+    return false
+
+fn run_ok(vm: mut Vm, cmd: str, args: [str], dir: str) bool:
+    if may_run(vm.lock, cmd, args, dir):
+        return true
+    all = " ".join(args) if cmd != "/bin/sh" or len(args) != 2 else args[1]
+    kept_from(&vm, "C " + cmd + " " + all, f"wanted to run `{(cmd + " " if cmd != "/bin/sh" else "") + all}`: plugins can run only commands written out in vite.config")
+    return false

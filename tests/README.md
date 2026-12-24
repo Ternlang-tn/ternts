@@ -13,7 +13,7 @@
 On their own (they need Chrome or npm packages; each file's first lines say how to run it):
 `scss.mjs`, `tailwind.mjs` and `tailwind3.mjs` (against the real engines), `serve/run.mjs`,
 `serve/indexes.mjs`, `serve/conditions.mjs`, `serve/saves.mjs` (how soon a save is noticed),
-`serve/together.mjs` (many checkouts started at once),
+`serve/together.mjs` (many checkouts started at once), `serve/lock.mjs` (what plugins can't touch),
 `serve/tailwind.mjs` and `serve/tailwind3.mjs`.
 
 Options: `--update` regenerates expected outputs (read the git diff: a changed tsc output is a

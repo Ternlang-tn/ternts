@@ -389,6 +389,17 @@ fn find_all(c: Config, key: str, classes: [str]) Found:
         if q != "raw" and q != "url" and q != "react" and q != "inline" and q != "worker" and q != "sharedworker":
             q = ""
         f.files.push(to + "?" + q if q != "" and to != "" and to != EMPTY else to)
+    if c.plugins.lock.on and is_user(path):
+        l = c.plugins.lock
+        for i in 0..len(f.files):                # (a plugin's answer, alias or code may point anywhere)
+            to = disk_path(module_parts(f.files[i]).0)
+            if to == "" or not to.starts_with("/") or c.plugins.fine.get_or(to, "") != "" or not is_file(to):
+                continue
+            if engine.may_import(&l, to, f.text.deps[i].spec, disk_path(path)):
+                c.plugins.fine.put(to, "y")
+            else:
+                f.files[i] = ""
+                f.text.err = f"{name_of(c, path)}: {to} isn't a file of the project; with plugins, only those and packages can be imported"
     return f
 
 # An import() whose path is a pattern ("./locales/*.json") may load any file that fits.

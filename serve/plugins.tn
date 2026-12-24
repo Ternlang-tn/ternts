@@ -27,20 +27,25 @@ struct Plugins:
     alone: bool                                  # copies of the engine may share the files (engine/crew.tn)
     crew: [shared[engine.Host]]
     free: chan[int]                              # which of them have nothing to do
+    lock: engine.Lock                            # what they may have the server read for them, too
+    fine: task.SharedMap                         # files it may
 
 fn no_plugins() Plugins:
-    return Plugins(false, false, false, false, false, false, "", false, task.shared(engine.new_host("/", "development", "serve", "", "", "")), false, [], task.channel(CREW))
+    return Plugins(false, false, false, false, false, false, "", false, task.shared(engine.new_host("/", "development", "serve", "", "", "")), false, [], task.channel(CREW), engine.no_lock(), task.shared_map())
 
 # What's built in, by the names the plugins go by.
 const SKIP = "^(vite:react-refresh|vite:react-jsx|tanstack-router.*|tanstack:.*|unplugin-router.*|unplugin-tanstack.*|vite:react-virtual-preamble|vite:react-swc.*|@tailwindcss/.*|vite-tsconfig-paths|vite-plugin-svgr|vite-plugin-pwa.*|vite-plugin-checker|vite-plugin-ejs|vite-plugin-html.*|vite:html|vite:minify-html|vite:simple-html.*|vite-plugin-sitemap|vite-plugin-full-reload|vite-bundle-analyzer|vite:imagemin|vite:singlefile|vite:react:.*|@vitejs/plugin-react.*|vite-plugin-inspect|vite:legacy.*|sitemap|visualizer|sentry.*|vite-plugin-dts.*|vite:dts|vite:compression)$"
 
-fn start_plugins(root: str, o: ts.Opts, unknown: [str], plain_react: bool, notes: mut [str]) Plugins:
+fn start_plugins(root: str, o: ts.Opts, unknown: [str], plain_react: bool, aliases: [Alias], notes: mut [str]) Plugins:
     if os.name() == "windows":                    # (the engine isn't ready for Windows' paths)
         notes.extend(unknown)
         return no_plugins()
     host = engine.new_host(root, "development", "serve", SKIP, "hot plain" if plain_react else "hot", engine.cache_dir())
     host.jsx = ("preserve" if o.jsx == ts.JSX_PRESERVE else "classic" if o.jsx == ts.JSX_REACT else "automatic") + f" {o.jsx_source} {o.jsx_factory} {o.jsx_frag}"
-    p = Plugins(false, false, false, false, false, false, "", false, task.shared(host), false, [], task.channel(CREW))
+    for a in aliases:
+        if a.to.starts_with("/"):
+            engine.allow(&host.lock, a.to)
+    p = Plugins(false, false, false, false, false, false, "", false, task.shared(host), false, [], task.channel(CREW), engine.no_lock(), task.shared_map())
     err = p.host.update(fn(h) engine.prepare(&h))
     if err != "":
         notes.extend(unknown)
@@ -54,6 +59,7 @@ fn start_plugins(root: str, o: ts.Opts, unknown: [str], plain_react: bool, notes
         p.routes = h.routes
         p.late_routes = h.late_routes
         p.html = h.html
+        p.lock = h.lock
         p.settings = h.settings
         if h.alone and h.make:
             p.alone = true

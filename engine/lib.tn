@@ -1836,6 +1836,8 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             if k != 1:
                 saw_kind(&vm, p, k)
                 return UNDEF
+            if not read_ok(&vm, p):
+                return UNDEF
             s = fs.read(p)
             saw_file(&vm, p, s)
             return str_v(&vm, s)
@@ -1845,12 +1847,16 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             if k != 1:
                 saw_kind(&vm, p, k)
                 return UNDEF
+            if not read_ok(&vm, p):
+                return UNDEF
             s = fs.read(p)
             saw_file(&vm, p, s)
             return bytes_of(&vm, s)
         N_EXISTS:  # $.exists 1
             p = to_text(&vm, a0)
             k = path_kind(p)
+            if k != 0 and not read_ok(&vm, p):
+                return small(0)
             saw_kind(&vm, p, k)
             return small(k)
         N_TRANSPILE:  # $.transpile 6
@@ -1892,12 +1898,16 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
         N_REAL:  # $.real 1
             p = to_text(&vm, a0)
             r = fs.realpath(p)
+            if r != "" and not read_ok(&vm, p):
+                return a0
             if vm.tracing:
                 saw(&vm, "P", p, r)
             return str_v(&vm, r if r != "" else p)
         N_LISTDIR:  # $.list_dir 1
             p = to_text(&vm, a0)
             out: [int] = []
+            if path_kind(p) != 0 and not read_ok(&vm, p):
+                return array_v(&vm, out)
             for x in fs.list(p):
                 out.push(str_v(&vm, x))
             if vm.tracing:
@@ -1907,6 +1917,8 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             return str_v(&vm, os.cwd())
         N_ENV:  # $.env 1
             k = to_text(&vm, a0)
+            if not env_ok(&vm, k):
+                return UNDEF
             v = os.env(k, "\x01")
             if vm.tracing:
                 vm.seen["E " + k] = short_hash(v)
@@ -1918,7 +1930,7 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
         N_ENVNAMES:  # $.env_names 1
             p = to_text(&vm, a0)
             out: [int] = []
-            l = env_names(p)
+            l = env_names(p).filter(fn(x) may_know(vm.lock, x))
             if vm.tracing and p != "":
                 vm.seen["V " + p] = short_hash("\n".join(l))
             for x in l:
@@ -1975,27 +1987,37 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             add = truthy(vm, vm.stack[at + 2]) if n > 2 else false
             p = to_text(&vm, a0)
             x = bytes_text(vm, a1) if is_obj(a1) else to_text(&vm, a1)
+            if not write_ok(&vm, p):
+                return FALSE
             ok = fs.append(p, x) if add else fs.write(p, x)
             made(&vm, p)
             return bool_v(ok)
         N_STAT:  # $.stat 1
             p = to_text(&vm, a0)
             i = fs.stat(p)
+            if i.exists and not read_ok(&vm, p):
+                return array_v(&vm, [small(0), small(0), small(0)])
             saw_kind(&vm, p, 0 if not i.exists else 2 if i.is_dir else 1)
             return array_v(&vm, [small(0 if not i.exists else 2 if i.is_dir else 1), int_v(i.size), num_v(float(int(i.modified * 1000.0)))])
         N_MKDIR:  # $.mkdir 1
             p = to_text(&vm, a0)
+            if path_kind(p) == 0 and not write_ok(&vm, p):
+                return FALSE
             ok = fs.mkdir(p)
             made(&vm, p)
             return bool_v(ok)
         N_REMOVE:  # $.remove 1
             p = to_text(&vm, a0)
+            if not write_ok(&vm, p):
+                return FALSE
             ok = fs.remove_all(p)
             made(&vm, p)
             return bool_v(ok)
         N_RENAME:  # $.rename 2
             p = to_text(&vm, a0)
             q = to_text(&vm, a1)
+            if not write_ok(&vm, p) or not write_ok(&vm, q):
+                return FALSE
             ok = fs.rename(p, q)
             made(&vm, p)
             made(&vm, q)
@@ -2003,6 +2025,8 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
         N_COPY:  # $.copy 2
             p = to_text(&vm, a0)
             q = to_text(&vm, a1)
+            if not read_ok(&vm, p) or not write_ok(&vm, q):
+                return FALSE
             ok = fs.copy(p, q)
             made(&vm, q)
             return bool_v(ok)
@@ -2022,6 +2046,10 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
                 args.push(to_text(&vm, x))
             input = to_text(&vm, rest[0])
             dir = to_text(&vm, rest[1])
+            if not run_ok(&vm, cmd, args, dir):
+                no = str_v(&vm, "")
+                why = str_v(&vm, "ternts: plugins can run only commands written out in vite.config")
+                return array_v(&vm, [small(126), no, why, no])
             r = run_in(cmd, args, input, dir)
             if vm.tracing:
                 vm.seen["C " + (dir if dir != "" else vm.cwd) + "\0" + input + "\0" + cmd + "\0" + "\0".join(args)] = short_hash(str(r.status) + r.out)

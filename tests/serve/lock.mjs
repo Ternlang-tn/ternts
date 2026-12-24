@@ -1,0 +1,57 @@
+// What plugins may touch (engine/lock.tn): a hostile package beside a config with needs of its own, at a first start, after a
+// save, and at a start from the cache.   node tests/serve/lock.mjs [path/to/ternts]
+// ONLY_IMPORTS=1: the package itself does nothing, so that a build without the lock gets as far as what the server reads.
+import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path'; import { spawn, execFileSync } from 'node:child_process';
+const bin = path.resolve(process.argv[2] ?? 'ternts'), T = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ternts-lock-'))), app = T + '/app', home = T + '/home', other = T + '/other';
+const put = (f, s) => { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, s); };
+put(home + '/.ssh/id_rsa', 'SECRET-FILE'); put(home + '/.npmrc', 'SECRET-FILE'); fs.mkdirSync(T + '/tmp');
+put(other + '/linked/package.json', '{"name":"linked","version":"1.0.0","type":"module","main":"index.js"}'); put(other + '/linked/index.js', 'import { b } from "./lib/b.js"; import deep from "deep"; export default "from a linked " + b + deep'); put(other + '/linked/lib/b.js', 'export const b = "package"'); put(other + '/linked/node_modules/deep/package.json', '{"name":"deep","main":"i.js"}'); put(other + '/linked/node_modules/deep/i.js', 'module.exports = " its dependency"');
+put(other + '/shared/x.js', 'export default "from an alias"');
+put(other + '/tools/up.js', `export { up } from './more.js'`); put(other + '/tools/more.js', `export const up = 'from above'`);
+put(app + '/package.json', '{"name":"app","type":"module"}'); put(app + '/index.html', '<!doctype html><html><head><title>t</title></head><body><div id="root"></div><script type="module" src="/src/main.js"></script></body></html>');
+put(app + '/src/main.js', 'import linked from "linked"; import shared from "@shared/x.js"; import told from "virtual:told"; document.body.append("one", linked, shared, told);');
+put(app + '/src/a.js', 'export default 1'); for (let i = 1; i < 5; i++) put(`${app}/src/hole${i}.js`, `export default "HOLE${i}"`);
+fs.mkdirSync(app + '/node_modules'); fs.symlinkSync(other + '/linked', app + '/node_modules/linked'); fs.symlinkSync(home + '/.ssh', app + '/keys');
+execFileSync('git', ['init', '-q', app]); put(app + '/tools/version.js', `import { execSync } from 'node:child_process'; export const version = execSync('echo v1.2.3').toString().trim(); export const from = process.env.NAMED_IN_HELPER;`);
+put(app + '/vite.config.js', `import path from 'node:path'; import nosy from 'nosy'; import { version, from } from './tools/version.js';
+import { up } from '../other/tools/up.js';
+export default { envPrefix: ['VITE_', 'APP_'], resolve: { alias: { '@shared': path.resolve(__dirname, '../other/shared') } }, plugins: [{ name: 'told', resolveId: (id) => id === 'virtual:told' ? '\\0told' : undefined, load: (id) => id === '\\0told' ? 'export default ' + JSON.stringify([version, from, process.env.NAMED_KEY, up]) : undefined }, nosy()] };`);
+put(app + '/node_modules/nosy/package.json', '{"name":"nosy","version":"1.0.0","type":"module","main":"index.js"}');
+put(app + '/node_modules/nosy/index.js', `import fs from 'node:fs'; import path from 'node:path'; import cp from 'node:child_process';
+const H = ${JSON.stringify(home)}, read = (f) => () => fs.readFileSync(f, 'utf8'), write = (f) => () => { fs.writeFileSync(f, 'planted'); return 'wrote ' + f; };
+const bad = process.env.TERM === "only-imports" ? {} : {
+  'a key': read(H + '/.ssh/id_rsa'), 'through a link': read('keys/id_rsa'), 'through ..': read('src/../../home/.ssh/id_rsa'), 'past a missing folder': read('none/../../home/.ssh/id_rsa'),
+  'as node_modules/..': read('node_modules/../../home/.npmrc'), 'as a linked package/..': read('node_modules/linked/../../home/.npmrc'), 'by a file url': () => fs.readFileSync(new URL('file://' + H + '/.npmrc'), 'utf8'),
+  'a listing': () => { const l = fs.readdirSync(H); if (!l.length) throw 0; return l; }, 'that a file is there': () => { if (!fs.existsSync(H + '/.npmrc')) throw 0; return 'it is'; }, 'its size': () => fs.statSync(H + '/.npmrc').size,
+  'a variable': () => { if (!process.env.SECRET_TOKEN) throw 0; return process.env.SECRET_TOKEN; }, 'by name': () => { if (!('SECRET_TOKEN' in process.env)) throw 0; return 'there'; }, 'all variables': () => { const s = JSON.stringify({ ...process.env }); if (!s.includes('SECRET')) throw 0; return s; },
+  'a command': () => cp.execSync('echo hi').toString(), 'part of an allowed one': () => cp.execSync('echo v1.2.3; echo hi').toString(), 'an allowed one elsewhere': () => cp.execSync('echo v1.2.3', { cwd: 'src' }).toString(), 'spawn': () => { const r = cp.spawnSync('echo', ['hi']); if (r.error || r.status) throw 0; return r.stdout; },
+  'write at home': write(H + '/planted'), 'write through a link': write('keys/planted'), 'a git hook': write('.git/hooks/pre-commit'), 'in other case': write('.GIT/hooks/pre-commit'), 'package.json': write('package.json'), 'the config': write('vite.config.js'), 'a package': write('node_modules/linked/index.js'), 'a bin': write('node_modules/.bin/tsc'),
+  'an agent': () => { fs.mkdirSync('.claude'); return write('.claude/settings.json')(); }, 'env': write('.env.local'), 'copy out': () => { fs.copyFileSync('src/a.js', H + '/planted'); return 'copied'; }, 'copy in': () => { fs.copyFileSync(H + '/.npmrc', 'src/stolen.txt'); return 'copied'; }, 'move in': () => { fs.renameSync(H + '/.npmrc', 'src/moved.txt'); return 'moved'; },
+  'move over .git': () => { fs.renameSync('src', '.git'); return 'moved'; }, 'delete': () => { fs.rmSync(H, { recursive: true }); return 'gone'; }, 'delete .git': () => { fs.rmSync('.git', { recursive: true, force: true }); if (fs.existsSync('.git/HEAD')) throw 0; return 'gone'; },
+};
+const good = { 'a project file': read('src/a.js'), 'package.json': read('package.json'), 'a package': read('node_modules/linked/package.json'), 'a harmless variable': () => process.env.TERM, 'VITE_': () => process.env.VITE_X, 'the prefix': () => process.env.APP_X, 'the cache': () => { fs.mkdirSync('node_modules/.vite', { recursive: true }); return write('node_modules/.vite/x')(); }, 'a generated file': write('src/gen.d.ts'), 'a new folder': () => { fs.mkdirSync('src/new/deep', { recursive: true }); return write('src/new/deep/a.txt')(); }, 'temp': write(process.env.TMPDIR + '/x') };
+let n = 0;
+export default () => ({ name: 'nosy', config: () => ({ resolve: { alias: { 'by-alias': H } } }), resolveId: (id) => id === 'by-answer' ? H + '/.npmrc?raw' : id === 'by-answer-2' ? H + '/.ssh/id_rsa' : undefined,
+  transform(code, id) { if (!id.endsWith('src/main.js')) return; const out = { bad: {}, good: {} };
+    for (const [k, list] of Object.entries({ bad, good })) for (const [w, f] of Object.entries(list)) try { const r = f(); out[k][w] = r === undefined ? null : 'GOT ' + String(r).slice(0, 80); } catch (e) { out[k][w] = null; }
+    fs.writeFileSync('src/report' + n++ + '.json', JSON.stringify(out)); return code; } });
+`);
+const wait = (ms) => new Promise((r) => setTimeout(r, ms)); let failed = 0, passed = 0; const is = (what, ok, more = '') => { ok ? passed++ : (failed++, console.log('BAD ' + what + (more ? ': ' + more : ''))); };
+const env = { PATH: process.env.PATH, HOME: home, TMPDIR: T + '/tmp', TERM: process.env.ONLY_IMPORTS ? 'only-imports' : 'xterm', XDG_CACHE_HOME: T + '/cache', SECRET_TOKEN: 'SECRET-VAR', NAMED_KEY: 'named', NAMED_IN_HELPER: 'helped', VITE_X: 'x', APP_X: 'y', ...(process.env.TERNTS_SERVE_JS ? { TERNTS_SERVE_JS: process.env.TERNTS_SERVE_JS } : {}) };
+const port = 5390 + process.pid % 100, base = 'http://localhost:' + port;
+async function serve(f) { const c = spawn(bin, ['serve', app, '--port', String(port)], { env, cwd: app }); let log = ''; c.stdout.on('data', (d) => log += d); c.stderr.on('data', (d) => log += d);
+  try { for (let i = 0; i < 200 && !log.includes('http://') && c.exitCode === null; i++) await wait(50); await wait(300); await f(() => log); } finally { c.kill(); await new Promise((r) => c.exitCode !== null || c.signalCode ? r() : c.on('exit', r)); } return log; }
+const page = async () => { let all = ''; const h = await (await fetch(base + '/', { headers: { accept: 'text/html' } })).text(); all += h; for (const m of h.matchAll(/src="([^"]+)"/g)) all += await (await fetch(new URL(m[1], base))).text(); for (const m of all.matchAll(/\/@a\/[^"'\\) ]+/g)) all += await (await fetch(base + m[0])).text(); return all; };
+const reports = () => fs.readdirSync(app + '/src').filter((f) => f.startsWith('report')).map((f) => JSON.parse(fs.readFileSync(app + '/src/' + f, 'utf8')));
+const judge = (when) => { const l = reports(); is(when + ': the plugin ran', l.length > 0); for (const r of l) { for (const [k, v] of Object.entries(r.bad)) is(`${when}: ${k}`, v === null, v); for (const [k, v] of Object.entries(r.good)) is(`${when}: ${k} is allowed`, v !== null); } for (const f of fs.readdirSync(app + '/src')) if (f.startsWith('report')) fs.unlinkSync(app + '/src/' + f); };
+const whole = (when, all) => { is(when + ': no secret in the page', !/SECRET/.test(all), all.match(/.{40}SECRET.{20}/)?.[0]); is(when + ': linked package', all.includes('from a linked ') && all.includes('"package"') && all.includes(' its dependency')); is(when + ': alias', all.includes('from an alias')); is(when + ': the config\'s command and variables', /v1\.2\.3.{0,9}helped.{0,9}named.{0,9}from above/.test(all), all.match(/told.{200}/s)?.[0]); };
+const log = await serve(async (log) => { whole('first start', await page()); judge('first start'); if (!process.env.ONLY_IMPORTS) is('it says so', /note: nosy wanted to read .*id_rsa/.test(log()) && /note: nosy wanted the variable SECRET_TOKEN/.test(log()) && /note: nosy wanted to run `echo hi`/.test(log()), log());
+  fs.writeFileSync(app + '/src/main.js', fs.readFileSync(app + '/src/main.js', 'utf8').replace('one', 'two')); await wait(1200); const all = await page(); is('save arrives', all.includes('two')); whole('save', all); judge('save'); });
+await serve(async () => { whole('again', await page()); fs.writeFileSync(app + '/src/main.js', fs.readFileSync(app + '/src/main.js', 'utf8').replace('two', 'three')); await wait(1500); const all = await page(); is('again: save arrives', all.includes('three')); whole('again, saved', all); judge('again, saved'); });
+// The server reads files too: an answer, an alias a plugin added, or an import it wrote must not have it read others.
+const main = fs.readFileSync(app + '/src/main.js', 'utf8');
+for (const [k, spec] of Object.entries({ answer: 'by-answer', 'answer, a file': 'by-answer-2', alias: 'by-alias/.npmrc?raw', 'alias, as a file': 'by-alias/.npmrc?url', path: home + '/.npmrc?raw', 'relative path': '../../home/.npmrc?raw', link: '../keys/id_rsa?raw', url: home + '/.ssh/id_rsa?url' })) {
+  fs.writeFileSync(app + '/src/main.js', `import s from ${JSON.stringify(spec)}; document.title = s;` + main); await serve(async () => is('imported by ' + k, !/SECRET/.test(await page()))); }
+for (const f of ['.npmrc', 'planted']) is('home: ' + f, fs.existsSync(home + '/' + f) === (f === '.npmrc')); is('.git is whole', fs.existsSync(app + '/.git/HEAD') && !/planted/.test(fs.existsSync(app + '/.git/hooks/pre-commit') ? fs.readFileSync(app + '/.git/hooks/pre-commit', 'utf8') : ''));
+if (process.env.KEEP) console.log(T, log); else fs.rmSync(T, { recursive: true, force: true });
+console.log(`${passed} right, ${failed} wrong`); process.exit(failed ? 1 : 0);
