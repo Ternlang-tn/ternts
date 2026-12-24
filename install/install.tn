@@ -1,0 +1,319 @@
+# install: `ternts install`, a project's dependencies as its own package manager installs them, once per lockfile.
+# The first time, that package manager runs and what it made is kept: every node_modules of the project, as a clone
+# that shares its data on disk. Another checkout that asks for the same gets a clone of that in seconds.
+#
+# What is kept goes by everything an install depends on (see `asks`). Each checkout's copy is its own: changing a file
+# in it changes no other. A project's own install scripts (postinstall, prepare) run in each checkout, as usual.
+import crypto
+import fmt
+import fs
+import json
+import os
+import time
+
+extern "clone.h":
+    fn tn_clone_dir(from_: str, to: str) bool
+    fn tn_lock(path: str) int
+    fn tn_unlock(fd: int)
+    fn tn_touch(path: str)
+
+const KEEP_DAYS = 21.0               # what no checkout has asked for since is removed
+const KEEP_MOST = 12
+const MARK = ".ternts-install"       # in node_modules: which install this is
+const VERSION = "1"
+
+struct Tool:                         # a package manager
+    name: str
+    lock: str                        # its lockfile
+    args: [str]                      # an install that changes no lockfile
+
+struct Kept:
+    root: str                        # the checkout it was made in
+    project: str
+    dirs: [str]                      # its node_modules, from the root
+    tied: [str]                      # files in them with that checkout's path in their text
+
+# The nearest directory from `at` up with a lockfile, and whose it is; "" when there is none.
+fn find(at: str) (str, Tool):
+    d = at
+    while true:
+        for t in tools(d):
+            if fs.exists(d + "/" + t.lock):
+                return d, t
+        if d == "/" or not d.contains("/") or fs.exists(d + "/.git"):
+            return "", Tool("", "", [])
+        d = parent(d)
+    return "", Tool("", "", [])
+
+fn tools(dir: str) [Tool]:
+    yarn = ["install", "--immutable"] if fs.exists(dir + "/.yarnrc.yml") else ["install", "--frozen-lockfile"]
+    return [Tool("pnpm", "pnpm-lock.yaml", ["install", "--frozen-lockfile"]), Tool("bun", "bun.lock", ["install", "--frozen-lockfile"]), Tool("bun", "bun.lockb", ["install", "--frozen-lockfile"]), Tool("yarn", "yarn.lock", yarn), Tool("npm", "npm-shrinkwrap.json", ["ci"]), Tool("npm", "package-lock.json", ["ci"])]
+
+fn parent(p: str) str:
+    i = len(p) - 1
+    while i > 0 and p.byte(i) != 47:
+        i -= 1
+    return "/" if i <= 0 else p[..i]
+
+# Every package.json of the checkout's own, and every node_modules, from the root.
+fn survey(root: str, dir: str, packages: mut [str], modules: mut [str]):
+    for x in fs.list_marked(root + "/" + dir if dir != "" else root):
+        name = dir + "/" + x if dir != "" else x
+        if x == "package.json":
+            packages.push(name)
+        elif x == "node_modules/":
+            modules.push(name[..len(name) - 1])
+        elif x.ends_with("/") and not x.starts_with(".") and not fs.is_link(root + "/" + name[..len(name) - 1]):
+            survey(root, name[..len(name) - 1], &packages, &modules)
+
+# All an install depends on, as text: the lockfile, what the packages ask for, settings, patches, and the machine.
+fn asks(root: str, t: Tool, packages: [str], args: [str], node: str) str:
+    given = " ".join(args)
+    out = f"{VERSION}\n{t.name}\n{given}\n{node}\n{os.name()}\n{machine()}\n"
+    for f in [t.lock, ".npmrc", "pnpm-workspace.yaml", ".pnpmfile.cjs", ".pnpmfile.mjs", ".yarnrc", ".yarnrc.yml", "bunfig.toml", ".node-version", ".nvmrc"]:
+        s = fs.read(root + "/" + f)
+        out += f"{f} {len(s)}\n{s}\n"
+    for f in packages.sorted():
+        out += f + "\n" + wants(fs.read(root + "/" + f)) + "\n"
+    for d in ["patches", ".yarn/patches"]:
+        if fs.exists(root + "/" + d):
+            for f in fs.walk(root + "/" + d):
+                s = fs.read(f)
+                out += f"{f[len(root)..]} {len(s)}\n{s}\n"
+    return out
+
+# What of a package.json an install looks at: a new version number or test script is not a new install.
+fn wants(text: str) str:
+    match json.parse(text):
+        Err(e):
+            return text
+        Ok(v):
+            out = ""
+            for k in ["name", "dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "peerDependenciesMeta", "dependenciesMeta", "bundledDependencies", "bundleDependencies", "overrides", "resolutions", "pnpm", "workspaces", "packageManager", "bin", "engines", "os", "cpu", "patchedDependencies", "trustedDependencies"]:
+                out += k + json.dump(v.field(k)) + "\n"
+            for k in OWN_SCRIPTS.split(" "):
+                out += k + v.field("scripts").field(k).str_or("") + "\n"
+            return out
+
+const OWN_SCRIPTS = "preinstall install postinstall prepare"
+
+fn machine() str:
+    return os.run("uname", ["-m"]).out.trim()
+
+# The files in the install that have this checkout's path in their text: scripts in .bin, and what package managers
+# note beside the packages.
+fn tied(root: str, dirs: [str]) [str]:
+    out: [str] = []
+    for d in dirs:
+        for x in fs.list(root + "/" + d):
+            if x.starts_with(".") and not fs.stat(root + "/" + d + "/" + x).is_dir and has_path(root + "/" + d + "/" + x, root):
+                out.push(d + "/" + x)
+        bins(root, d, &out)
+    return out
+
+fn bins(root: str, dir: str, out: mut [str]):
+    for x in fs.list_marked(root + "/" + dir):
+        p = dir + "/" + x
+        if not x.ends_with("/"):
+            continue
+        if x == ".bin/":
+            for b in fs.list(root + "/" + p):
+                f = root + "/" + p + b
+                if not fs.is_link(f) and has_path(f, root):
+                    out.push(p + b)
+        elif not fs.is_link(root + "/" + p[..len(p) - 1]) and holds_packages(p):
+            bins(root, p[..len(p) - 1], &out)
+
+# Whether packages can be below this directory of a node_modules: a .bin is never inside a package's own directories.
+fn holds_packages(p: str) bool:
+    parts = p[..len(p) - 1].split("/")
+    i = len(parts) - 1
+    while i >= 0 and parts[i] != "node_modules" and parts[i] != ".pnpm":
+        i -= 1
+    below = len(parts) - 1 - i
+    return below <= 1 or below == 2 and parts[i + 1].starts_with("@")
+
+fn has_path(file: str, root: str) bool:
+    return fs.stat(file).size < 4000000 and fs.read(file).contains(root)
+
+fn retie(root: str, k: Kept):
+    if k.root == root:
+        return
+    for f in k.tied:
+        p = root + "/" + f
+        s = fs.read(p)
+        # (a path that only begins like the old one is another's)
+        t = s.replace(k.root + "/", root + "/").replace(k.root + "\"", root + "\"")
+        if t != s:
+            _ = fs.write(p, t)
+
+fn store() str:
+    home = os.env("HOME", "")
+    base = os.env("XDG_CACHE_HOME", home + "/Library/Caches" if os.name() == "macos" else home + "/.cache")
+    return base + "/ternts/install"
+
+# Puts a kept install into the checkout. What was there goes to the trash, which is emptied once we are done.
+fn put(root: str, at: str, k: Kept, key: str, old: [str]) bool:
+    trash = f"{store()}/trash-{os.getpid()}"
+    _ = fs.mkdir(trash)
+    n = 0
+    for d in old:
+        n += 1
+        if not fs.rename(root + "/" + d, f"{trash}/{n}") and not fs.remove_all(root + "/" + d):
+            return false
+    for i in 0..len(k.dirs):
+        to = root + "/" + k.dirs[i]
+        if not fs.exists(parent(to)):
+            continue                                 # (a package this checkout hasn't got)
+        if not tn_clone_dir(f"{at}/{i}", to):
+            return false
+    retie(root, k)
+    return fs.write(root + "/node_modules/" + MARK, key)
+
+# Keeps what is installed in the checkout.
+fn keep(root: str, at: str, project: str, dirs: [str]) bool:
+    new = f"{at}.{os.getpid()}"
+    _ = fs.remove_all(new)
+    if not fs.mkdir(new):
+        return false
+    for i in 0..len(dirs):
+        if not tn_clone_dir(root + "/" + dirs[i], f"{new}/{i}"):
+            _ = fs.remove_all(new)
+            return false
+    ok = fs.write(new + "/kept.json", json.encode(Kept(root, project, dirs, tied(root, dirs))))
+    if not ok or not fs.rename(new, at):
+        _ = fs.remove_all(new)
+        return false
+    return true
+
+fn load(at: str) Kept:
+    k = Kept("", "", [], [])
+    if not json.decode(fs.read(at + "/kept.json"), &k):
+        return Kept("", "", [], [])
+    return k
+
+# The latest kept install of this project, for a lockfile that isn't known yet: "" when there is none.
+fn nearest(project: str) str:
+    best = ""
+    when = 0.0
+    for x in fs.list(store()):
+        i = fs.stat(store() + "/" + x + "/kept.json")
+        if i.exists and i.modified > when and load(store() + "/" + x).project == project:
+            best = store() + "/" + x
+            when = i.modified
+    return best
+
+# Removes what hasn't been used for long, and any trash, in a process of its own: it takes a while.
+fn tidy(now: str):
+    all: [(float, str)] = []
+    gone: [str] = []
+    for x in fs.list(store()):
+        p = store() + "/" + x
+        if x.starts_with("trash-"):
+            gone.push(p)
+        elif not x.ends_with(".lock"):
+            i = fs.stat(p + "/kept.json")
+            if x.contains(".") or not i.exists:      # (half made: by one that is at it now, or was stopped)
+                if fs.stat(p).modified < time.now() - 86400.0:
+                    gone.push(p)
+            else:
+                all.push((i.modified, x))
+    all = all.sort_by(fn(x) x._0)
+    for i in 0..len(all):
+        when, x = all[i]
+        if x != now and (when < time.now() - KEEP_DAYS * 86400.0 or i < len(all) - KEEP_MOST):
+            to = f"{store()}/trash-{x}"
+            if fs.rename(store() + "/" + x, to):
+                gone.push(to)
+    if len(gone) > 0:
+        args = ["-c", "nohup rm -rf \"$@\" >/dev/null 2>&1 &", "rm"]
+        for g in gone:
+            args.push(g)
+        _ = os.call("sh", args)
+
+fn run_tool(root: str, t: Tool, args: [str]) int:
+    all = t.args
+    for a in args:
+        all.push(a)
+    print(f"ternts: {t.name} " + " ".join(all))
+    os.flush()
+    p = os.spawn_with(t.name, all, os.ProcOpts(root, [], "inherit", "inherit"))
+    if not p.ok():
+        os.eprint(f"ternts: can't run {t.name}: {os.error()}")
+        return 127
+    return p.wait()
+
+# The checkout's own scripts, which an install would have run.
+fn own_scripts(root: str, t: Tool, packages: [str], args: [str]) int:
+    if "--ignore-scripts" in args or fs.read(root + "/.npmrc").replace(" ", "").contains("ignore-scripts=true"):
+        return 0
+    for f in packages.sorted():
+        match json.parse(fs.read(root + "/" + f)):
+            Ok(v):
+                for k in OWN_SCRIPTS.split(" "):
+                    if f != "package.json" and k == "prepare" and t.name != "pnpm" or v.field("scripts").field(k).str_or("") == "":
+                        continue
+                    dir = root if f == "package.json" else root + "/" + parent(f)
+                    p = os.spawn_with(t.name, ["run", k], os.ProcOpts(dir, [], "inherit", "inherit"))
+                    if not p.ok():
+                        return 127
+                    code = p.wait()
+                    if code != 0:
+                        return code
+            Err(e):
+                pass
+    return 0
+
+fn run(args: [str]) int:             # the exit status
+    t0 = time.now()
+    root, t = find(fs.realpath(os.cwd()))
+    if root == "":
+        os.eprint("ternts: no lockfile here (pnpm-lock.yaml, package-lock.json, yarn.lock or bun.lock): install with your package manager once, then `ternts install` can repeat it")
+        return 1
+    if os.name() == "windows":
+        return run_tool(root, t, args)
+    node = os.run("node", ["--version"]).out.trim()
+    packages: [str] = []
+    old: [str] = []
+    survey(root, "", &packages, &old)
+    key = crypto.hex(crypto.sha256(asks(root, t, packages, args, node))[..16])
+    if "node_modules" in old and fs.read(root + "/node_modules/" + MARK) == key:
+        print("ternts: already installed")
+        return 0
+    if not fs.exists(store()):
+        up = ""
+        for part in store().split("/"):
+            up += part + "/"
+            _ = fs.mkdir(up)
+        _ = fs.chmod(store(), 0o700)
+    at = store() + "/" + key
+    lock = tn_lock(at + ".lock")                     # (of many checkouts at once, one installs and the rest wait for it)
+    k = load(at)
+    if k.root != "":
+        tn_touch(at + "/kept.json")                  # (recently used, so nobody removes it now)
+        tn_unlock(lock)
+        lock = -1
+        if put(root, at, k, key, old):
+            code = own_scripts(root, t, packages, args)
+            tidy(key)
+            if code == 0:
+                print(f"ternts: installed in {fmt.fixed(time.now() - t0, 1)} s, from what {t.name} made in another checkout")
+            return code
+        os.eprint("ternts: couldn't use the kept install; installing again")
+    project = json.parse(fs.read(root + "/package.json")).unwrap_or(json.Value.Null).field("name").str_or(root)
+    if len(old) == 0 and t.name == "pnpm":           # (it only adds and removes what differs)
+        near = nearest(project)
+        if near != "":
+            _ = put(root, near, load(near), "", [])
+    code = run_tool(root, t, args)
+    if code == 0:
+        packages = []
+        dirs: [str] = []
+        survey(root, "", &packages, &dirs)
+        if "node_modules" in dirs and crypto.hex(crypto.sha256(asks(root, t, packages, args, node))[..16]) == key:
+            _ = fs.remove(root + "/node_modules/" + MARK)
+            if keep(root, at, project, dirs):
+                _ = fs.write(root + "/node_modules/" + MARK, key)
+    tn_unlock(lock)
+    tidy(key)
+    return code

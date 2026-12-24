@@ -25,6 +25,7 @@ if (args.length === 0 || (args.length === 1 && (args[0] === '--help' || args[0] 
   ternts build SRC OUT [--esm]                a directory, without a tsconfig
   ternts dev [--warm] [-- CMD...]             build, run, and rebuild + restart on save
   ternts serve [DIR] [--port N] [--host H]    a dev server for React and TypeScript apps
+  ternts install                              the lockfile's packages, shared between checkouts
   ternts IN.ts [OUT.js]                       one file
 
 https://ternlang.dev/ts/
@@ -33,7 +34,7 @@ https://ternlang.dev/ts/
 }
 const bin = process.env.TERNTS_CLI === 'wasm' ? null : findBin(undefined, true);
 if (!bin) {
-  if (args[0] === 'serve' || args[0] === 'dev' || args.includes('--watch')) {
+  if (args[0] === 'serve' || args[0] === 'dev' || args[0] === 'install' || args.includes('--watch')) {
     const here = `${process.platform}-${process.arch}`;
     process.stderr.write(['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64', 'win32-x64'].includes(here)
       ? `ternts: ${args[0]} needs the native binary, and @ternlang/ternts-${here} isn't installed (npm leaves out an optional package it couldn't fetch): remove node_modules and the lock file, then install again.\n`

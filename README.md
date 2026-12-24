@@ -50,6 +50,7 @@ project lists it), and monorepo `projects` aren't read yet.
 
 ```sh
 ternts serve              # React + TypeScript on http://localhost:5173
+ternts install            # node_modules in seconds: a clone of what your package manager made in another checkout
 ```
 
 One binary, no Node process. It has Fast Refresh, CSS, CSS modules, SCSS, npm packages, workers,
