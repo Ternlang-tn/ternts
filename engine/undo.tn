@@ -224,6 +224,6 @@ fn twin(vm: Vm) Vm:
     v.chars = [byte(0)] * len(vm.chars)
     for i in 0..vm.ctop:
         v.chars[i] = vm.chars[i]
-    v.stack = [UNDEF] * len(vm.stack)
+    v.stack = [0] * len(vm.stack)
     v.frames = [0] * len(vm.frames)
     return v

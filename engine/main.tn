@@ -280,6 +280,7 @@ fn main():
     k = atom(&vm, "run")
     f = get(&vm, d, k)
     p = str_v(&vm, os.args()[1])
+    vm.clean = true                              # (nothing here holds an address meanwhile)
     call_fn(&vm, f, d, [p])
     ok = not vm.throwing
     if ok:

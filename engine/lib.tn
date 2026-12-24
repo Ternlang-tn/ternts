@@ -1020,6 +1020,7 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             vm.stack[base] = a0
             vm.stack[base + 1] = UNDEF
             vm.free = base + 2
+            vm.deep = max(vm.deep, base + 2)
             r = start_gen(&vm, base, 0)
             vm.free = base
             return r

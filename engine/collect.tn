@@ -346,7 +346,8 @@ fn wants_collect(vm: Vm) bool:
 fn roots(vm: Vm) [int]:
     return [vm.p_object, vm.p_function, vm.p_array, vm.p_string, vm.p_number, vm.p_boolean, vm.p_symbol, vm.p_error, vm.p_regexp, vm.p_map, vm.p_set, vm.p_weakmap, vm.p_weakset, vm.p_promise, vm.p_date, vm.p_gen, vm.p_iter, vm.p_bytes, vm.p_bigint, vm.p_asyncgen, vm.global, vm.dollar]
 
-const NURSERY = 1048576              # words made between two small collections
+const NURSERY = 262144               # words made between two small collections, at least; half of what is old,
+const NURSERY_MOST = 1048576         #   at most this
 
 fn collect(vm: mut Vm):                          # all of it
     collect_from(&vm, 0, FIRST, 0)
@@ -384,8 +385,9 @@ fn grow_old(vm: mut Vm):
     vm.gen = true
     vm.mark = vm.top
     vm.cold = vm.ctop
-    vm.limit = vm.top + NURSERY
-    vm.climit = vm.ctop + NURSERY * 8
+    fresh = min(NURSERY_MOST, max(NURSERY, (vm.top - FIRST) / 2))
+    vm.limit = vm.top + fresh
+    vm.climit = vm.ctop + fresh * 8
     if vm.poison:                                # tests: far more often than it pays
         vm.limit = vm.top + max(1000, os.env("JS_POISON", "").to_int(0))
 
@@ -487,8 +489,9 @@ fn collect_from(vm: mut Vm, used: int, base: int, cbase: int):
     words = (vm.top - base) / 64 + 1
     pieces = (vm.ctop - cbase) / 512 + 1
     g = Live(base, cbase, [0] * words, [0] * words, [0] * pieces, [0] * pieces, [], [], [])
-    for i in used..len(vm.stack):                # nothing is there, but what was could be taken for something
+    for i in used..max(used, vm.deep):           # nothing is there, but what was could be taken for something
         vm.stack[i] = UNDEF
+    vm.deep = used
     if used == 0:
         vm.error = UNDEF
     find_live(&vm, &g, used)

@@ -32,6 +32,7 @@ fn push_frame(vm: mut Vm, pc: int, fp: int, dst: int, base: int, argc: int, flag
     vm.frames[q + 5] = target
     vm.sp += 1
     argv = vm.finfo[f * 8 + 4]
+    vm.deep = max(vm.deep, base + 2 + max(argc, vm.finfo[f * 8 + 1]))
     a = UNDEF
     if argv >= 0:
         a = array_v(&vm, vm.stack[base + 2..base + 2 + argc])
@@ -80,6 +81,7 @@ fn invoke(vm: mut Vm, f0: int, this0: int, args0: [int], target0: int) int:     
     for i in 0..len(args):
         vm.stack[base + 2 + i] = args[i]
     n = len(args)
+    vm.deep = max(vm.deep, base + 2 + n)
     if class_of(vm, f) == C_NATIVE:
         vm.stack[base + 1] = this
         vm.free = base + 2 + n
@@ -216,6 +218,7 @@ fn resume(vm: mut Vm, o: int, mode: int, v: int) (bool, int):
         return true, UNDEF
     for i in 0..n + 2:
         vm.stack[base + i] = vm.heap[g + GN_REGS + i]
+    vm.deep = max(vm.deep, base + 2 + n)
     q = vm.sp * FR
     id = vm.heap[g + 2]
     vm.frames[q] = 0
@@ -520,6 +523,9 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                 continue
             OP_JMP:
                 pc += c
+                if c < 0 and wants_collect(vm) and vm.busy == 0:       # (a loop may call no functions)
+                    vm.pc = pc
+                    tidy(&vm, fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1])
                 continue
             OP_JF:
                 v = vm.stack[a]
