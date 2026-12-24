@@ -133,8 +133,15 @@ struct Vm:
     error: int
     jobs: [int]                      # promise callbacks waiting: [kind, a, b, c, d]
     # the compiled program (compile.tn)
-    toks, tpos: [int]                # tokens; position | partner << 32
-    src: str
+    toks, tpos: [int]                # the window: one source's tokens; position | partner << 32
+    src: str                         # and its text
+    cur: int                         # which one, or -1
+    tok0: int                        # its first token's number: tokens are numbered through all sources
+    tok_end: int                     # the next source's
+    resting: [int]                   # sources with tokens outside the window, oldest first: which, when it left
+    rest_n: int                      # how many tokens they have
+    rest_max: int
+    moves: int                       # of the window
     srcs: [Source]
     fns: [Fn]
     scopes: [Scope]
@@ -189,12 +196,19 @@ struct Vm:
     now_low, mono_low: float         # its clocks give no less than these: waiting for a timer moves them on
     mono: float                      # what its clock is ahead of the machine's: it goes on where a kept engine stopped (snap.tn)
     lock: Lock
+    texts: [byte]                    # the sources' texts of the image it started from (image.tn)
 
-struct Source:
+struct Source:                       # a file: its text and tokens (lex.tn: at most one is in the window)
     name: str
-    tok0: int
-    pos0: int
+    tok0: int                        # the number of its first token (one before the first that says something)
+    num0: int                        # where its numbers are in nums
+    text: str
+    toks, tpos: [int]                # not while it is in the window, or cold
+    patch: [int]                     # tokens written over since: place, token
+    cold: bool                       # its tokens were dropped: they're made again from the text when needed
+    left: int                        # when it left the window
     starts: [int]                    # of its lines, once asked
+    place, size: int                  # its text is still in vm.texts, there
 
 struct Fn:                           # a function, compiled when it is first called
     code: int                        # -1: not yet
@@ -235,7 +249,7 @@ fn new_vm() Vm:
     return vm_with([0] * 268435456, [byte(0)] * 1073741824)
 
 fn vm_with(heap: [int], chars: [byte]) Vm:       # (such big arrays are free only while nothing of their size was given back)
-    return Vm(heap, FIRST, 0, [], 0, [], Mark(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), [], false, [], [], [], 0, 0, false, false, chars, 0, [0] * 1048576, 0, [0] * 262144, 0, [], [], [], [0] * 32768, [], 1, [], [], [-1] * 65536, 0, [], {}, [], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, UNDEF, [], [], [], "", [], [], [], [], [], [], [], 0, false, false, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, [], 0, [-1] * 4096, 0, 0, 0, 0, 0, "", 88172645463325252, [], {}, {}, {}, 0, {}, false, 0, 16, FIRST + 524288, 4194304, [], 0, false, false, [], [], [], 0, 0, 0, 0, [], os.cwd(), false, [], {}, [], false, 0.0, 0.0, 0.0, no_lock())
+    return Vm(heap, FIRST, 0, [], 0, [], Mark(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), [], false, [], [], [], 0, 0, false, false, chars, 0, [0] * 1048576, 0, [0] * 262144, 0, [], [], [], [0] * 32768, [], 1, [], [], [-1] * 65536, 0, [], {}, [], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, UNDEF, [], [], [], "", -1, 0, 1, [], 0, 0, 0, [], [], [], [], [], [], [], 0, false, false, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, [], 0, [-1] * 4096, 0, 0, 0, 0, 0, "", 88172645463325252, [], {}, {}, {}, 0, {}, false, 0, 16, FIRST + 524288, 4194304, [], 0, false, false, [], [], [], 0, 0, 0, 0, [], os.cwd(), false, [], {}, [], false, 0.0, 0.0, 0.0, no_lock(), [])
 
 # ---------------------------------------------------------------- values
 

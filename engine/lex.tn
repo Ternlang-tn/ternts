@@ -122,20 +122,20 @@ fn atom_src(vm: mut Vm, a: int, b: int, h: int) int:     # an ASCII name in the 
 
 # May a value end with this token (so that a "/" after it divides)?
 fn ends_value(vm: Vm, first: int, cond: bool) bool:
-    k = len(vm.toks) - 1
+    k = last_tok(vm)
     if k < first:
         return false
-    t = vm.toks[k]
+    t = vm.toks[k - vm.tok0]
     v = t >> 8
     match t & 15:
         T_OP:
             if v == 41:
                 return not cond
             if v == 125:
-                return is_object(vm, first, vm.tpos[k] >> 32)
+                return is_object(vm, first, vm.tpos[k - vm.tok0] >> 32)
             return v == 93 or v == O_INC or v == O_DEC
         T_NAME:
-            if k > first and vm.toks[k - 1] & 15 == T_OP and (vm.toks[k - 1] >> 8 == 46 or vm.toks[k - 1] >> 8 == O_QDOT):
+            if k > first and vm.toks[k - 1 - vm.tok0] & 15 == T_OP and (vm.toks[k - 1 - vm.tok0] >> 8 == 46 or vm.toks[k - 1 - vm.tok0] >> 8 == O_QDOT):
                 return true
             return v > K_WITH or v == K_THIS or v == K_SUPER or v == K_NULL or v == K_TRUE or v == K_FALSE
         T_HEAD:
@@ -149,7 +149,7 @@ fn ends_value(vm: Vm, first: int, cond: bool) bool:
 fn is_object(vm: Vm, first: int, i: int) bool:
     if i <= first:
         return false
-    t = vm.toks[i - 1]
+    t = vm.toks[i - 1 - vm.tok0]
     v = t >> 8
     if t & 15 == T_OP:
         return not (v == 41 or v == 59 or v == 123 or v == 125 or v == O_ARROW)
@@ -157,25 +157,148 @@ fn is_object(vm: Vm, first: int, i: int) bool:
         return v == K_RETURN or v == K_TYPEOF or v == K_VOID or v == K_DELETE or v == K_IN or v == K_INSTANCEOF or v == K_AWAIT or v == K_YIELD or v == K_THROW or v == K_DEFAULT or v == K_CASE
     return false
 
-fn js_error(vm: mut Vm, at: int, what: str):
-    k = 0
-    while k + 1 < len(vm.srcs) and vm.srcs[k + 1].pos0 <= at:
-        k += 1
+fn js_error(vm: mut Vm, at: int, what: str):     # at a place in the window's text
+    if vm.throwing:                              # (the first one counts)
+        return
     line = 1
-    for i in vm.srcs[k].pos0..min(at, len(vm.src)):
+    for i in 0..min(at, len(vm.src)):
         if vm.src.byte(i) == 10:
             line += 1
-    throw_error(&vm, "SyntaxError", f"{what} ({vm.srcs[k].name}:{line})")
+    here = vm.tok0
+    throw_error(&vm, "SyntaxError", f"{what} ({vm.srcs[vm.cur].name}:{line})")
+    look_at(&vm, here)                           # (making the error may have compiled something)
+
+# ---------------------------------------------------------------- sources
+#
+# A program's tokens take four times the room of its text, and most of its functions are never called: so only what
+# was looked at lately keeps them. The compiler sees one source at a time, through the window (vm.toks, tpos, src);
+# `look_at` moves it. Tokens keep their numbers when they're made again.
+
+const RESTING = 524288                           # tokens kept outside the window: 8 MB
+
+fn source_at(vm: Vm, tok: int) int:
+    lo = 0
+    hi = len(vm.srcs)
+    while hi - lo > 1:
+        mid = (lo + hi) / 2
+        if vm.srcs[mid].tok0 <= tok:
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+fn last_tok(vm: Vm) int:
+    return vm.tok0 + len(vm.toks) - 1
+
+fn set_tok(vm: mut Vm, i: int, t: int):
+    vm.toks[i - vm.tok0] = t
+    vm.srcs[vm.cur].patch.push(i - vm.tok0)
+    vm.srcs[vm.cur].patch.push(t)
+
+fn look_at(vm: mut Vm, tok: int):                # moves the window to the source with this token
+    if vm.cur >= 0 and tok >= vm.tok0 and tok < vm.tok0 + len(vm.toks):
+        return
+    k = source_at(vm, tok)
+    put_away(&vm)
+    if vm.srcs[k].cold:
+        wake(&vm, k)
+        vm.rest_max += len(vm.srcs[k].toks)      # (so that no program spends its time on this)
+    else:
+        vm.rest_n -= len(vm.srcs[k].toks)
+    open_window(&vm, k)
+    vm.toks = vm.srcs[k].toks
+    vm.tpos = vm.srcs[k].tpos
+    vm.srcs[k].toks = []
+    vm.srcs[k].tpos = []
+
+fn need_text(vm: mut Vm, k: int):
+    if vm.srcs[k].size > 0:
+        vm.srcs[k].text = vm.texts[vm.srcs[k].place..vm.srcs[k].place + vm.srcs[k].size].to_str()
+        vm.srcs[k].size = 0
+
+fn open_window(vm: mut Vm, k: int):
+    vm.cur = k
+    vm.tok0 = vm.srcs[k].tok0
+    need_text(&vm, k)
+    vm.src = vm.srcs[k].text
+
+fn put_away(vm: mut Vm):
+    k = vm.cur
+    if k < 0:
+        return
+    vm.moves += 1
+    vm.srcs[k].toks = vm.toks
+    vm.srcs[k].tpos = vm.tpos
+    vm.srcs[k].left = vm.moves
+    vm.resting.push(k)
+    vm.resting.push(vm.moves)
+    vm.rest_n += len(vm.toks)
+    vm.toks = []
+    vm.tpos = []
+    vm.cur = -1
+    if vm.rest_n > max(vm.rest_max, RESTING):
+        rest_less(&vm, max(vm.rest_max, RESTING) / 2)
+
+fn rest_less(vm: mut Vm, most: int):             # drops the tokens of what was looked at longest ago
+    i = 0
+    while i < len(vm.resting) and vm.rest_n > most:
+        k = vm.resting[i]
+        if k < len(vm.srcs) and k != vm.cur and vm.srcs[k].left == vm.resting[i + 1] and not vm.srcs[k].cold:
+            vm.rest_n -= len(vm.srcs[k].toks)
+            vm.srcs[k].toks = []
+            vm.srcs[k].tpos = []
+            vm.srcs[k].cold = true
+        i += 2
+    vm.resting = vm.resting[i..]
+
+fn wake(vm: mut Vm, k: int):                     # makes its tokens again; the window stays where it is
+    toks = vm.toks
+    tpos = vm.tpos
+    tok0 = vm.tok0
+    src = vm.src
+    cur = vm.cur
+    vm.toks = []
+    vm.tpos = []
+    open_window(&vm, k)
+    scan(&vm, true)
+    for i in 0..len(vm.srcs[k].patch) / 2:
+        vm.toks[vm.srcs[k].patch[i * 2]] = vm.srcs[k].patch[i * 2 + 1]
+    vm.srcs[k].toks = vm.toks
+    vm.srcs[k].tpos = vm.tpos
+    vm.srcs[k].cold = false
+    vm.toks = toks
+    vm.tpos = tpos
+    vm.tok0 = tok0
+    vm.src = src
+    vm.cur = cur
+
+fn forget_sources(vm: mut Vm, n: int):           # all but the first n
+    if vm.cur >= n:
+        vm.cur = -1
+        vm.toks = []
+        vm.tpos = []
+        vm.src = ""
+    while len(vm.srcs) > n:
+        vm.tok_end = vm.srcs[len(vm.srcs) - 1].tok0
+        vm.rest_n -= len(vm.srcs[len(vm.srcs) - 1].toks)
+        vm.srcs.pop()
 
 # Adds a source's tokens to the program's; returns the first one's number.
 fn tokenize(vm: mut Vm, name: str, text_: str) int:
-    base = len(vm.src)
-    vm.src += text_
-    vm.src += "\n"
-    first = len(vm.toks)
-    vm.srcs.push(Source(name, first, base, []))
+    put_away(&vm)
+    vm.srcs.push(Source(name, vm.tok_end, len(vm.nums), text_ + "\n", [], [], [], false, 0, [], 0, 0))
+    open_window(&vm, len(vm.srcs) - 1)
+    scan(&vm, false)
+    vm.tok_end = vm.tok0 + len(vm.toks)
+    return vm.tok0 + 1
+
+fn scan(vm: mut Vm, again: bool):                # the window's text into tokens; `again`: its numbers are known
+    first = vm.tok0 + 1
+    num = vm.srcs[vm.cur].num0
+    vm.toks.push(T_EOF)
+    vm.tpos.push(0)
     n = len(vm.src)
-    i = base
+    i = 0
     open: [int] = []
     cond = false
     nl = 0
@@ -208,14 +331,14 @@ fn tokenize(vm: mut Vm, name: str, text_: str) int:
                 i += space_at(vm.src, i)
             else:
                 break
-        k = len(vm.toks)
+        k = vm.tok0 + len(vm.toks)
         if i >= n:
             vm.toks.push(T_EOF | NL)
             vm.tpos.push(n)
             if len(open) > 0:
-                p = vm.tpos[open[len(open) - 1]] & LOW32
+                p = vm.tpos[open[len(open) - 1] - vm.tok0] & LOW32
                 js_error(&vm, p, f"a bracket is never closed at `{vm.src[p..min(p + 40, n)].split("\n")[0]}`")
-            return first
+            return
         c = vm.src.byte(i)
         a = i
         kind = T_OP
@@ -246,8 +369,10 @@ fn tokenize(vm: mut Vm, name: str, text_: str) int:
             x, e, big = number_at(vm.src, i)
             i = e
             kind = T_BIGN if big else T_NUM
-            v = len(vm.nums)
-            vm.nums.push(x)
+            v = num
+            num += 1
+            if not again:
+                vm.nums.push(x)
         elif c == 34 or c == 39:
             i += 1
             esc = false
@@ -260,7 +385,7 @@ fn tokenize(vm: mut Vm, name: str, text_: str) int:
             s = cook(vm.src, a + 1, i) if esc else vm.src[a + 1..i]
             v = atom(&vm, s)
             i += 1
-        elif c == 96 or (c == 125 and len(open) > 0 and vm.toks[open[len(open) - 1]] & 15 == T_HEAD):
+        elif c == 96 or (c == 125 and len(open) > 0 and vm.toks[open[len(open) - 1] - vm.tok0] & 15 == T_HEAD):
             i += 1
             while i < n and vm.src.byte(i) != 96 and not (vm.src.byte(i) == 36 and vm.src.byte(i + 1) == 123):
                 if vm.src.byte(i) == 92:
@@ -268,14 +393,14 @@ fn tokenize(vm: mut Vm, name: str, text_: str) int:
                 i += 1
             if i >= n:
                 js_error(&vm, a, "unterminated template")
-                return first
+                return
             head = vm.src.byte(i) == 36
             i += 2 if head else 1
             kind = T_HEAD if head else T_TPL
             v = 1 if c == 125 else 0
             if c == 125:
                 o = open.pop()
-                vm.tpos[o] = (vm.tpos[o] & LOW32) | (k << 32)
+                vm.tpos[o - vm.tok0] = (vm.tpos[o - vm.tok0] & LOW32) | (k << 32)
             if head:
                 open.push(k)
         elif c == 35:
@@ -304,7 +429,7 @@ fn tokenize(vm: mut Vm, name: str, text_: str) int:
                     in_set = false
                 elif d == 10:
                     js_error(&vm, a, "a regular expression is never closed")
-                    return first
+                    return
                 i += 1
             i += 1
             while IDS.byte(vm.src.byte(i)) != 48:
@@ -324,15 +449,14 @@ fn tokenize(vm: mut Vm, name: str, text_: str) int:
         elif v == 41 or v == 93 or v == 125:
             if len(open) == 0:
                 js_error(&vm, a, "a bracket that was never opened")
-                return first
+                return
             o = open.pop()
-            vm.tpos[o] = (vm.tpos[o] & LOW32) | (k << 32)
-            vm.tpos[k] = a | (o << 32)
+            vm.tpos[o - vm.tok0] = (vm.tpos[o - vm.tok0] & LOW32) | (k << 32)
+            vm.tpos[k - vm.tok0] = a | (o << 32)
             if v == 41:
-                p = vm.toks[o - 1] if o > first else 0
+                p = vm.toks[o - 1 - vm.tok0] if o > first else 0
                 w = p >> 8
-                cond = p & 15 == T_NAME and (w == K_IF or w == K_WHILE or w == K_FOR or w == K_WITH) and not (o - 1 > first and vm.toks[o - 2] & 15 == T_OP and vm.toks[o - 2] >> 8 == 46)
-    return first
+                cond = p & 15 == T_NAME and (w == K_IF or w == K_WHILE or w == K_FOR or w == K_WITH) and not (o - 1 > first and vm.toks[o - 2 - vm.tok0] & 15 == T_OP and vm.toks[o - 2 - vm.tok0] >> 8 == 46)
 
 fn op_at(s: str, i: int) (int, int):
     c = s.byte(i)

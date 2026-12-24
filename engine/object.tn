@@ -53,16 +53,19 @@ fn place(vm: mut Vm, pc: int) str:                   # an instruction's file:lin
     t = vm.lines[pc - 1]
     return place_of(&vm, t)
 
-fn place_of(vm: mut Vm, tok: int) str:
-    k = 0
-    while k + 1 < len(vm.srcs) and vm.srcs[k + 1].tok0 <= tok:
-        k += 1
-    p = vm.tpos[min(tok, len(vm.tpos) - 1)] & LOW32
+fn place_of(vm: mut Vm, tok: int) str:           # (also asked in the middle of compiling: the window stays)
+    if tok < 1 or len(vm.srcs) == 0:
+        return "native"
+    k = source_at(vm, tok)
+    if k != vm.cur and vm.srcs[k].cold:
+        wake(&vm, k)
+    at = tok - vm.srcs[k].tok0
+    p = (vm.tpos[min(at, len(vm.tpos) - 1)] if k == vm.cur else vm.srcs[k].tpos[min(at, len(vm.srcs[k].tpos) - 1)]) & LOW32
     if len(vm.srcs[k].starts) == 0:              # where its lines start, once
-        s = [vm.srcs[k].pos0]
-        end = vm.srcs[k + 1].pos0 if k + 1 < len(vm.srcs) else len(vm.src)
-        for i in vm.srcs[k].pos0..end:
-            if vm.src.byte(i) == 10:
+        s = [0]
+        need_text(&vm, k)
+        for i in 0..len(vm.srcs[k].text):
+            if vm.srcs[k].text.byte(i) == 10:
                 s.push(i + 1)
         vm.srcs[k].starts = s
     lo = 0

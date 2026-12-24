@@ -5,7 +5,7 @@ const F_ESM = 8192                   # an ES module's body: stops once its funct
 
 fn blank_tokens(vm: mut Vm, a: int, b: int):     # they become ";"
     for i in a..b:
-        vm.toks[i] = (vm.toks[i] & NL) | T_OP | (59 << 8)
+        set_tok(&vm, i, (vm.toks[i - vm.tok0] & NL) | T_OP | (59 << 8))
 
 fn push_name(vm: mut Vm, s: int, name: int, kind: int, reg: int):
     k = len(vm.scopes[s].names)
@@ -53,7 +53,7 @@ fn load_esm(vm: mut Vm, name: str, src: str) int:
     first = tokenize(&vm, name, src)
     if vm.throwing:
         return UNDEF
-    end = len(vm.toks) - 1
+    end = last_tok(vm)
     from_ = atom(&vm, "from")
     with_ = K_WITH
     assert_ = atom(&vm, "assert")
@@ -69,7 +69,7 @@ fn load_esm(vm: mut Vm, name: str, src: str) int:
     mine: [int] = []                             # name outside, name here
     i = first
     while i < end:
-        t = vm.toks[i]
+        t = vm.toks[i - vm.tok0]
         k = t & 15
         if k == T_HEAD:
             while kind_at(vm, i) == T_HEAD:
@@ -161,8 +161,8 @@ fn load_esm(vm: mut Vm, name: str, src: str) int:
                     j = 0
                 if default and j == 0:           # %default = ...
                     append(&mine, [K_DEFAULT, default_])
-                    vm.toks[a] = (vm.toks[a] & NL) | T_NAME | (default_ << 8)
-                    vm.toks[a + 1] = T_OP | (61 << 8)
+                    set_tok(&vm, a, (vm.toks[a - vm.tok0] & NL) | T_NAME | (default_ << 8))
+                    set_tok(&vm, a + 1, T_OP | (61 << 8))
                 else:
                     blank_tokens(&vm, a, i)
                 continue

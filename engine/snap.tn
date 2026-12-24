@@ -122,19 +122,33 @@ fn frozen(v: Vm, key: str) str:
     o = Ice(binary.writer(), "", 0, key, false)
     put_text(&o, v.chars[..v.ctop].to_str())
     put_ints(&o, v.heap, v.top)
-    for xs in [v.code, v.lines, v.toks, v.tpos, v.ic, v.wide_ic, v.atom_val, v.atom_idx, v.atom_tab, v.finfo]:
-        put_ints(&o, xs, len(xs))
-    put_text(&o, v.src)
-    put_ints(&o, v.nums.map(fn(x) math.bits(x)), len(v.nums))
     r = v
+    put_away(&r)
+    r.src = ""
+    toks: [int] = []                             # all sources' tokens and texts one after another, and how long each is
+    tpos: [int] = []
+    text = ""
+    for k in 0..len(r.srcs):
+        need_text(&r, k)
+        toks.push(len(r.srcs[k].toks) | (len(r.srcs[k].text) << 32))
+    for k in 0..len(r.srcs):
+        append(&toks, r.srcs[k].toks)
+        append(&tpos, r.srcs[k].tpos)
+        text += r.srcs[k].text
+        r.srcs[k].toks = []
+        r.srcs[k].tpos = []
+        r.srcs[k].text = ""
+    r.texts = []
+    for xs in [v.code, v.lines, toks, tpos, v.ic, v.wide_ic, v.atom_val, v.atom_idx, v.atom_tab, v.finfo]:
+        put_ints(&o, xs, len(xs))
+    put_text(&o, text)
+    put_ints(&o, v.nums.map(fn(x) math.bits(x)), len(v.nums))
     r.heap = []
     r.chars = []
     r.stack = []
     r.frames = []
     r.code = []
     r.lines = []
-    r.toks = []
-    r.tpos = []
     r.ic = []
     r.wide_ic = []
     r.atom_val = []
@@ -207,15 +221,24 @@ fn thawed(s: str, key: str) [Vm]:                # [] when it isn't one, or not 
     n.frames = big.frames
     n.code = p[0].xs
     n.lines = p[1].xs
-    n.toks = p[2].xs
-    n.tpos = p[3].xs
     n.ic = p[4].xs
     n.wide_ic = p[5].xs
     n.atom_val = p[6].xs
     n.atom_idx = p[7].xs
     n.atom_tab = p[8].xs
     n.finfo = p[9].xs
-    n.src = text
+    many = len(n.srcs)
+    x = many
+    y = 0
+    z = 0
+    for k in 0..many:
+        c = p[2].xs[k] & LOW32
+        n.srcs[k].toks = p[2].xs[x..x + c]
+        n.srcs[k].tpos = p[3].xs[y..y + c]
+        n.srcs[k].text = text[z..z + (p[2].xs[k] >> 32)]
+        x += c
+        y += c
+        z += p[2].xs[k] >> 32
     n.nums = nums.xs.map(fn(x) math.from_bits(x))
     n.mono -= float(time.mono_ns()) / 1000000.0
     grow_old(&n)                                   # (it was collected just before: all of it is alive)
@@ -244,17 +267,6 @@ fn snap_file(h: Host) str:                       # (the engine holds full paths:
 # before it keeps the engine, so the one that is woken needn't. A wrong one is only work done for nothing.
 fn warm_file(h: Host) str:
     return h.dir + "/warm/" + h.first
-
-fn source_at(vm: Vm, tok: int) int:
-    lo = 0
-    hi = len(vm.srcs)
-    while hi - lo > 1:
-        mid = (lo + hi) / 2
-        if vm.srcs[mid].tok0 <= tok:
-            lo = mid
-        else:
-            hi = mid
-    return lo
 
 fn keep_warm(h: mut Host):
     if h.dir == "" or h.session == "" or h.woken or len(h.vm) == 0 or len(h.vm[0].compiled) <= h.warmed:

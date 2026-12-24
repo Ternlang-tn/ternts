@@ -179,29 +179,29 @@ struct Cc:
 # ---------------------------------------------------------------- tokens
 
 fn kind_at(vm: Vm, i: int) int:
-    return vm.toks[i] & 15
+    return vm.toks[i - vm.tok0] & 15
 
 fn val_at(vm: Vm, i: int) int:
-    return vm.toks[i] >> 8
+    return vm.toks[i - vm.tok0] >> 8
 
 fn op_is(vm: Vm, i: int, op: int) bool:
-    t = vm.toks[i]
+    t = vm.toks[i - vm.tok0]
     return t & 15 == T_OP and t >> 8 == op
 
 fn kw_is(vm: Vm, i: int, kw: int) bool:
-    t = vm.toks[i]
+    t = vm.toks[i - vm.tok0]
     return t & 15 == T_NAME and t >> 8 == kw
 
 fn nl_at(vm: Vm, i: int) bool:
-    return vm.toks[i] & NL != 0
+    return vm.toks[i - vm.tok0] & NL != 0
 
-fn mate(vm: Vm, i: int) int:
-    return vm.tpos[i] >> 32
+fn mate(vm: Vm, i: int) int:                     # the other bracket; the window's first token, an end, when there is none
+    return max(vm.tpos[i - vm.tok0] >> 32, vm.tok0)
 
 fn after_dot(vm: Vm, i: int) bool:
     if i == 0:
         return false
-    t = vm.toks[i - 1]
+    t = vm.toks[i - 1 - vm.tok0]
     return t & 15 == T_OP and (t >> 8 == 46 or t >> 8 == O_QDOT)
 
 # One past an assignment expression that starts at i.
@@ -210,7 +210,7 @@ fn expr_end(vm: Vm, start: int) int:
     asks = 0
     value = false                                # the token before ends a value
     while true:
-        t = vm.toks[i]
+        t = vm.toks[i - vm.tok0]
         k = t & 15
         v = t >> 8
         if k == T_EOF:
@@ -255,7 +255,7 @@ fn expr_end(vm: Vm, start: int) int:
             i += 1
             value = true
             continue
-        if k == T_TPL and vm.src.byte(vm.tpos[i] & LOW32) == 125:
+        if k == T_TPL and vm.src.byte(vm.tpos[i - vm.tok0] & LOW32) == 125:
             return i
         if k == T_NAME and not after_dot(vm, i):
             if value and t & NL != 0 and (v == K_FUNCTION or v == K_CLASS or op_is(vm, i + 1, O_ARROW)):
@@ -300,7 +300,7 @@ fn class_open(vm: Vm, i: int) int:               # the "{" of the class at i
 
 # One past the function or class that starts at token i, or 0 when none does.
 fn skip_fn(vm: Vm, i: int) int:
-    t = vm.toks[i]
+    t = vm.toks[i - vm.tok0]
     if t & 15 == T_NAME:
         v = t >> 8
         if v == K_FUNCTION or v == K_CLASS:
@@ -320,7 +320,7 @@ fn skip_fn(vm: Vm, i: int) int:
         if op_is(vm, m, O_ARROW):
             return arrow_end(vm, m + 1)
         if op_is(vm, m, 123) and i > 0:
-            p = vm.toks[i - 1]
+            p = vm.toks[i - 1 - vm.tok0]
             k = p & 15
             w = p >> 8
             if k == T_TEXT or k == T_NUM or k == T_PRIV or (k == T_OP and w == 93) or (k == T_NAME and not (w == K_IF or w == K_FOR or w == K_WHILE or w == K_SWITCH or w == K_CATCH or w == K_WITH)):
@@ -339,7 +339,7 @@ fn nested_names(vm: Vm, a: int, b: int) {int: bool}:
             i += 1
             continue
         while i < e:
-            t = vm.toks[i]
+            t = vm.toks[i - vm.tok0]
             if t & 15 == T_NAME and not after_dot(vm, i):
                 out[t >> 8] = true
                 if t >> 8 == K_EVAL and op_is(vm, i + 1, 40):
@@ -399,7 +399,7 @@ fn vars_in(vm: Vm, a: int, b: int, out: mut [int]):      # `var`s of a function'
 fn starts_statement(vm: Vm, i: int, first: int) bool:
     if i == first:
         return true
-    t = vm.toks[i - 1]
+    t = vm.toks[i - 1 - vm.tok0]
     v = t >> 8
     if t & 15 == T_OP and (v == 59 or v == 125 or v == 123):
         return true
@@ -409,7 +409,7 @@ fn starts_statement(vm: Vm, i: int, first: int) bool:
 fn block_names(vm: Vm, a: int, b: int, names: mut [int], funcs: mut [int]):
     i = a
     while i < b:
-        t = vm.toks[i]
+        t = vm.toks[i - vm.tok0]
         if t & 15 == T_NAME and not after_dot(vm, i):
             v = t >> 8
             if v == K_CONST or (v == K_LET and (kind_at(vm, i + 1) == T_NAME or op_is(vm, i + 1, 91) or op_is(vm, i + 1, 123))):
@@ -439,7 +439,7 @@ fn changes(vm: Vm, i: int, b: int) bool:
     if b - i > 400:
         return true
     for k in i..b:
-        t = vm.toks[k]
+        t = vm.toks[k - vm.tok0]
         if t & 15 == T_OP and (t >> 8 == 61 or t >> 8 == O_INC or t >> 8 == O_DEC or t >> 8 >= O_SET):
             return true
         if t & 15 == T_NAME and (t >> 8 == K_AWAIT or t >> 8 == K_YIELD):
@@ -550,7 +550,7 @@ fn load_atom(vm: mut Vm, c: mut Cc, dst: int, a: int):
 fn fail_at(vm: mut Vm, c: mut Cc, what: str):
     if not c.failed:
         c.failed = true
-        p = vm.tpos[c.i] & LOW32
+        p = vm.tpos[c.i - vm.tok0] & LOW32
         near = vm.src[p..min(p + 30, len(vm.src))].split("\n")[0]
         js_error(&vm, p, f"{what} at `{near}`")
     c.i = vm.fns[c.fn_].finish
@@ -743,7 +743,7 @@ fn atom_text(vm: mut Vm, a: int) str:
 fn is_strict(vm: mut Vm, start: int) bool:       # does the body at `start` say "use strict"?
     i = start
     while kind_at(vm, i) == T_TEXT:
-        if vm.src[vm.tpos[i] & LOW32..].starts_with("\"use strict\"") or vm.src[vm.tpos[i] & LOW32..].starts_with("'use strict'"):
+        if vm.src[vm.tpos[i - vm.tok0] & LOW32..].starts_with("\"use strict\"") or vm.src[vm.tpos[i - vm.tok0] & LOW32..].starts_with("'use strict'"):
             return true
         i += 1
         if op_is(vm, i, 59):
@@ -836,6 +836,7 @@ fn is_arrow(vm: Vm, i: int) bool:
 
 fn compile_fn(vm: mut Vm, id: int):
     f = vm.fns[id]
+    look_at(&vm, f.body)
     c = Cc(f.params, id, f.kind, -1, 0, 0, [], [], -1, 0, [], -1, {}, 0, 0, 0, [], false, [], -1)
     from_ = f.params if f.params > 0 else f.body
     if f.kind & F_FIELDS != 0:
@@ -1014,7 +1015,7 @@ fn compile_fn(vm: mut Vm, id: int):
             c.nreg = t
         while c.i < end and not c.failed:
             statement(&vm, &c)
-        c.i = min(c.i, len(vm.toks) - 1)
+        c.i = min(c.i, last_tok(vm))
         if c.result >= 0:
             r = c.result
             emit(vm, &c, OP_RET, r, 0, 0)
@@ -1041,7 +1042,7 @@ fn mentions(vm: Vm, a: int, b: int, name: int) bool:     # outside inner functio
         return true                              # (a constructor nobody wrote passes its arguments on)
     i = a
     while i < b:
-        t = vm.toks[i]
+        t = vm.toks[i - vm.tok0]
         if t & 15 == T_NAME:
             v = t >> 8
             if v == name and not after_dot(vm, i):
@@ -1123,7 +1124,7 @@ fn new_ctl(kind: int, labels: [int], reg: int) Ctl:
     return Ctl(kind, labels, [], [], reg, [])
 
 fn statement(vm: mut Vm, c: mut Cc):
-    t = vm.toks[c.i]
+    t = vm.toks[c.i - vm.tok0]
     k = t & 15
     v = t >> 8
     regs = c.nreg
@@ -1322,7 +1323,7 @@ fn begin(c: mut Cc, kind: int):
 
 fn void(vm: mut Vm, c: mut Cc):                  # an expression whose value nobody wants
     if kind_at(vm, c.i) == T_NAME and (op_is(vm, c.i + 1, O_INC) or op_is(vm, c.i + 1, O_DEC)):
-        e = vm.toks[c.i + 2]
+        e = vm.toks[c.i + 2 - vm.tok0]
         if e & 15 == T_OP and (e >> 8 == 59 or e >> 8 == 41):
             k, a, b = lookup(vm, c, val_at(vm, c.i))
             if k == 0:
@@ -1347,7 +1348,7 @@ fn shape_of(vm: Vm, a: int, b: int) (int, [int]):
         return 0, none
     i = a
     while i < b:
-        t = vm.toks[i]
+        t = vm.toks[i - vm.tok0]
         k = t & 15
         v = t >> 8
         if k == T_OP:
@@ -1367,7 +1368,7 @@ fn shape_of(vm: Vm, a: int, b: int) (int, [int]):
                 asks = 0
                 i += 1
                 while i < b:
-                    t = vm.toks[i]
+                    t = vm.toks[i - vm.tok0]
                     if t & 15 == T_OP:
                         v = t >> 8
                         if v == 40 or v == 91 or v == 123:
@@ -1831,7 +1832,7 @@ fn case_slot(vm: mut Vm, table: int, key: int) int:      # where to keep the pla
 fn next_case(vm: Vm, start: int, end: int) int:
     i = start
     while i < end:
-        t = vm.toks[i]
+        t = vm.toks[i - vm.tok0]
         if t & 15 == T_NAME and not after_dot(vm, i):
             if t >> 8 == K_CASE and not op_is(vm, i + 1, 58):
                 return i
@@ -1967,7 +1968,7 @@ fn bind(vm: mut Vm, c: mut Cc, r: int):
                 emit(vm, &c, OP_OBJREST, x, r, len(keys))
                 bind(&vm, &c, x)
                 break
-            t = vm.toks[c.i]
+            t = vm.toks[c.i - vm.tok0]
             x = temp(&c)
             if op_is(vm, c.i, 91):
                 c.i += 1
@@ -2071,9 +2072,9 @@ fn comma(vm: mut Vm, c: mut Cc, dst: int) int:
 fn expr(vm: mut Vm, c: mut Cc, dst: int) int:
     if c.failed:
         return max(dst, 0)
-    t = vm.toks[c.i]
+    t = vm.toks[c.i - vm.tok0]
     if t & 15 == T_NAME:
-        n = vm.toks[c.i + 1]
+        n = vm.toks[c.i + 1 - vm.tok0]
         v = t >> 8
         if n & 15 == T_OP:
             op = n >> 8
@@ -2113,7 +2114,7 @@ fn expr(vm: mut Vm, c: mut Cc, dst: int) int:
                 emit(vm, &c, OP_MOV, r, b, 0)
                 c.nreg = b if dst >= 0 else r + 1
                 return r
-            e = vm.toks[c.i]
+            e = vm.toks[c.i - vm.tok0]
             if e & NL != 0 or (e & 15 == T_OP and (e >> 8 == 41 or e >> 8 == 93 or e >> 8 == 125 or e >> 8 == 59 or e >> 8 == 44 or e >> 8 == 58)):
                 emit(vm, &c, OP_LOADV, r, 0, 0)
                 emit(vm, &c, OP_YIELD, r, r, 0)
@@ -2130,7 +2131,8 @@ fn expr(vm: mut Vm, c: mut Cc, dst: int) int:
         if v == 40 and mate(vm, c.i) == c.i + 2 and kind_at(vm, c.i + 1) == T_NAME and set_after(vm, c.i):
             m = c.i + 2                          # (a) = c: the name moves to where the ")" is
             if op_is(vm, m, 41):
-                vm.toks[m] = vm.toks[c.i + 1]
+                name = vm.toks[c.i + 1 - vm.tok0]
+                set_tok(&vm, m, name)
             c.i = m
             return expr(&vm, &c, dst)
         if (v == 91 or v == 123) and op_is(vm, mate(vm, c.i) + 1, 61):
@@ -2346,7 +2348,7 @@ fn binop(op: int) int:
             return -1
 
 fn level(vm: Vm, i: int) int:                    # how tightly the operator at i binds; 0: not one
-    t = vm.toks[i]
+    t = vm.toks[i - vm.tok0]
     if t & 15 == T_NAME:
         return 8 if t >> 8 == K_IN or t >> 8 == K_INSTANCEOF else 0
     if t & 15 != T_OP:
@@ -2412,7 +2414,7 @@ fn binary(vm: mut Vm, c: mut Cc, dst: int, least: int) int:
             r = d
             continue
         # null or a constant on the right
-        t = vm.toks[c.i]
+        t = vm.toks[c.i - vm.tok0]
         if not word and (op == O_EQ2 or op == O_NE) and t & 15 == T_NAME and t >> 8 == K_NULL:
             c.i += 1
             c.nreg = regs
@@ -2439,7 +2441,7 @@ fn binary(vm: mut Vm, c: mut Cc, dst: int, least: int) int:
                 r = d
                 continue
         # a small number on the right
-        t = vm.toks[c.i]
+        t = vm.toks[c.i - vm.tok0]
         code = (OP_IN if op == K_IN else OP_INSTOF) if word else binop(op)
         if t & 15 == T_NUM and not word and level(vm, c.i + 1) <= p and not op_is(vm, c.i + 1, 46) and not op_is(vm, c.i + 1, 91):
             x = vm.nums[t >> 8]
@@ -2462,16 +2464,16 @@ fn binary(vm: mut Vm, c: mut Cc, dst: int, least: int) int:
     return r
 
 fn next_is_long(vm: Vm, i: int) bool:            # may more than one token of an expression follow?
-    t = vm.toks[i + 1]
+    t = vm.toks[i + 1 - vm.tok0]
     v = t >> 8
-    return not (t & 15 == T_OP and (v == 44 or v == 59 or v == 41 or v == 93 or v == 125) and vm.toks[i] & 15 != T_OP)
+    return not (t & 15 == T_OP and (v == 44 or v == 59 or v == 41 or v == 93 or v == 125) and vm.toks[i - vm.tok0] & 15 != T_OP)
 
 fn move_over(vm: Vm, c: mut Cc, d: int, r: int):
     if d != r:
         emit(vm, &c, OP_MOV, d, r, 0)
 
 fn unary(vm: mut Vm, c: mut Cc, dst: int) int:
-    t = vm.toks[c.i]
+    t = vm.toks[c.i - vm.tok0]
     v = t >> 8
     regs = c.nreg
     op = -1
@@ -2479,7 +2481,7 @@ fn unary(vm: mut Vm, c: mut Cc, dst: int) int:
         match v:
             33:
                 op = OP_NOT
-                n = vm.toks[c.i + 2]
+                n = vm.toks[c.i + 2 - vm.tok0]
                 if kind_at(vm, c.i + 1) == T_NUM and n & 15 == T_OP and n >> 8 != 46 and n >> 8 != 91 and n >> 8 != O_QDOT:
                     r = into(&c, dst)            # !0, !1
                     emit(vm, &c, OP_LOADV, r, 0, 3 if vm.nums[val_at(vm, c.i + 1)] == 0.0 else 2)
@@ -2586,7 +2588,7 @@ fn update(vm: mut Vm, c: mut Cc, dst: int, op: int) int:         # ++x, after th
 
 fn set_after(vm: Vm, i: int) bool:               # is what's in the brackets at i assigned to?
     j = mate(vm, i) + 1
-    t = vm.toks[j]
+    t = vm.toks[j - vm.tok0]
     v = t >> 8
     return t & 15 == T_OP and (v == 61 or v >= O_SET or (v == O_INC or v == O_DEC) and t & NL == 0)
 
@@ -2600,7 +2602,8 @@ fn postfix(vm: mut Vm, c: mut Cc, dst: int, ref: bool) int:
         m = mate(vm, c.i)
         if m == c.i + 2:                         # (a) = c: the name moves to where the ")" is
             if op_is(vm, m, 41):
-                vm.toks[m] = vm.toks[c.i + 1]
+                name = vm.toks[c.i + 1 - vm.tok0]
+                set_tok(&vm, m, name)
             c.i = m
             r = primary(&vm, &c, dst)
         else:
@@ -2615,7 +2618,7 @@ fn postfix(vm: mut Vm, c: mut Cc, dst: int, ref: bool) int:
     else:
         r = primary(&vm, &c, dst)
     while not c.failed:
-        t = vm.toks[c.i]
+        t = vm.toks[c.i - vm.tok0]
         v = t >> 8
         k = t & 15
         if k == T_OP and (v == 46 or v == O_QDOT or v == 91 or v == 40):
@@ -2623,7 +2626,7 @@ fn postfix(vm: mut Vm, c: mut Cc, dst: int, ref: bool) int:
                 r = flush(&vm, &c, r, regs, dst)
                 nulls.push(jump(vm, &c, OP_JNULL, r))
                 c.i += 1
-                n = vm.toks[c.i]
+                n = vm.toks[c.i - vm.tok0]
                 if n & 15 == T_OP and (n >> 8 == 91 or n >> 8 == 40):
                     v = n >> 8
                 else:
@@ -2659,11 +2662,11 @@ fn postfix(vm: mut Vm, c: mut Cc, dst: int, ref: bool) int:
             else:
                 r = call_at(&vm, &c, r, regs, dst)
             continue
-        if k == T_TPL and vm.src.byte(vm.tpos[c.i] & LOW32) == 96 or k == T_HEAD and v == 0:
+        if k == T_TPL and vm.src.byte(vm.tpos[c.i - vm.tok0] & LOW32) == 96 or k == T_HEAD and v == 0:
             r = tagged(&vm, &c, r, regs, dst)
             continue
         break
-    t = vm.toks[c.i]
+    t = vm.toks[c.i - vm.tok0]
     v = t >> 8
     if t & 15 == T_OP:
         if (v == O_INC or v == O_DEC) and t & NL == 0:
@@ -2910,7 +2913,7 @@ fn this_at(vm: mut Vm, c: mut Cc, r: int):
             load_name(&vm, &c, K_THIS, r, false)
 
 fn primary(vm: mut Vm, c: mut Cc, dst: int) int:
-    t = vm.toks[c.i]
+    t = vm.toks[c.i - vm.tok0]
     v = t >> 8
     match t & 15:
         T_NAME:
@@ -2954,7 +2957,7 @@ fn primary(vm: mut Vm, c: mut Cc, dst: int) int:
             return r
         T_BIGN:
             r = into(&c, dst)
-            from_ = vm.tpos[c.i] & LOW32
+            from_ = vm.tpos[c.i - vm.tok0] & LOW32
             e = from_
             while vm.src.byte(e) != 110:
                 e += 1
@@ -2971,7 +2974,7 @@ fn primary(vm: mut Vm, c: mut Cc, dst: int) int:
             return template(&vm, &c, dst)
         T_RE:
             r = into(&c, dst)
-            p = vm.tpos[c.i] & LOW32
+            p = vm.tpos[c.i - vm.tok0] & LOW32
             src = vm.src[p..p + v]
             e = len(src) - 1
             while src.byte(e) != 47:
@@ -3034,7 +3037,7 @@ fn new_at(vm: mut Vm, c: mut Cc, dst: int) int:
     return d
 
 fn piece(vm: Vm, i: int) (int, int):             # a template piece's text in the source
-    a = (vm.tpos[i] & LOW32) + 1
+    a = (vm.tpos[i - vm.tok0] & LOW32) + 1
     j = a
     while vm.src.byte(j) != 96 and not (vm.src.byte(j) == 36 and vm.src.byte(j + 1) == 123):
         if vm.src.byte(j) == 92:

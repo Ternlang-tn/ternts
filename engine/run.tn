@@ -133,14 +133,15 @@ fn describe(vm: mut Vm, v: int) str:
 
 fn not_callable(vm: mut Vm, pc: int, v: int):    # names the thing that was called, from its tokens
     vm.pc = pc
-    i = max(vm.lines[pc - 1] - 1, 0)
-    while i > 0 and not op_is(vm, i, 41):
+    look_at(&vm, max(vm.lines[pc - 1] - 1, 1))
+    i = max(vm.lines[pc - 1] - 1, vm.tok0)
+    while i > vm.tok0 and not op_is(vm, i, 41):
         i -= 1
     e = mate(vm, i) if op_is(vm, i, 41) else i
     a = e - 1
-    while a > 0 and (kind_at(vm, a) == T_NAME and after_dot(vm, a) or op_is(vm, a, 46)):
+    while a > vm.tok0 and (kind_at(vm, a) == T_NAME and after_dot(vm, a) or op_is(vm, a, 46)):
         a -= 1
-    what = vm.src[vm.tpos[max(a, 0)] & LOW32..max(vm.tpos[e] & LOW32, vm.tpos[max(a, 0)] & LOW32)]
+    what = vm.src[vm.tpos[max(a, vm.tok0) - vm.tok0] & LOW32..max(vm.tpos[e - vm.tok0] & LOW32, vm.tpos[max(a, vm.tok0) - vm.tok0] & LOW32)]
     type_error(&vm, f"{what if len(what) < 60 and len(what) > 0 else describe(&vm, v)} is not a function")
 
 fn same_text(vm: mut Vm, a: int, b: int) bool:   # a === b, b a constant: usually an atom's string

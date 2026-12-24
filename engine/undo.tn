@@ -11,7 +11,7 @@
 # And the first file is kept as it is, unless it's a big one: plugins set themselves up on first use.
 
 struct Mark:
-    top, ctop, code, cases, ic, atoms, fns, scopes, nums, consts, toks, srcs, src, regs, epoch, places: int
+    top, ctop, code, cases, ic, atoms, fns, scopes, nums, consts, srcs, regs, epoch, places: int
 
 fn mark(vm: mut Vm):
     vm.gen = false
@@ -26,7 +26,7 @@ fn mark(vm: mut Vm):
     vm.regs_new = []
     vm.lits_new = []
     vm.tab_grown = false
-    vm.at = Mark(vm.top, vm.ctop, len(vm.code), len(vm.cases), len(vm.ic), len(vm.atom_val), len(vm.fns), len(vm.scopes), len(vm.nums), len(vm.consts), len(vm.toks), len(vm.srcs), len(vm.src), len(vm.regs), vm.epoch, vm.places)
+    vm.at = Mark(vm.top, vm.ctop, len(vm.code), len(vm.cases), len(vm.ic), len(vm.atom_val), len(vm.fns), len(vm.scopes), len(vm.nums), len(vm.consts), len(vm.srcs), len(vm.regs), vm.epoch, vm.places)
 
 const SHAPES = 50000                 # as many are kept: a plugin may use objects as tables of anything
 
@@ -168,13 +168,8 @@ fn undo(vm: mut Vm):
         vm.const_of = {}
         while len(vm.consts) > m.consts:
             vm.consts.pop()
-    while len(vm.toks) > m.toks:
-        vm.toks.pop()
-        vm.tpos.pop()
     if len(vm.srcs) > m.srcs:
-        vm.src = vm.src[..m.src]
-        while len(vm.srcs) > m.srcs:
-            vm.srcs.pop()
+        forget_sources(&vm, m.srcs)
     for z in 0..len(vm.lits_new):
         if vm.lits_new[z] < m.consts:
             k = vm.lits_new[z]

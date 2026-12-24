@@ -869,7 +869,7 @@ fn load_module(vm: mut Vm, name: str, src: str) int:
         return UNDEF
     k = atom(&vm, "<module>")
     kind = F_MODULE | (F_STRICT if is_strict(&vm, first) else 0)
-    vm.fns.push(Fn(-1, k, 0, first, len(vm.toks) - 1, kind, -1, 0, 0, 6, first, 0, 0, -1))
+    vm.fns.push(Fn(-1, k, 0, first, last_tok(vm), kind, -1, 0, 0, 6, first, 0, 0, -1))
     for x in [-1, 0, 0, 0, -1, kind, 4, 0]:
         vm.finfo.push(x)
     return new_closure(&vm, len(vm.fns) - 1, 0)
@@ -896,7 +896,7 @@ fn eval_code(vm: mut Vm, code: int, scope: int, env: int, strict: bool, this: in
         return UNDEF
     k = atom(&vm, "eval")
     kind = F_MODULE | F_EVAL | (F_STRICT if strict or is_strict(&vm, first) else 0) | (F_ARROW if scope >= 0 else 0)
-    vm.fns.push(Fn(-1, k, 0, first, len(vm.toks) - 1, kind, scope, 0, 0, 0, first, 0, 0, -1))
+    vm.fns.push(Fn(-1, k, 0, first, last_tok(vm), kind, scope, 0, 0, 0, first, 0, 0, -1))
     for x in [-1, 0, 0, 0, -1, kind, 4, 0]:
         vm.finfo.push(x)
     f = new_closure(&vm, len(vm.fns) - 1, env)
@@ -1076,8 +1076,9 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
         N_FNSTR:  # Function.prototype.toString 0
             if is_obj(this) and class_of(vm, this) == C_FUNC:
                 g = vm.fns[vm.heap[addr(this) + O_DATA]]
-                a = vm.tpos[g.start] & LOW32
-                b = vm.tpos[max(g.finish - 1, g.start)] & LOW32
+                look_at(&vm, g.start)
+                a = vm.tpos[g.start - vm.tok0] & LOW32
+                b = vm.tpos[max(g.finish - 1, g.start) - vm.tok0] & LOW32
                 return str_v(&vm, vm.src[a..b + 1])
             nm = get(&vm, this, K_NAME)
             s = "function " + to_text(&vm, nm) + "() { [native code] }"
