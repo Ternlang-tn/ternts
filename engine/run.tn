@@ -43,6 +43,13 @@ fn push_frame(vm: mut Vm, pc: int, fp: int, dst: int, base: int, argc: int, flag
         vm.stack[base + 2 + argv] = a
     return true
 
+# Whether the callee at b, Function.prototype.call, was called on a function that can run in this very loop.
+fn by_call(vm: Vm, b: int) bool:
+    f = vm.stack[b + 1]
+    if f >> 48 != G_OBJ or vm.heap[(f & LOW48) + O_META] & 0xFF != C_FUNC:
+        return false
+    return vm.finfo[vm.heap[(f & LOW48) + O_DATA] * 8 + 5] & (F_CTOR | F_GEN | F_ASYNC) == 0
+
 fn new_this(vm: mut Vm, target: int, class_: int) int:   # the object `new target` makes
     p = get(&vm, target, K_PROTOTYPE)
     if not is_obj(p):
@@ -782,13 +789,28 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                                 pc = vm.finfo[vm.heap[o + O_DATA] * 8]
                                 continue
                     elif kind == C_NATIVE:
-                        vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
-                        vm.pc = pc
-                        id = vm.heap[o + O_DATA]
-                        t = vm.stack[b + 1]
-                        vm.clean = true
-                        x = native(&vm, id, t, b + 2, c, v, v if op == OP_NEW else UNDEF)
-                        vm.stack[a] = x
+                        inlined = vm.heap[o + O_DATA] == N_CALL and op == OP_CALL and by_call(vm, b)
+                        if inlined:              # f.call(...): f, in this loop
+                            vm.stack[b] = vm.stack[b + 1]
+                            vm.stack[b + 1] = vm.stack[b + 2] if c > 0 else UNDEF
+                            n = max(c - 1, 0)
+                            for i in b + 2..b + 2 + n:
+                                vm.stack[i] = vm.stack[i + 1]
+                            vm.pc = pc
+                            if push_frame(&vm, pc, fp, a, b, n, 0, UNDEF):
+                                fp = b + 2
+                                if vm.busy == 0 and wants_collect(vm):
+                                    tidy(&vm, max(fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1], fp + n))
+                                pc = vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8]
+                                continue
+                        if not inlined:
+                            vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                            vm.pc = pc
+                            id = vm.heap[o + O_DATA]
+                            t = vm.stack[b + 1]
+                            vm.clean = true
+                            x = native(&vm, id, t, b + 2, c, v, v if op == OP_NEW else UNDEF)
+                            vm.stack[a] = x
                     elif kind == C_BOUND or kind == C_PROXY and vm.heap[o + O_META] & F_CALL != 0:
                         vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
                         vm.pc = pc
@@ -1242,6 +1264,11 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
             OP_IN:
                 v = vm.stack[b]
                 o = vm.stack[fp + c]
+                if v >> 48 == G_INT and o >> 48 == G_OBJ and vm.heap[(o & LOW48) + O_META] & 0xFF == C_ARRAY:
+                    i = as_int(v)
+                    if i >= 0 and i < vm.heap[(o & LOW48) + O_EXTRA] and vm.heap[vm.heap[(o & LOW48) + O_DATA] + i] != HOLE:
+                        vm.stack[a] = TRUE
+                        continue
                 vm.pc = pc
                 if is_str(o) and (len(vm.srcs) < 2 or vm.lines[pc - 1] < vm.srcs[1].tok0):
                     o = boxed(&vm, o)            # the library's array methods, called on a string

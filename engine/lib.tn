@@ -49,6 +49,28 @@ fn copy_props(vm: mut Vm, to: int, from_: int, but: [int], fresh: bool):        
         v = boxed(&vm, v)
     if not is_obj(v):
         return
+    if fresh and class_of(vm, v) == C_OBJECT and class_of(vm, to) == C_OBJECT:
+        s = vm.heap[addr(v)]
+        n = plain_keys(vm, s)
+        if n >= 0:
+            o = addr(to)
+            p = vm.heap[addr(v) + O_SLOTS]
+            t = vm.heap[o]
+            if len(but) == 0 and vm.heap[t + H_COUNT] == 0 and vm.heap[t + H_DICT] == 0 and vm.heap[t + H_PROTO] == vm.heap[s + H_PROTO] and vm.heap[o + O_META] & (F_FROZEN | F_PROTO) == 0:
+                if vm.heap[o + O_META] >> 32 < n:        # an empty one takes the shape as it is
+                    grow_slots(&vm, o, 0, n)
+                link(&vm, o, s, o, E_OBJ)
+                q = vm.heap[o + O_SLOTS]
+                for i in 0..n:
+                    x = vm.heap[p + i]
+                    put(&vm, q + i, x)
+                return
+            ks = keys_of(vm, addr(v))
+            for i in 0..n:
+                if not (ks[i] in but):
+                    x = vm.heap[p + i]
+                    define_item(&vm, to, ks[i], x, A_ALL)
+            return
     lazy = is_proxy(vm, v)                       # (its traps are asked key by key)
     for k in own_keys(&vm, v, lazy, true):
         if k in but:
@@ -560,12 +582,52 @@ fn json_string(vm: mut Vm, s: int, p: int, at: mut int) int:
     at = i + 1
     return units_v(&vm, out)
 
+fn plain_byte(c: int) bool:
+    return c >= 32 and c < 128 and c != 34 and c != 92
+
+# Whether nothing gives v a toJSON: a plain object or array, whose prototype was looked at in this epoch.
+fn no_tojson(vm: mut Vm, v: int) bool:
+    if not is_obj(v):
+        return false
+    if vm.no_tojson != vm.epoch:
+        a = vm.a_tojson
+        p = vm.p_object
+        r = vm.p_array
+        if has(&vm, p, a) or has(&vm, r, a):
+            return false
+        root_shape(&vm, p)                       # (marks them as inherited from: a change moves the epoch)
+        root_shape(&vm, r)
+        vm.no_tojson = vm.epoch
+    o = addr(v)
+    s = vm.heap[o]
+    c = vm.heap[o + O_META] & 0xFF
+    if c == C_ARRAY:
+        return vm.heap[s + H_PROTO] == vm.p_array and vm.heap[s + H_COUNT] == 0 and vm.heap[s + H_DICT] == 0
+    if c != C_OBJECT or vm.heap[s + H_PROTO] != vm.p_object:
+        return false
+    a = vm.a_tojson
+    return find_key(&vm, s, a) < 0
+
 fn json_quote_v(vm: mut Vm, v: int, out: mut str):
     p = flat(&vm, v)
     n = vm.heap[p + 1]
     out += "\""
     i = 0
+    one = vm.heap[p] == S_ONE
+    off = vm.heap[p + 2]
     while i < n:
+        if one:                                  # what needs no escape, all at once
+            k = i
+            while k < n and plain_byte(int(vm.chars[off + k])):
+                k += 1
+            if k - i >= 16:
+                out += vm.chars[off + i..off + k].to_str()
+            else:
+                for j in i..k:
+                    out += chr(int(vm.chars[off + j]))
+            i = k
+            if i == n:
+                break
         c = unit(vm, p, i)
         i += 1
         if c == 34:
@@ -602,7 +664,10 @@ fn json_quote_v(vm: mut Vm, v: int, out: mut str):
 # Writes v; false when it has no JSON (undefined, a function).
 fn json_write(vm: mut Vm, holder: int, key: int, v0: int, f: int, only: [int], gap: str, pad: str, out: mut str) bool:
     v = v0
-    if is_obj(v) or v >> 48 == G_BIG:
+    if v >> 48 == G_INT and f == UNDEF:
+        out += str(as_int(v))
+        return true
+    if (is_obj(v) or v >> 48 == G_BIG) and not no_tojson(&vm, v):
         a = vm.a_tojson
         t = get(&vm, v, a)
         if is_callable(vm, t):
@@ -663,11 +728,17 @@ fn json_write(vm: mut Vm, holder: int, key: int, v0: int, f: int, only: [int], g
         return true
     out += "{"
     some = false
-    keys_ = only if len(only) > 0 else own_keys(&vm, v, false, false)
-    for k in keys_:
+    shape = vm.heap[addr(v)]
+    plain = len(only) == 0 and class_of(vm, v) == C_OBJECT and plain_keys(vm, shape) >= 0
+    keys_ = only if len(only) > 0 else keys_of(vm, addr(v)) if plain else own_keys(&vm, v, false, false)
+    for i, k in keys_:
         if len(only) > 0 and not has(&vm, v, k):
             continue
-        x = get(&vm, v, k)
+        x = UNDEF
+        if plain and vm.heap[addr(v)] == shape:  # (a toJSON further in may have changed it)
+            x = vm.heap[vm.heap[addr(v) + O_SLOTS] + i]
+        else:
+            x = get(&vm, v, k)
         if vm.throwing:
             return false
         size = len(out)

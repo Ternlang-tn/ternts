@@ -150,6 +150,7 @@ struct Vm:
     a_last: int                      # lastIndex
     a_index, a_input, a_groups, a_tojson, empty_table, dollar: int
     a_proto: int                     # the name __proto__
+    no_tojson: int                   # the epoch in which plain objects and arrays were seen to inherit no toJSON
     type_vals: [int]
     pc: int                          # where the running function is, for error traces
     int_atoms: [int]
@@ -233,7 +234,7 @@ fn new_vm() Vm:
     return vm_with([0] * 268435456, [byte(0)] * 1073741824)
 
 fn vm_with(heap: [int], chars: [byte]) Vm:       # (such big arrays are free only while nothing of their size was given back)
-    return Vm(heap, FIRST, 0, [], 0, [], Mark(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), [], false, [], [], [], 0, 0, false, false, chars, 0, [0] * 1048576, 0, [0] * 262144, 0, [], [], [], [0] * 32768, [], 1, [], [], [-1] * 65536, 0, [], {}, [], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, UNDEF, [], [], [], "", [], [], [], [], [], [], [], 0, false, false, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, [], 0, [-1] * 4096, 0, 0, 0, 0, 0, "", 88172645463325252, [], {}, {}, {}, 0, {}, false, 0, 16, FIRST + 524288, 4194304, [], 0, false, false, [], [], [], 0, 0, 0, 0, [], os.cwd(), false, [], {}, [], false, 0.0, 0.0, 0.0)
+    return Vm(heap, FIRST, 0, [], 0, [], Mark(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), [], false, [], [], [], 0, 0, false, false, chars, 0, [0] * 1048576, 0, [0] * 262144, 0, [], [], [], [0] * 32768, [], 1, [], [], [-1] * 65536, 0, [], {}, [], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, UNDEF, [], [], [], "", [], [], [], [], [], [], [], 0, false, false, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, [], 0, [-1] * 4096, 0, 0, 0, 0, 0, "", 88172645463325252, [], {}, {}, {}, 0, {}, false, 0, 16, FIRST + 524288, 4194304, [], 0, false, false, [], [], [], 0, 0, 0, 0, [], os.cwd(), false, [], {}, [], false, 0.0, 0.0, 0.0)
 
 # ---------------------------------------------------------------- values
 
@@ -710,6 +711,20 @@ fn next_shape(vm: mut Vm, s: int, key: int, attrs: int) int:
     vm.trans[k] = t
     vm.trans_new.push(k)
     return t
+
+# How many keys a shape has when all of them are ordinary: names (no indexes, whose order is their own, no
+# #private ones), writable, enumerable, no getters. -1 otherwise. Such an object's slots can be read in order.
+fn plain_keys(vm: Vm, shape: int) int:
+    if vm.heap[shape + H_DICT] != 0:
+        return -1
+    n = vm.heap[shape + H_COUNT]
+    s = shape
+    for i in 0..n:
+        k = vm.heap[s + H_KEY]
+        if k < 0 or k == K_INIT or vm.heap[s + H_ATTRS] != A_ALL or vm.atom_idx[k] != -1 or vm.atom_val[k] >> 48 == G_SYM:
+            return -1
+        s = vm.heap[s]
+    return n
 
 # Where a shape keeps a key: slot | attributes << 32, or -1.
 fn find_key(vm: mut Vm, shape: int, key: int) int:

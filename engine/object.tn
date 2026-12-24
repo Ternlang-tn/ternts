@@ -711,6 +711,8 @@ fn num_text(x: float) str:                       # as JavaScript writes it: the 
     if abs(x) < 9007199254740992.0 and x == float(int(x)):
         return str(int(x))
     s = str(abs(x))
+    if abs(x) >= 0.001 and abs(x) < 1.0e15:      # (written out in full, with a digit on both sides of the point)
+        return s if x > 0.0 else "-" + s
     e = 0
     k = s.find("e")
     if k >= 0:
