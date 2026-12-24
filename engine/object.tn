@@ -1,6 +1,7 @@
 # js: what the language says about objects: reading, writing, converting, comparing.
 import math
 
+const GETTER = 1 << 33                  # with a key in the shared cache: what is there is a getter (run.tn calls it)
 const IC_STRING = 1                  # stands for a shape in a cache when the value is a string
 
 fn type_error(vm: mut Vm, what: str):
@@ -246,6 +247,12 @@ fn get_as(vm: mut Vm, v: int, this: int, key: int, at: int) int:
         if x != HOLE:
             return x if x != ASK_PROXY else proxy_get(&vm, v, this, key)
         first = vm.heap[o]
+        if at < 0:                               # v[key], instanceof, our own code: only the shared cache can know
+            x = first | (key << 28)
+            i = wide_place(x)
+            if vm.wide_ic[i] == x and vm.wide_ic[i + 3] == vm.epoch:
+                h = vm.wide_ic[i + 1]
+                return vm.heap[vm.heap[(h if h > 0 else o) + O_SLOTS] + vm.wide_ic[i + 2]] if h >= 0 else UNDEF
     else:
         if v >> 48 == G_STR:
             if key == K_LENGTH:
@@ -270,11 +277,13 @@ fn get_as(vm: mut Vm, v: int, this: int, key: int, at: int) int:
             slot = k & LOW32
             x = vm.heap[vm.heap[o + O_SLOTS] + slot]
             if (k >> 32) & A_GETSET != 0:
+                if first > IC_STRING and key != K_LENGTH and vm.atom_idx[key] < 0 and (o == start or tells(&vm, start, first)):
+                    keep_wide(&vm, first, key | GETTER, 0 if o == start else o, slot)
                 f = vm.heap[x]
                 if f == UNDEF:
                     return UNDEF
                 return call_fn(&vm, f, this, [])
-            if at >= 0 and first != 0 and (o == start and first != IC_STRING or vm.heap[max(first, 16) + H_DICT] == 0 or first == IC_STRING):
+            if first != 0 and (at >= 0 or first != IC_STRING) and (first == IC_STRING or o == start or tells(&vm, start, first)):
                 keep(&vm, at, first, key, 0 if o == start and first != IC_STRING else o, slot)
             return x
         p = vm.heap[s + H_PROTO]
@@ -282,7 +291,8 @@ fn get_as(vm: mut Vm, v: int, this: int, key: int, at: int) int:
             if vm.atom_idx[key] == -2:
                 type_error(&vm, f"Cannot read private member {atom_text(&vm, key)} from an object whose class did not declare it")
                 return UNDEF
-            if at >= 0 and first > IC_STRING and key != K_LENGTH and key != K_PROTOTYPE and vm.heap[start + O_META] & 0xFF == C_OBJECT and vm.atom_idx[key] < 0 and vm.heap[first + H_DICT] == 0 and vm.heap[first + H_PROTO] != vm.p_function:
+            c = vm.heap[start + O_META] & 0xFF
+            if first > IC_STRING and key != K_LENGTH and key != K_PROTOTYPE and (c == C_OBJECT or c == C_ARRAY) and vm.atom_idx[key] < 0 and vm.heap[first + H_DICT] == 0 and vm.heap[first + H_PROTO] != vm.p_function:
                 keep(&vm, at, first, key, -2, 0)     # nobody has it: that is worth remembering too
             return UNDEF
         o = p & LOW48
@@ -291,8 +301,21 @@ fn get_as(vm: mut Vm, v: int, this: int, key: int, at: int) int:
             return x if x != ASK_PROXY else proxy_get(&vm, p, this, key)
     return UNDEF
 
+# Whether a cache may look past an object by its shape: would it miss once the object itself gets the key? A shape
+# shared by many does (it's another one then). A class with a shape of its own is marked instead, as if others
+# inherited from it: a new key moves the epoch then. (Not other objects: those get keys all the time.)
+fn tells(vm: mut Vm, o: int, shape: int) bool:
+    if vm.heap[shape + H_DICT] == 0:
+        return true
+    m = vm.heap[o + O_META]
+    if m & 0xFF != C_FUNC:
+        return false
+    if m & F_PROTO == 0:
+        put_raw(&vm, o + O_META, m | F_PROTO)
+    return true
+
 fn keep(vm: mut Vm, at: int, shape: int, key: int, holder: int, slot: int):      # remembers where a property was
-    if vm.ic[at] > 0 and vm.ic[at] != shape and shape > 0:
+    if at < 0 or vm.ic[at] > 0 and vm.ic[at] != shape and shape > 0:
         keep_wide(&vm, shape, key, holder, slot) # the second shape here
         return
     vm.ic[at] = shape

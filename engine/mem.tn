@@ -938,7 +938,8 @@ fn set_proto(vm: mut Vm, o: int, proto: int):
         root_shape(&vm, proto)                   # (marks it as inherited from)
         d = fresh_dict(&vm, o)
         put(&vm, d + H_PROTO, proto)
-    vm.epoch += 1
+    if vm.heap[o + O_META] & F_PROTO != 0:       # (nothing inherits from others: no cache looked past them)
+        vm.epoch += 1
 
 # Adds a key the object doesn't have.
 fn add_key(vm: mut Vm, o: int, key: int, v: int, attrs: int):

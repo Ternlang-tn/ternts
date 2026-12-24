@@ -55,6 +55,29 @@ fn push_frame(vm: mut Vm, pc: int, fp: int, dst: int, base: int, argc: int, flag
         vm.stack[base + 2 + (argv & LOW32)] = a
     return true
 
+# v[key] when the shared cache knows it as a getter: that runs in this very loop, as a function that is called (its
+# frame from n on, its answer to a). False: it isn't one, or there is more to do first.
+fn getter_here(vm: mut Vm, v: int, key: int, a: int, n: int, pc: mut int, fp: mut int) bool:
+    o = v & LOW48
+    x = vm.heap[o] | ((key | GETTER) << 28)
+    i = wide_place(x)
+    if vm.wide_ic[i] != x or vm.wide_ic[i + 3] != vm.epoch or wants_collect(vm):
+        return false
+    m = vm.heap[o + O_META]
+    if m & 0xFF == C_PROXY or m & F_LAZY != 0 or n + 2 >= len(vm.stack):     # (those may share their shape with an object that is neither)
+        return false
+    h = vm.wide_ic[i + 1]
+    f = vm.heap[vm.heap[vm.heap[(h if h > 0 else o) + O_SLOTS] + vm.wide_ic[i + 2]]]
+    if not runs_here(vm, f):
+        return false
+    vm.stack[n] = f
+    vm.stack[n + 1] = v
+    if push_frame(&vm, pc, fp, a, n, 0, 0, UNDEF):
+        fp = n + 2
+        pc = vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8]
+        return true
+    return false
+
 # Whether the callee at b, Function.prototype.call, was called on a function that can run in this very loop.
 fn by_call(vm: Vm, b: int) bool:
     return runs_here(vm, vm.stack[b + 1])
@@ -771,12 +794,18 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                             vm.stack[a + 1] = v
                         vm.stack[a] = vm.heap[vm.heap[vm.ic[at + 1] + O_SLOTS] + vm.ic[at + 2]]
                         continue
-                vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                n = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                vm.free = n
                 vm.pc = pc
-                x = get_as(&vm, v, v, k & LOW32, at)
-                if op == OP_GETM:
-                    vm.stack[a + 1] = v
-                vm.stack[a] = x
+                if v >> 48 == G_OBJ and getter_here(&vm, v, k & LOW32, a, n, &pc, &fp):
+                    if op == OP_GETM:
+                        vm.stack[a + 1] = v
+                    continue
+                if not vm.throwing:
+                    x = get_as(&vm, v, v, k & LOW32, at)
+                    if op == OP_GETM:
+                        vm.stack[a + 1] = v
+                    vm.stack[a] = x
             OP_SETP:
                 k = vm.code[pc]
                 pc += 1
@@ -836,10 +865,19 @@ fn run(vm: mut Vm, start: int, fp0: int) int:
                         x = vm.heap[vm.heap[o + O_DATA] + i]
                         vm.stack[a] = x if x != HOLE else UNDEF
                         continue
-                vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                n = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
+                vm.free = n
                 vm.pc = pc
-                x = get_item(&vm, v, k)
-                vm.stack[a] = x
+                if v >> 48 == G_OBJ and (k >> 48 == G_STR or k >> 48 == G_SYM):
+                    q = to_key(&vm, k)
+                    if getter_here(&vm, v, q, a, n, &pc, &fp):
+                        continue
+                    if not vm.throwing:
+                        x = get(&vm, v, q)
+                        vm.stack[a] = x
+                else:
+                    x = get_item(&vm, v, k)
+                    vm.stack[a] = x
             OP_SETX:
                 vm.free = fp + vm.finfo[vm.frames[(vm.sp - 1) * FR + 3] * 8 + 1]
                 vm.pc = pc
