@@ -73,7 +73,7 @@ fn put_header(vm: mut Vm, fields: int, name: int, v: int) int:
     bad = check_field(&vm, name, v)
     if bad != 0:
         return bad
-    low = recase(&vm, name, false)
+    low = recase(&vm, name, false, SPEAK_ANY)
     k = to_key(&vm, low)
     pair = array_v(&vm, [name, v])
     define(&vm, addr(fields), k, pair, A_ALL)

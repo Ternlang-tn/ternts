@@ -327,22 +327,6 @@ fn units_v(vm: mut Vm, us: [int]) int:           # a string of code units
             vm.ctop += 1
     return str_cell(&vm, S_TWO if wide else S_ONE, len(us), off)
 
-fn recase(vm: mut Vm, v: int, up: bool) int:
-    p = flat(&vm, v)
-    n = vm.heap[p + 1]
-    changed = false
-    out: [int] = []
-    for i in 0..n:
-        c = unit(vm, p, i)
-        d = rx_upper(c) if up else rx_fold(c)
-        if up and c == 0xDF:
-            out.push(83)
-            d = 83
-        if d != c:
-            changed = true
-        out.push(d)
-    return units_v(&vm, out) if changed else v
-
 fn array_from(vm: mut Vm, xs: [int]) int:
     return array_v(&vm, xs)
 
@@ -982,6 +966,9 @@ fn blit(vm: mut Vm, to: int, at: int, from_: int, start: int, n: int):
     s = vm.heap[from_ + O_DATA] + start
     if n <= 0 or at < 0 or start < 0 or at + n > vm.heap[to + O_EXTRA] or start + n > vm.heap[from_ + O_EXTRA]:
         return
+    copy_over(&vm, d, s, n)
+
+fn copy_over(vm: mut Vm, d: int, s: int, n: int):          # n bytes from s to d
     if d < vm.cmark:                             # (older than a mark: what was there is noted, undo.tn)
         for i in 0..n:
             k = n - 1 - i if d > s else i
@@ -993,6 +980,59 @@ fn blit(vm: mut Vm, to: int, at: int, from_: int, start: int, n: int):
     else:
         for i in 0..n:
             vm.chars[d + i] = vm.chars[s + i]
+
+# The elements a..b of a typed array become x, which is as elem_bits has it.
+fn fill_elems(vm: mut Vm, o: int, a: int, b: int, x: int):
+    z = elem_size(elem_kind(vm, o))
+    p = vm.heap[o + O_DATA]
+    if p < vm.cmark:                             # (older than a mark)
+        for i in a * z..b * z:
+            poke(&vm, p + i, x >> (i % z * 8))
+    elif z == 1:
+        v = byte(x)
+        for i in p + a..p + b:
+            vm.chars[i] = v
+    else:
+        for i in a..b:
+            js_store(&vm.chars, p + i * z, z, x)
+
+# Where v is among a typed array's elements, from `from_` on in steps to before `end`; -1: nowhere. `nan`: NaN is found too.
+fn find_elem(vm: mut Vm, o: int, from_: int, end: int, step: int, v: int, nan: bool) int:
+    kind = elem_kind(vm, o)
+    z = elem_size(kind)
+    p = vm.heap[o + O_DATA]
+    is_big = kind == E_I64 or kind == E_U64
+    if is_big and v >> 48 != G_BIG or not is_big and not is_num(v):
+        return -1
+    i = from_
+    if kind == E_F32 or kind == E_F64:
+        f = num_of(v)
+        while i != end and (end - i) * step > 0:
+            x = js_load(vm.chars, p + i * z, z)
+            e = f32_float(x) if z == 4 else math.from_bits(x)
+            if e == f or nan and e != e and f != f:
+                return i
+            i += step
+        return -1
+    if not is_big and (num_of(v) != num_of(v) or num_of(v) > 4294967295.0 or num_of(v) < -4294967295.0):
+        return -1
+    want = elem_bits(&vm, kind, v)
+    want = want if z == 8 else want & ((1 << (z * 8)) - 1)
+    e = elem_from(&vm, kind, want)
+    if not same(&vm, e, v):                      # (no element can be it)
+        return -1
+    if z == 1:
+        b = byte(want)
+        while (end - i) * step > 0:
+            if vm.chars[p + i] == b:
+                return i
+            i += step
+        return -1
+    while (end - i) * step > 0:
+        if js_load(vm.chars, p + i * z, z) == want:
+            return i
+        i += step
+    return -1
 
 fn compare_bytes(vm: Vm, a: int, b: int) int:
     p = vm.heap[a + O_DATA]
@@ -1637,18 +1677,27 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             vm.depth = max(vm.depth - 1, 0)
             return r
         N_INDEXOF | N_INCLUDES:  # Array.prototype.indexOf 1, Array.prototype.includes 1
+            if is_obj(this) and class_of(vm, this) == C_BYTES:
+                k = vm.heap[addr(this) + O_EXTRA]
+                i = clamp(iarg(&vm, at, n, 1, 0), k)
+                i = find_elem(&vm, addr(this), i, min(k, vm.heap[addr(this) + O_EXTRA]), 1, a0, id == N_INCLUDES)
+                return small(i) if id == N_INDEXOF else TRUE if i >= 0 or a0 == UNDEF and vm.heap[addr(this) + O_EXTRA] < k else FALSE
             xs = list_like(&vm, this)
             for i in clamp(iarg(&vm, at, n, 1, 0), len(xs))..len(xs):
                 if same(&vm, xs[i], a0) or (id == N_INCLUDES and xs[i] == NAN and a0 == NAN):
                     return small(i) if id == N_INDEXOF else TRUE
             return small(-1) if id == N_INDEXOF else FALSE
         N_LASTINDEX:  # Array.prototype.lastIndexOf 1
-            xs = list_like(&vm, this)
-            i = len(xs) - 1
+            whole = is_obj(this) and class_of(vm, this) == C_BYTES
+            xs = [] if whole else list_like(&vm, this)
+            k = vm.heap[addr(this) + O_EXTRA] if whole else len(xs)
+            i = k - 1
             if n > 1:                                  # where to start, from the end if negative
                 x = to_num(&vm, a1)
                 start = int(max(min(x, 4.0e15), -4.0e15)) if x == x else 0
-                i = min(i, start if start >= 0 else len(xs) + start)
+                i = min(i, start if start >= 0 else k + start)
+            if whole:
+                return small(find_elem(&vm, addr(this), min(i, vm.heap[addr(this) + O_EXTRA] - 1), -1, -1, a0, false))
             while i >= 0:
                 if same(&vm, xs[i], a0):
                     return small(i)
@@ -1663,9 +1712,12 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             return this
         N_FILL:  # Array.prototype.fill 1
             if is_obj(this) and class_of(vm, this) == C_BYTES:
+                x = elem_bits(&vm, elem_kind(vm, addr(this)), a0)
                 k = vm.heap[addr(this) + O_EXTRA]
-                for i in clamp(iarg(&vm, at, n, 1, 0), k)..clamp(iarg(&vm, at, n, 2, k), k):
-                    elem_set(&vm, addr(this), i, a0)
+                a = clamp(iarg(&vm, at, n, 1, 0), k)
+                b = clamp(iarg(&vm, at, n, 2, k), k)
+                if not vm.throwing:              # (a conversion may have taken the bytes away)
+                    fill_elems(&vm, addr(this), a, min(b, vm.heap[addr(this) + O_EXTRA]), x)
                 return this
             if not is_whole(vm, this):
                 return by_rule(&vm, "fill", this, vm.stack[at..at + n])
@@ -1851,7 +1903,7 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             return sub_str(&vm, s, a, b)
         N_UPPER | N_LOWER:  # String.prototype.toUpperCase 0, String.prototype.toLowerCase 0
             s = to_str(&vm, this)
-            return recase(&vm, s, id == N_UPPER)
+            return recase(&vm, s, id == N_UPPER, SPEAK_ANY)
         N_TRIM | N_TRIML | N_TRIMR:  # String.prototype.trim 0, String.prototype.trimStart 0, String.prototype.trimEnd 0
             s = to_str(&vm, this)
             p = flat(&vm, s)
@@ -1944,6 +1996,32 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
                 return UNDEF
             k = order_at(&vm, i)
             return small(i | vm.sorts.orders[k].first << 12 | (H_SHIFTED if vm.sorts.orders[k].shifted else 0))
+        N_RECASE:  # $.recase 3
+            s = to_str(&vm, a0)
+            if vm.throwing:
+                return UNDEF
+            up = truthy(vm, a1)
+            speak = iarg(&vm, at, n, 2, 0)
+            return recase(&vm, s, up, speak)
+        N_SEGMENT:  # $.segment 3
+            s = to_str(&vm, a0)
+            if vm.throwing:
+                return UNDEF
+            kind = iarg(&vm, at, n, 1, 0)
+            from_ = iarg(&vm, at, n, 2, 0)
+            return small(segment(&vm, s, kind, from_))
+        N_NUMERAL:  # $.numeral 8
+            if not is_num(a0):
+                return UNDEF
+            x = to_num(&vm, a0)
+            least = iarg(&vm, at, n, 1, 0)
+            most = min(iarg(&vm, at, n, 2, 0), 100)
+            near = iarg(&vm, at, n, 3, 0)
+            far = iarg(&vm, at, n, 4, 3)
+            few = iarg(&vm, at, n, 5, 1)
+            dot = iarg(&vm, at, n, 6, 46)
+            mark = iarg(&vm, at, n, 7, 44)
+            return numeral(&vm, x, max(least, 0), most, near, far, few, dot & 0xFFFF, mark & 0xFFFF)
         N_CLDR:  # $.cldr 1
             name = to_text(&vm, a0)
             return cldr_text(&vm, name)
@@ -1998,15 +2076,7 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
                     throw_error(&vm, "RangeError", f"The number {to_text(&vm, v)} cannot be converted to a BigInt because it is not an integer")
                     return UNDEF
                 return big_v(&vm, big_from_float(x))
-            if v == TRUE or v == FALSE:
-                return big_v(&vm, big_int(1 if v == TRUE else 0))
-            s = to_text(&vm, v)
-            match big_parse(s):
-                Some(x):
-                    return big_v(&vm, x)
-                None:
-                    throw_error(&vm, "SyntaxError", f"Cannot convert {s} to a BigInt")
-                    return UNDEF
+            return to_big(&vm, v)
         N_NUMSTR | N_BIGSTR:  # Number.prototype.toString 1, BigInt.prototype.toString 1
             v = unboxed(vm, this)
             if id == N_NUMSTR and not is_num(v) or id == N_BIGSTR and v >> 48 != G_BIG:
@@ -2463,6 +2533,22 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             y = iarg(&vm, at, n, 4, 0)
             blit(&vm, addr(a0), as_int(a1), src, x, y)
             return a0
+        N_COPYWITHIN:  # $.copy_within 4
+            if not is_bytes(&vm, a0):            # (typed array, to, from, how many)
+                return UNDEF
+            k = vm.heap[addr(a0) + O_EXTRA]
+            x = iarg(&vm, at, n, 2, 0)
+            y = min(iarg(&vm, at, n, 3, 0), k - max(as_int(a1), x))
+            z = elem_size(elem_kind(vm, addr(a0)))
+            if as_int(a1) >= 0 and x >= 0 and y > 0:
+                p = vm.heap[addr(a0) + O_DATA]
+                copy_over(&vm, p + as_int(a1) * z, p + x * z, y * z)
+            return a0
+        N_OTHERS:  # $.others 2
+            out: [int] = []                      # an object's own keys that aren't indexes
+            for k in keys_past(&vm, a0, truthy(vm, a1), true, false):
+                out.push(vm.atom_val[k])
+            return array_v(&vm, out)
         N_COMPAREBYTES:  # $.compare_bytes 2
             if not is_bytes(&vm, a0) or not is_bytes(&vm, a1):
                 return UNDEF

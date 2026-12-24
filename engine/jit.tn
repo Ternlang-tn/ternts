@@ -11,6 +11,8 @@ extern "jit.h":
     fn jit_map(size: int) int = "js_jit_map"
     fn jit_unmap(mem: int, size: int) = "js_jit_unmap"
     fn jit_put(mem: int, at: int, words: [int], n: int) bool = "js_jit_put"
+    fn jit_tests() = "js_jit_tests"
+    fn jit_in_tests() bool = "js_jit_in_tests"
     fn jit_run(mem: int, at: int, stack: [int], nstack: int, heap: [int], nheap: int, frames: [int], ic: [int], finfo: [int], code: [int], consts: [int], wide: [int], chars: [byte], one: [int], bits: [int], mark: int, notes: bool, limit: int, worker: int, epoch: int, global: int, shapes: [int], cmark: int, fp: mut int, sp: mut int, top: mut int, deep: mut int, pc: mut int) int = "js_jit_run"
 
 const CALLS = 200                    # a function is compiled when it is called so often,
@@ -160,14 +162,14 @@ const S_SETBYTES = 7
 # ---------------------------------------------------------------- when
 
 fn jit_mode(vm: mut Vm):                         # tests: JS_JIT=0 never, 1 from the first call on
-    match os.env("JS_JIT", ""):
-        "0":
-            vm.jit.on = false
-        "1":
-            vm.jit.calls = 0
-            vm.jit.loops = 0
-        _:
-            pass
+    if not jit_in_tests():
+        return
+    how = os.env("JS_JIT", "")
+    if how.starts_with("0"):
+        vm.jit.on = false
+    elif how.starts_with("1"):
+        vm.jit.calls = 0
+        vm.jit.loops = 0
 
 # Called when a function has been called often: compiles it, or sees to it that nobody asks again.
 fn heat(vm: mut Vm, f: int):
@@ -247,6 +249,8 @@ fn let_go(vm: mut Vm):                           # before an engine is dropped
     if vm.jit.mem != 0:
         jit_unmap(vm.jit.mem, CODE_MOST * 4)
         vm.jit.mem = 0
+    end_crypt(&vm)
+    end_wasm(&vm)
 
 # ---------------------------------------------------------------- the assembler
 
@@ -1016,10 +1020,11 @@ fn jump_on(j: mut As, vm: mut Vm, a: int, want: bool, to: int):
 # ---------------------------------------------------------------- memory
 
 fn cache(j: mut As, at: int):                    # x11 = the address of a place's cache
-    if at * 8 >= 1 << 24:
-        j.bad = true
-        return
-    add_i(&j, 11, ICS, at * 8)
+    if at * 8 < 1 << 24:
+        add_i(&j, 11, ICS, at * 8)
+    else:
+        imm(&j, 11, at)
+        add_x(&j, 11, ICS, 11, 3)
 
 # Before the word x10 of the heap is given the value in x: does the collector, or undo(), need a note of it? (put)
 fn jit_may_write(j: mut As, x: int, bad: int):
@@ -1209,7 +1214,7 @@ fn set_item_op(j: mut As, vm: mut Vm, a: int, b: int, y: int):   # b[y] = a
     end = label(&j)
     back = label(&j)
     ldr(&j, 10, 9, O_META)
-    imm(&j, 14, F_NOWRITE | 0xFF)
+    imm(&j, 14, F_NOWRITE | F_FROZEN | 0xFF)     # (F_FROZEN: it may not get longer)
     op3(&j, 0x8A000000, 10, 10, 14)
     put_w(&j, 0x2A0003ED | (i << 16))            # mov w13, wi
     ldr(&j, 12, 9, O_EXTRA)
@@ -1881,10 +1886,14 @@ fn write_cold(vm: mut Vm, j: mut As, q: Cold):
                 str_(&j, q.a, FP, q.b + 1)
             str_(&j, 8, FP, q.b)
             b_to(&j, q.back)
-        COLD_LENGTH:                             # of a Uint8Array, or a property with that name
+        COLD_LENGTH:                             # of a typed array, or a property with that name
             l = label(&j)
             cmp_wi(&j, 10, C_BYTES)
             b_if(&j, NE, l)
+            ldr(&j, 8, 9, O_META)
+            field(&j, 8, 8, E_SHIFT, 4)
+            cmp_i(&j, 8, E_BUFFER)               # (an ArrayBuffer has none)
+            b_if(&j, EQ, q.slow)
             ldr(&j, 8, 9, O_EXTRA)
             asr(&j, 10, 8, 31)
             cbnz(&j, 10, q.slow)

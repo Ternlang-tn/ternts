@@ -118,7 +118,9 @@ fn skip_part(o: mut Ice, word: int):             # to what comes after some numb
         o.at += k
         a += PIECE * 8 / word
 
-fn frozen(v: Vm, key: str) str:
+fn frozen(v: Vm, key: str) str:                  # "": it can't be (what others share isn't only its own)
+    if len(v.share.at) > 0:
+        return ""
     o = Ice(binary.writer(), "", 0, key, false)
     put_text(&o, v.chars[..v.ctop].to_str())
     put_ints(&o, v.heap, v.top)
@@ -164,10 +166,14 @@ fn frozen(v: Vm, key: str) str:
     r.loop = no_loop()
     r.crypt = no_crypt(v.crypt.first + len(v.crypt.at))
     r.wasm = no_wasm()
+    r.share = no_share()
+    w = pack_wasm(v)
     r.slot_bits = []
     r.thing_bits = []
     r.mono += float(time.mono_ns()) / 1000000.0  # (its clock goes on from here)
     put_text(&o, json.encode(r))
+    put_text(&o, w.text)
+    put_ints(&o, w.xs, len(w.xs))
     return o.w.bytes()
 
 struct Part:
@@ -192,9 +198,9 @@ fn rest_at(s: str, at: int, key: str) [Vm]:      # all but the big arrays
 fn thawed(s: str, key: str) [Vm]:                # [] when it isn't one, or not for this key
     o = Ice(binary.writer(), s, 0, key, false)
     at: [int] = []                               # where each part starts, all but the first two read by others
-    for i in 0..15:
+    for i in 0..17:
         at.push(o.at)
-        skip_part(&o, 1 if i == 0 or i == 12 or i == 14 else 8)
+        skip_part(&o, 1 if i == 0 or i == 12 or i == 14 or i == 15 else 8)
     if o.bad:
         return []
     rest = task.spawn(fn() rest_at(s, at[14], key))
@@ -247,6 +253,9 @@ fn thawed(s: str, key: str) [Vm]:                # [] when it isn't one, or not 
         z += p[2].xs[k] >> 32
     n.nums = nums.xs.map(fn(x) math.from_bits(x))
     n.mono -= float(time.mono_ns()) / 1000000.0
+    w = part_at(s, at[16], key)
+    if not w.fine or not unpack_wasm(&n, WasmPack(w.xs, text_at(s, at[15], key))):
+        return []
     grow_old(&n)                                   # (it was collected just before: all of it is alive)
     return [n]
 
@@ -332,7 +341,10 @@ fn keep_engine(h: mut Host, seen: str):
     collect(&h.vm[0])
     cool(&h.vm[0])
     key = snap_key(&h, seen + extra)
-    put_file(snap_file(h), h.session + pack([extra]) + frozen(h.vm[0], key))
+    ice = frozen(h.vm[0], key)
+    if ice == "":
+        return
+    put_file(snap_file(h), h.session + pack([extra]) + ice)
     h.on_disk = true
     d = h.dir + "/engines"
     names = fs.list(d)

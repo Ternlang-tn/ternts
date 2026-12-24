@@ -29,6 +29,7 @@ fn mark(vm: mut Vm):
     vm.jit.m_fns = len(vm.jit.fns)
     vm.jit.m_enters = len(vm.jit.enters)
     vm.jit.m_top = vm.jit.top
+    note_wasm(&vm)
     vm.at = Mark(vm.top, vm.ctop, len(vm.code), len(vm.cases), len(vm.ic), len(vm.atom_val), len(vm.fns), len(vm.scopes), len(vm.nums), len(vm.consts), len(vm.srcs), len(vm.regs), vm.epoch, vm.places)
 
 const SHAPES = 50000                 # as many are kept: a plugin may use objects as tables of anything
@@ -41,6 +42,7 @@ fn end_file(vm: mut Vm) int:
         vm.warm = true
         n = len(vm.fns_new)
         vm.log = []                              # (nothing is undone, and collecting has another use for it)
+        vm.wasm.noted.same = false
         collect(&vm)
         mark(&vm)
         return n
@@ -240,4 +242,8 @@ fn twin(vm: Vm) Vm:
     v.frames = [0] * len(vm.frames)
     forget_all(&v)                               # (that machine code is the other's)
     v.jit.mem = 0
+    v.crypt = no_crypt(vm.crypt.first + len(vm.crypt.at))        # (as in snap.tn)
+    if not unpack_wasm(&v, pack_wasm(vm)):
+        panic("no room for a copy of what WebAssembly has")
+    mark(&v)
     return v

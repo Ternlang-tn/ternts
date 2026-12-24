@@ -712,6 +712,9 @@ fn our_own(vm: Vm, k: int) bool:
 
 # An object's own keys as atoms: indexes in order, then names, then (with `symbols`) symbols.
 fn own_keys(vm: mut Vm, v: int, hidden: bool, symbols: bool) [int]:
+    return keys_past(&vm, v, hidden, symbols, true)
+
+fn keys_past(vm: mut Vm, v: int, hidden: bool, symbols: bool, indexes: bool) [int]:
     o = v & LOW48
     out: [int] = []
     m = vm.heap[o + O_META]
@@ -719,19 +722,19 @@ fn own_keys(vm: mut Vm, v: int, hidden: bool, symbols: bool) [int]:
         return proxy_keys(&vm, v, hidden, symbols)
     match m & 0xFF:
         C_ARRAY:
-            for i in 0..vm.heap[o + O_EXTRA]:
+            for i in 0..(vm.heap[o + O_EXTRA] if indexes else 0):
                 if vm.heap[vm.heap[o + O_DATA] + i] != HOLE:
                     a = int_atom(&vm, i)
                     out.push(a)
             if hidden:
                 out.push(K_LENGTH)
         C_BYTES:
-            for i in 0..(0 if elem_kind(vm, o) == E_BUFFER else vm.heap[o + O_EXTRA]):
+            for i in 0..(0 if not indexes or elem_kind(vm, o) == E_BUFFER else vm.heap[o + O_EXTRA]):
                 a = int_atom(&vm, i)
                 out.push(a)
         C_BOX:
             if is_str(vm.heap[o + O_EXTRA]):
-                for i in 0..str_len(vm, vm.heap[o + O_EXTRA]):
+                for i in 0..(str_len(vm, vm.heap[o + O_EXTRA]) if indexes else 0):
                     a = int_atom(&vm, i)
                     out.push(a)
                 if hidden:
@@ -758,7 +761,7 @@ fn own_keys(vm: mut Vm, v: int, hidden: bool, symbols: bool) [int]:
             nums.push((vm.atom_idx[k] << 32) | k)
         else:
             names.push(k)
-    if len(nums) > 0:
+    if len(nums) > 0 and indexes:
         for x in nums.sorted():
             out.push(x & LOW32)
     append(&out, names)
@@ -944,6 +947,56 @@ fn num_text(x: float) str:                       # as JavaScript writes it: the 
     else:
         out = digits[..1] + ("." + digits[1..] if n > 1 else "") + "e" + ("+" if point > 0 else "-") + str(abs(point - 1))
     return "-" + out if x < 0.0 else out
+
+# A number's size (without its sign) as most formatters write it: between least and most digits after the point, a half
+# rounded up, and marks between groups of digits. The first group from the point has `near` digits and the others `far`;
+# with fewer than `few` before them there are no marks. UNDEF for what must be written in another way.
+fn numeral(vm: mut Vm, x: float, least: int, most: int, near: int, far: int, few: int, dot: int, mark: int) int:
+    if not (abs(x) < 1.0e15) or least > most or far < 1:
+        return UNDEF
+    s = num_text(abs(x))
+    n = len(s)
+    whole = n
+    d: [int] = []
+    d.reserve(n + 1)
+    for i in 0..n:
+        c = s.byte(i)
+        if c == 46:
+            whole = i
+        elif c == 101:                           # (1e-7)
+            return UNDEF
+        else:
+            d.push(c)
+    if len(d) > whole + most:
+        up = d[whole + most] >= 53
+        while len(d) > whole + most:
+            d.pop()
+        i = len(d) - 1
+        while up and i >= 0:
+            up = d[i] == 57
+            d[i] = 48 if up else d[i] + 1
+            i -= 1
+        if up:                                   # 999.9 is 1,000
+            d.push(48)
+            d[0] = 49
+            whole += 1
+            if len(d) > whole + most:
+                d.pop()
+    while len(d) > whole + least and d[len(d) - 1] == 48:
+        d.pop()
+    while len(d) < whole + least:
+        d.push(48)
+    marks = near > 0 and whole - near >= few
+    out: [int] = []
+    out.reserve(len(d) * 2)
+    for i in 0..len(d):
+        if i == whole:
+            out.push(dot)
+        out.push(d[i])
+        k = whole - 1 - i
+        if marks and k >= near and (k - near) % far == 0:
+            out.push(mark)
+    return units_v(&vm, out)
 
 fn to_text(vm: mut Vm, v: int) str:
     match v >> 48:

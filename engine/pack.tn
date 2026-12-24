@@ -34,6 +34,7 @@ const PK_BYTES = 22                  # a view of all of a buffer nobody has aske
 const PK_PORT = 23
 const PK_DOM = 24                    # a DOMException
 const PK_KEY = 25                    # a KeyObject or CryptoKey: what keys.js wrote of it
+const PK_WASM = 26                   # a WebAssembly.Module: its bytes
 
 const HP_CANT = 0                    # what help is asked: to throw because this can't be cloned
 const HP_DATE = 1                    # a date's time
@@ -48,6 +49,7 @@ const HP_VIEW = 16                   # kind, buffer, first byte, elements
 const HP_BOX = 17
 const HP_DOM = 18
 const HP_KEY = 19
+const HP_WASM = 20
 
 const DEEP = 6000                    # objects inside one another
 
@@ -515,8 +517,8 @@ fn unpack_value(vm: mut Vm, s: str, k: mut Unpacking) int:
         _:
             place = len(k.made)
             k.made.push(UNDEF)
-            args = [small(HP_NEW_DATE if kind == PK_DATE else HP_REGEXP if kind == PK_REGEXP else HP_BOX if kind == PK_BOX else HP_DOM if kind == PK_DOM else HP_KEY if kind == PK_KEY else HP_ERROR)]
-            for i in 0..1 if kind == PK_DATE or kind == PK_BOX or kind == PK_KEY else 2 if kind == PK_REGEXP else 4:
+            args = [small(HP_NEW_DATE if kind == PK_DATE else HP_REGEXP if kind == PK_REGEXP else HP_BOX if kind == PK_BOX else HP_DOM if kind == PK_DOM else HP_KEY if kind == PK_KEY else HP_WASM if kind == PK_WASM else HP_ERROR)]
+            for i in 0..1 if kind == PK_DATE or kind == PK_BOX or kind == PK_KEY or kind == PK_WASM else 2 if kind == PK_REGEXP else 4:
                 x = unpack_value(&vm, s, &k)
                 if vm.throwing:
                     return UNDEF

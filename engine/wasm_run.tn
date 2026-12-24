@@ -73,6 +73,9 @@ extern "wasm.h":
     fn w_text(to: int, s: str, from_: int, n: int)
     fn w_address(chars: mut [byte], at: int) int
     fn w_ptr(p: int) ptr
+    fn w_copy(from_: int, n: int) int
+    fn w_back(to: int, from_: int, n: int)
+    fn w_last(p: int, n: int) int
     fn w_release(chars: mut [byte], at: int, n: int)
 
 const FN_CODE = 0

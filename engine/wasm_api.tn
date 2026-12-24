@@ -27,6 +27,7 @@ struct Wasm:
     places, rooms: [int]             # what is taken of it, in order
     views: [int]                     # objects with bytes there
     fresh: int                       # bytes of memories since the last look at everything
+    noted: WasmKept                  # wasm_keep.tn
 
 const WT_MODULE = 1
 const WT_INSTANCE = 2
@@ -39,11 +40,11 @@ const ZONE = 1073741824              # bytes for memories at first,
 const ZONE_ADDON = 671088640        #   and with an add-on, when they can't be moved any more
 const ZONE_MOST = 2684354560         # (an array has at most 4 G elements)
 const ROOM_LEAST = 67108864          # a memory that may grow has so much room at least
-const WPAGE = 65536
+const WPAGE = 65536                  # (one is left free behind each memory: a view at its end isn't one of the next)
 const MOVED = 1 << 40                # marks a view that was dealt with
 
 fn no_wasm() Wasm:
-    return Wasm({}, [], [], [], [], [], 0, 0, 0, 0, 0, 0, [], {}, false, 0, 0, 0, [], [], [], 0)
+    return Wasm({}, [], [], [], [], [], 0, 0, 0, 0, 0, 0, [], {}, false, 0, 0, 0, [], [], [], 0, nothing_noted())
 
 fn wasm_part(vm: mut Vm):                        # room for registers, at the first instance
     if vm.wasm.base != 0:
@@ -129,22 +130,6 @@ fn sweep_wasm(vm: mut Vm, g: Live, all: bool):
     if all:
         vm.wasm.fresh = 0
 
-fn undo_wasm(vm: mut Vm, top: int):              # undo.tn: what was made since the mark goes
-    for i in 0..len(vm.wasm.of):
-        if vm.wasm.of[i] != 0 and addr(vm.wasm.of[i]) >= top:
-            drop_wasm(&vm, i)
-    gone: [int] = []
-    for f, o in vm.wasm.fns:
-        if addr(o) >= top:
-            gone.push(f)
-    for f in gone:
-        vm.wasm.fns.remove(f)
-    left: [int] = []
-    for v in vm.wasm.views:
-        if addr(v) < top:
-            left.push(v)
-    vm.wasm.views = left
-
 fn end_wasm(vm: mut Vm):                         # the engine ends
     for i in 0..len(vm.wasm.of):
         if vm.wasm.of[i] != 0:
@@ -152,6 +137,7 @@ fn end_wasm(vm: mut Vm):                         # the engine ends
     if vm.wasm.base != 0:
         w_free(vm.wasm.base)
         w_free(vm.wasm.cs_end - CALLS_MOST * 24)
+    forget_noted(&vm)
     vm.wasm = no_wasm()
 
 # ---------------------------------------------------------------- memories
@@ -175,7 +161,7 @@ fn widen(vm: mut Vm, zone: int, more: int) int:
             m = all[i]
             size = w_get(m + ME_SIZE)
             to = next_ if packed else at - was + first
-            next_ += max(size, WPAGE)
+            next_ += max(size, WPAGE) + WPAGE
             w_move(w_address(&chars, to), w_address(&vm.chars, at), size)
             for k in 0..len(vm.wasm.views):
                 d = vm.heap[addr(vm.wasm.views[k]) + O_DATA]
@@ -183,7 +169,7 @@ fn widen(vm: mut Vm, zone: int, more: int) int:
                     put_raw(&vm, addr(vm.wasm.views[k]) + O_DATA, d - at + to + MOVED)
             vm.wasm.places[i] = to
             if packed:
-                vm.wasm.rooms[i] = max(size, WPAGE)
+                vm.wasm.rooms[i] = max(size, WPAGE) + WPAGE
                 w_put(m + ME_ROOM, max(size, WPAGE))
             w_put(m + ME_PLACE, to)
             w_put(m, w_address(&chars, to))
@@ -206,7 +192,7 @@ fn memory_at(vm: Vm, place: int) int:
 fn memory_bytes(vm: Vm) int:                     # what all memories have
     n = 0
     for at in vm.wasm.places:
-        n += max(w_get(memory_at(vm, at) + ME_SIZE), WPAGE)
+        n += max(w_get(memory_at(vm, at) + ME_SIZE), WPAGE) + WPAGE
     return n
 
 fn shift_shared(vm: mut Vm, far: int):           # buffers of shared memory follow it
@@ -223,7 +209,8 @@ fn shift_shared(vm: mut Vm, far: int):           # buffers of shared memory foll
             put_raw(&vm, o + O_DATA, vm.heap[o + O_DATA] + far)
 
 # A place for a memory: `room` bytes that nobody uses, all 0. -1: there is none.
-fn take_place(vm: mut Vm, room: int) int:
+fn take_place(vm: mut Vm, bytes: int) int:
+    room = bytes + WPAGE
     for time_ in 0..3:
         if vm.wasm.start > 0:
             at = vm.wasm.start
@@ -289,10 +276,11 @@ fn spread(vm: mut Vm, p: int, to: int):          # more room for a memory where 
     for i in 0..len(vm.wasm.places):
         if vm.wasm.places[i] == w_get(p + ME_PLACE):
             end = vm.wasm.places[i + 1] if i + 1 < len(vm.wasm.places) else vm.wasm.stop
-            most = min(end - vm.wasm.places[i], w_get(p + ME_MOST) * WPAGE)
+            most = min(end - vm.wasm.places[i] - WPAGE, w_get(p + ME_MOST) * WPAGE)
             if most >= to:
-                vm.wasm.rooms[i] = min(most, max(to * 3 / 2 / WPAGE * WPAGE, ROOM_LEAST))
-                w_put(p + ME_ROOM, vm.wasm.rooms[i])
+                room = min(most, max(to * 3 / 2 / WPAGE * WPAGE, ROOM_LEAST))
+                vm.wasm.rooms[i] = room + WPAGE
+                w_put(p + ME_ROOM, room)
             return
 
 fn grow_memory(vm: mut Vm, p: int, more: int) int:       # the pages it had, or -1
@@ -765,13 +753,9 @@ fn const_of(vm: mut Vm, inst: int, from_: int) int:
                 break
     return st[len(st) - 1] if len(st) > 0 else 0
 
-# The instance: `list` has, for each import, a function or a thing's number; then the numbers of the module's own
-# tables, memories and globals (undefined: a global that only the instance sees). What is wrong, or undefined.
-fn new_instance(vm: mut Vm, of: int, m: int, list: int) int:
-    wasm_part(&vm)
+fn bare_instance(vm: Vm, thing: int, m: int) int:         # with its functions, and room for the rest
     p = w_new(IN_BYTES)
-    n = wasm_thing(&vm, of, WT_INSTANCE, p)
-    w_put(p + IN_THING, n)
+    w_put(p + IN_THING, thing)
     w_put(p + IN_MOD, m)
     fns = len(vm.wasm.mods[m].fns)
     w_put(p + IN_FNS, w_new(fns * 8))
@@ -798,6 +782,15 @@ fn new_instance(vm: mut Vm, of: int, m: int, list: int) int:
         for x in t.rs:
             k += wide(x) * 8
         w_put(f + FN_RESULTS, k)
+    return p
+
+# The instance: `list` has, for each import, a function or a thing's number; then the numbers of the module's own
+# tables, memories and globals (undefined: a global that only the instance sees). What is wrong, or undefined.
+fn new_instance(vm: mut Vm, of: int, m: int, list: int) int:
+    wasm_part(&vm)
+    p = bare_instance(vm, 0, m)
+    n = wasm_thing(&vm, of, WT_INSTANCE, p)
+    w_put(p + IN_THING, n)
     at = [0, 0, 0, 0, 0]
     k = 0
     for i in 0..len(vm.wasm.mods[m].imports):
@@ -914,6 +907,7 @@ const WA_IS_FN = 17
 const WA_BYTES = 18
 const WA_CHECK = 19
 const WA_TURN = 20
+const WA_HOLDS = 21
 
 fn wasm_op(vm: mut Vm, at: int, n: int, direct: bool) int:
     a1 = arg(vm, at, n, 1)
@@ -952,8 +946,10 @@ fn wasm_op(vm: mut Vm, at: int, n: int, direct: bool) int:
             return array_v(&vm, out)
         WA_BYTES:
             m = thing_no(&vm, a1, WT_MODULE) - 1
+            if m < 0:
+                return UNDEF
             v_ = vm.wasm.mods[m].bytes
-            return UNDEF if m < 0 else bytes_of(&vm, v_)
+            return bytes_of(&vm, v_)
         WA_MEMORY:
             return small(new_memory(&vm, a1, int(num_of(a2)), int(num_of(a3))))
         WA_BUFFER:                               # the memory's bytes, with this prototype
@@ -1068,6 +1064,9 @@ fn wasm_op(vm: mut Vm, at: int, n: int, direct: bool) int:
             if p == 0:
                 return UNDEF
             return start_instance(&vm, p, direct)
+        WA_HOLDS:                                # is it a memory's?
+            d = vm.heap[addr(a1) + O_DATA]
+            return bool_v(vm.wasm.on and d >= vm.wasm.start and d < vm.wasm.stop)
         _:                                       # WA_IS_FN
             return TRUE if fn_of(vm, a1) != 0 else FALSE
 

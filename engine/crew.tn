@@ -94,5 +94,7 @@ fn rest(h: mut Host):
             return
         keep_warm(&h)
         keep_engine(&h, t[0])
+        if not h.on_disk:
+            return
     let_go(&h.vm[0])
     h.vm = []

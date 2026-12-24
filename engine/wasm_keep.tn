@@ -1,0 +1,335 @@
+# WebAssembly between files (undo.tn), and in copies of an engine (undo.tn's twin, snap.tn). Its things are memory of the
+# system's own, which nobody logs: what a file may change in the older ones (memories, tables, globals, and which
+# segments an instance has dropped) is copied at the mark, and put back when the file is done. A copy of the engine gets
+# things of its own under the same numbers, made from a description without any address.
+
+struct WasmKept:
+    things: [int]                    # which of them, where their copies are, and sizes:
+    copies: [int]                    #   of a memory: its bytes, and which growth it was
+    sizes: [int]
+    turns: [int]
+    views: [int]                     # object, memory, how far into it: three each
+    same: bool                       # nothing has changed since
+
+struct WasmPack:
+    xs: [int]
+    text: str                        # modules and memories, one after another
+
+fn nothing_noted() WasmKept:
+    return WasmKept([], [], [], [], [], false)
+
+fn forget_noted(vm: mut Vm):
+    for p in vm.wasm.noted.copies:
+        w_free(p)
+    vm.wasm.noted = nothing_noted()
+
+fn views_of(vm: Vm) [int]:                       # (object, memory, how far) each
+    out: [int] = []
+    for v in vm.wasm.views:
+        d = vm.heap[addr(v) + O_DATA]
+        for i in 0..len(vm.wasm.of):
+            if vm.wasm.of[i] != 0 and vm.wasm.kind[i] == WT_MEMORY:
+                at = w_get(vm.wasm.at[i] + ME_PLACE)
+                if d >= at and d <= at + w_get(vm.wasm.at[i] + ME_SIZE):
+                    out.push(v)
+                    out.push(i)
+                    out.push(d - at)
+                    break
+    return out
+
+# What an instance may change: its own globals, and how much is left of its segments.
+fn instance_parts(vm: Vm, p: int) [(int, int)]:
+    m = w_get(p + IN_MOD)
+    return [(w_get(p + IN_GLOBALS), len(vm.wasm.mods[m].globals) * 32), (w_get(p + IN_DATAS), len(vm.wasm.mods[m].datas) * 8), (w_get(p + IN_ELEMS), len(vm.wasm.mods[m].elems) * 8)]
+
+fn note_wasm(vm: mut Vm):                        # at a mark
+    if len(vm.wasm.of) == 0 or vm.wasm.noted.same:
+        return
+    forget_noted(&vm)
+    k = nothing_noted()
+    for i in 0..len(vm.wasm.of):
+        if vm.wasm.of[i] == 0 or vm.wasm.kind[i] == WT_MODULE:
+            continue
+        p = vm.wasm.at[i]
+        n = 24
+        c = 0
+        turn = 0
+        kind = vm.wasm.kind[i]
+        match kind:
+            WT_INSTANCE:
+                n = 0
+                for part in instance_parts(vm, p):
+                    n += part.1
+                c = w_new(n)
+                n = 0
+                for part in instance_parts(vm, p):
+                    w_move(c + n, part.0, part.1)
+                    n += part.1
+            WT_MEMORY:
+                n = w_get(p + ME_SIZE)
+                turn = w_get(p + ME_TURN)
+                c = w_copy(w_get(p), n)
+            WT_TABLE:
+                n = w_get(p + TB_SIZE)
+                size = n * 8 if w_get(p + TB_TYPE) == W_FUNC else 0
+                c = w_new(size)
+                w_move(c, w_get(p), size)
+            _:
+                c = w_new(24)
+                w_move(c, p, 24)
+        k.things.push(i)
+        k.copies.push(c)
+        k.sizes.push(n)
+        k.turns.push(turn)
+    k.views = views_of(vm)
+    k.same = true
+    vm.wasm.noted = k
+
+# What was made since the mark goes (`top` on), and the rest is as it was then. After the heap was put right.
+fn undo_wasm(vm: mut Vm, top: int):
+    if len(vm.wasm.of) == 0:
+        return
+    for i in 0..len(vm.wasm.of):
+        if vm.wasm.of[i] != 0 and addr(vm.wasm.of[i]) >= top:
+            drop_wasm(&vm, i)
+    fns: {int: int} = {}
+    for f, o in vm.wasm.fns:
+        if addr(o) < top:
+            fns[f] = o
+    vm.wasm.fns = fns
+    vm.wasm.refs = []
+    k = vm.wasm.noted
+    for j in 0..len(k.things):
+        i = k.things[j]
+        p = vm.wasm.at[i]
+        c = k.copies[j]
+        n = k.sizes[j]
+        kind = vm.wasm.kind[i]
+        match kind:
+            WT_INSTANCE:
+                n = 0
+                for part in instance_parts(vm, p):
+                    w_move(part.0, c + n, part.1)
+                    n += part.1
+            WT_MEMORY:                           # (it may have moved: it stays there)
+                size = w_get(p + ME_SIZE)
+                w_back(w_get(p), c, n)
+                if size > n:
+                    w_release(&vm.chars, w_get(p + ME_PLACE) + n, size - n)
+                w_put(p + ME_SIZE, n)
+                w_put(p + ME_TURN, k.turns[j])
+            WT_TABLE:
+                if w_get(p + TB_TYPE) == W_FUNC:
+                    w_move(w_get(p), c, n * 8)
+                    if w_get(p + TB_SIZE) > n:
+                        w_zero(w_get(p) + n * 8, (w_get(p + TB_SIZE) - n) * 8)
+                w_put(p + TB_SIZE, n)
+            _:
+                w_move(p, c, 24)
+    put_views(&vm, k.views)
+
+fn put_views(vm: mut Vm, xs: [int]):             # (nothing is logged: this is how it is from now on)
+    vm.wasm.views = []
+    for i in 0..len(xs) / 3:
+        vm.wasm.views.push(xs[i * 3])
+        vm.heap[addr(xs[i * 3]) + O_DATA] = w_get(vm.wasm.at[xs[i * 3 + 1]] + ME_PLACE) + xs[i * 3 + 2]
+
+# ---------------------------------------------------------------- copies
+
+fn fn_no(f: int) int:                            # a function without its address: its instance and which; -1: none
+    return -1 if f == 0 else w_get(w_get(f + FN_INST) + IN_THING) << 32 | w_get(f + FN_INDEX)
+
+fn fn_at(vm: Vm, x: int) int:
+    return 0 if x == -1 else w_get(vm.wasm.at[x >> 32] + IN_OWN) + (x & LOW32) * FN_BYTES
+
+fn pack_wasm(vm: Vm) WasmPack:
+    n = len(vm.wasm.of)
+    out = WasmPack([], "")
+    if n == 0:
+        return out
+    out.xs = [n, vm.wasm.turns]
+    module: {int: int} = {}                      # the number of the thing that is this one of mods
+    for i in 0..n:
+        if vm.wasm.of[i] != 0 and vm.wasm.kind[i] == WT_MODULE:
+            module[vm.wasm.at[i]] = i
+    for i in 0..n:                               # first whose each is, its kind, and an instance's module
+        of = vm.wasm.of[i]
+        out.xs.push(of)
+        out.xs.push(0 if of == 0 else vm.wasm.kind[i])
+        out.xs.push(module[w_get(vm.wasm.at[i] + IN_MOD)] if of != 0 and vm.wasm.kind[i] == WT_INSTANCE else 0)
+    texts: [str] = []
+    for kind in [WT_MODULE, WT_MEMORY, WT_TABLE, WT_GLOBAL, WT_INSTANCE]:
+        for i in 0..n:
+            if vm.wasm.of[i] == 0 or vm.wasm.kind[i] != kind:
+                continue
+            p = vm.wasm.at[i]
+            match kind:
+                WT_MODULE:
+                    out.xs.push(len(vm.wasm.mods[p].bytes))
+                    texts.push(vm.wasm.mods[p].bytes)
+                WT_MEMORY:
+                    size = w_last(w_get(p), w_get(p + ME_SIZE))
+                    for k in [ME_SIZE, ME_ROOM, ME_MOST, ME_TURN]:
+                        out.xs.push(w_get(p + k))
+                    out.xs.push(size)
+                    texts.push(string_at(w_ptr(w_get(p)), size))
+                WT_TABLE:
+                    for k in [TB_SIZE, TB_MOST, TB_TYPE]:
+                        out.xs.push(w_get(p + k))
+                    if w_get(p + TB_TYPE) == W_FUNC:
+                        for k in 0..w_get(p + TB_SIZE):
+                            out.xs.push(fn_no(w_get(w_get(p) + k * 8)))
+                WT_GLOBAL:
+                    out.xs.push(w_get(p + 16))
+                    out.xs.push(cell_value(p))
+                _:
+                    m = w_get(p + IN_MOD)
+                    for k in 0..len(vm.wasm.mods[m].fns):
+                        out.xs.push(fn_no(w_get(w_get(p + IN_FNS) + k * 8)))
+                    for k in 0..len(vm.wasm.mods[m].tables):
+                        out.xs.push(w_get(w_get(w_get(p + IN_TABLES) + k * 8) + TB_THING))
+                    out.xs.push(w_get(w_get(p + IN_MEM) + ME_THING))
+                    for k in 0..len(vm.wasm.mods[m].globals):
+                        g = w_get(w_get(p + IN_GLOBALS) + k * 8)
+                        out.xs.push(w_get(g + 8))
+                        out.xs.push(w_get(g + 16))
+                        out.xs.push(cell_value(g))
+                    for k in 0..len(vm.wasm.mods[m].datas):
+                        out.xs.push(w_get(w_get(p + IN_DATAS) + k * 8))
+                    for k in 0..len(vm.wasm.mods[m].elems):
+                        out.xs.push(w_get(w_get(p + IN_ELEMS) + k * 8))
+    out.xs.push(len(vm.wasm.fns))
+    for f, o in vm.wasm.fns:
+        out.xs.push(fn_no(f))
+        out.xs.push(o)
+    out.xs.extend(views_of(vm))
+    out.text = "".join(texts)
+    return out
+
+fn cell_value(g: int) int:
+    return fn_no(w_get(g)) if w_get(g + 16) == W_FUNC else w_get(g)
+
+struct Unpack:
+    at, from_: int
+
+fn next_x(g: WasmPack, u: mut Unpack) int:
+    u.at += 1
+    return g.xs[u.at - 1]
+
+# Makes the same things in an engine that has none, but whose heap knows of them. False: there is no room.
+fn unpack_wasm(vm: mut Vm, g: WasmPack) bool:
+    vm.wasm = no_wasm()
+    if len(g.xs) == 0:
+        return true
+    wasm_part(&vm)
+    n = g.xs[0]
+    vm.wasm.turns = g.xs[1]
+    for i in 0..n:
+        vm.wasm.of.push(g.xs[2 + i * 3])
+        vm.wasm.kind.push(g.xs[3 + i * 3])
+        vm.wasm.at.push(0)
+        if vm.wasm.of[i] == 0:
+            vm.wasm.spare.push(i)
+    u = Unpack(2 + n * 3, 0)
+    for i in 0..n:
+        if vm.wasm.kind[i] == WT_MODULE:
+            size = next_x(g, &u)
+            m = read_module(&vm, g.text[u.from_..u.from_ + size])
+            u.from_ += size
+            if m.bad != "":
+                return false
+            vm.wasm.at[i] = len(vm.wasm.mods)
+            vm.wasm.mods.push(m)
+    for i in 0..n:                               # (so that there are functions to refer to)
+        if vm.wasm.kind[i] == WT_INSTANCE:
+            vm.wasm.at[i] = bare_instance(vm, i, vm.wasm.at[g.xs[4 + i * 3]])
+    for i in 0..n:
+        if vm.wasm.kind[i] == WT_MEMORY:
+            p = w_new(ME_BYTES)
+            vm.wasm.at[i] = p
+            size = next_x(g, &u)
+            room = next_x(g, &u)
+            place = take_place(&vm, max(room, WPAGE))
+            if place < 0:
+                room = size
+                place = take_place(&vm, max(room, WPAGE))
+            if place < 0:
+                return false
+            w_put(p + ME_SIZE, size)
+            w_put(p + ME_PLACE, place)
+            w_put(p + ME_ROOM, room)
+            w_put(p + ME_THING, i)
+            w_put(p, w_address(&vm.chars, place))
+            x = next_x(g, &u)
+            w_put(p + ME_MOST, x)
+            x = next_x(g, &u)
+            w_put(p + ME_TURN, x)
+            x = next_x(g, &u)
+            w_text(w_get(p), g.text, u.from_, x)
+            u.from_ += x
+    for i in 0..n:
+        if vm.wasm.kind[i] == WT_TABLE:
+            p = w_new(TB_BYTES)
+            vm.wasm.at[i] = p
+            size = next_x(g, &u)
+            x = next_x(g, &u)
+            w_put(p + TB_MOST, x)
+            x = next_x(g, &u)
+            w_put(p + TB_TYPE, x)
+            w_put(p + TB_SIZE, size)
+            w_put(p + TB_ROOM, size)
+            w_put(p + TB_THING, i)
+            w_put(p, w_new(size * 8 if x == W_FUNC else 8))
+            if x == W_FUNC:
+                for k in 0..size:
+                    y = next_x(g, &u)
+                    w_put(w_get(p) + k * 8, fn_at(vm, y))
+    for i in 0..n:
+        if vm.wasm.kind[i] == WT_GLOBAL:
+            p = w_new(24)
+            vm.wasm.at[i] = p
+            w_put(p + 8, i)
+            fill_cell(vm, g, &u, p)
+    for i in 0..n:
+        if vm.wasm.kind[i] == WT_INSTANCE:
+            p = vm.wasm.at[i]
+            m = w_get(p + IN_MOD)
+            for k in 0..len(vm.wasm.mods[m].fns):
+                x = next_x(g, &u)
+                w_put(w_get(p + IN_FNS) + k * 8, fn_at(vm, x))
+            for k in 0..len(vm.wasm.mods[m].tables):
+                x = next_x(g, &u)
+                w_put(w_get(p + IN_TABLES) + k * 8, vm.wasm.at[x])
+            x = next_x(g, &u)
+            if x >= 0:
+                w_put(p + IN_MEM, vm.wasm.at[x])
+            for k in 0..len(vm.wasm.mods[m].globals):
+                x = next_x(g, &u)
+                if x >= 0:
+                    u.at += 2
+                    w_put(w_get(p + IN_GLOBALS) + k * 8, vm.wasm.at[x])
+                else:
+                    own = w_get(p + IN_GLOBALS) + len(vm.wasm.mods[m].globals) * 8 + k * 24
+                    w_put(own + 8, -1)
+                    fill_cell(vm, g, &u, own)
+                    w_put(w_get(p + IN_GLOBALS) + k * 8, own)
+            for k in 0..len(vm.wasm.mods[m].datas):
+                x = next_x(g, &u)
+                w_put(w_get(p + IN_DATAS) + k * 8, x)
+            for k in 0..len(vm.wasm.mods[m].elems):
+                x = next_x(g, &u)
+                w_put(w_get(p + IN_ELEMS) + k * 8, x)
+    for i in 0..next_x(g, &u):                   # functions that scripts have: the object says where they are
+        x = next_x(g, &u)
+        f = fn_at(vm, x)
+        o = next_x(g, &u)
+        vm.wasm.fns[f] = o
+        vm.heap[vm.heap[addr(vm.heap[addr(o) + O_EXTRA]) + O_DATA]] = num_v(float(f))
+    put_views(&vm, g.xs[u.at..])
+    return true
+
+fn fill_cell(vm: Vm, g: WasmPack, u: mut Unpack, p: int):
+    t = next_x(g, &u)
+    x = next_x(g, &u)
+    w_put(p + 16, t)
+    w_put(p, fn_at(vm, x) if t == W_FUNC else x)

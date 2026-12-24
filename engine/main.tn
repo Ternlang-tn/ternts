@@ -281,6 +281,7 @@ fn run_file(vm: mut Vm, path: str):
         os.exit(1)
 
 fn main():
+    jit_tests()
     if len(os.args()) < 2:
         print("usage: js FILE.js")
         os.exit(2)

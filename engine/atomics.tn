@@ -138,8 +138,9 @@ fn to_big(vm: mut Vm, v: int) int:
             Some(x):
                 return big_v(&vm, x)
             None:
-                pass
-    s = to_text(&vm, p)
+                throw_error(&vm, "SyntaxError", "Cannot convert " + to_text(&vm, p) + " to a BigInt")
+                return UNDEF
+    s = "Symbol(" + sym_name(&vm, p) + ")" if p >> 48 == G_SYM else to_text(&vm, p)
     type_error(&vm, "Cannot convert " + s + " to a BigInt")
     return UNDEF
 

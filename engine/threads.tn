@@ -321,6 +321,7 @@ fn run_worker(id: int, thread: int, h: Hand) int:
     vm.loop.worker = id
     js_thread_limit(thread, &vm.limit)
     vm.poison = os.env("JS_POISON", "") != ""
+    jit_mode(&vm)
     if vm.poison:
         vm.limit = FIRST
     vm.loop.on = true
@@ -359,8 +360,6 @@ fn run_worker(id: int, thread: int, h: Hand) int:
             c_shutdown(s.c.fd, 2)
     js_thread_ends()
     let_go(&vm)
-    end_crypt(&vm)
-    end_wasm(&vm)
     close_inbox(vm.loop.bell)
     drop_share(&vm)
     if len(vm.chars) > TEXT + SHARE:

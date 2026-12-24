@@ -86,5 +86,21 @@ static inline void w_release(uint8_t *chars, int64_t at, int64_t n) {
 #endif
     memset(chars + at, 0, (size_t)n);
 }
+// A copy that takes only what isn't 0, and putting it back where something changed; how many bytes there are up to the last that isn't 0.
+WF int64_t w_copy(int64_t from, int64_t n) {
+    static const char none[16384];
+    char *to = calloc((size_t)(n > 0 ? n : 8), 1), *f = (char *)(intptr_t)from;
+    for (int64_t i = 0; to && i < n; i += 16384) if (memcmp(f + i, none, 16384)) memcpy(to + i, f + i, 16384);
+    return (int64_t)(intptr_t)to;
+}
+WF void w_back(int64_t to, int64_t from, int64_t n) {
+    char *t = (char *)(intptr_t)to, *f = (char *)(intptr_t)from;
+    for (int64_t i = 0; i < n; i += 16384) if (memcmp(t + i, f + i, 16384)) memcpy(t + i, f + i, 16384);
+}
+WF int64_t w_last(int64_t p, int64_t n) {
+    const char *c = (const char *)(intptr_t)p;
+    while (n > 0 && c[n - 1] == 0) n--;
+    return n;
+}
 static inline void *w_ptr(int64_t p) { return (void *)(intptr_t)p; }
 #endif

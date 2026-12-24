@@ -3,6 +3,9 @@
 #define JS_JIT_H
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
 #include <sys/mman.h>
@@ -52,6 +55,14 @@ static inline void js_jit_unmap(int64_t mem, int64_t size) { (void)mem; (void)si
 static inline bool js_jit_put(int64_t mem, int64_t at, const int64_t *words, int64_t n) { (void)mem; (void)at; (void)words; (void)n; return 0; }
 #endif
 
+// Tests only: the engine's own program (main.tn) says that JS_JIT may be looked at, which others that contain it never do.
+// How often machine code was gone into is told at the end when JS_JIT has an n in it.
+__attribute__((weak)) bool js_jit_tested;
+__attribute__((weak)) int64_t js_jit_stays;
+static void js_jit_tell(void) { fprintf(stderr, "machine code: %lld stays\n", (long long)js_jit_stays); }
+static inline void js_jit_tests(void) { js_jit_tested = 1; char *e = getenv("JS_JIT"); if (e && strchr(e, 'n')) atexit(js_jit_tell); }
+static inline bool js_jit_in_tests(void) { return js_jit_tested; }
+
 // A worker's engine has this in its thread's memory instead: at any time another thread may put 0 where the limit is, and
 // machine code leaves its loop (threads.h).
 typedef struct js_stoppable { int64_t c[32]; int stop; } js_stoppable;
@@ -63,6 +74,7 @@ static inline int64_t js_jit_run(int64_t mem, int64_t at, const int64_t *stack, 
                                  int64_t mark, bool notes, int64_t limit, int64_t worker, int64_t epoch, int64_t global, const int64_t *shapes, int64_t cmark,
                                  int64_t *fp, int64_t *sp, int64_t *top, int64_t *deep, int64_t *pc) {
 #ifdef JS_JIT
+    js_jit_stays++;
 #define A(x) ((int64_t)(intptr_t)(x))
     int64_t c[] = {A(stack), A(heap), A(frames), A(ic), A(finfo), A(code), A(consts), A(wide), A(chars), A(one), A(bits), mem, mark, notes, limit, nheap - 8192, epoch, global,
                    shapes[0], shapes[1], shapes[2], cmark, A(stack + *fp), A(frames + (*sp - 1) * 6), *top, *deep, *pc, A(stack + nstack - 70000), A(frames + 8999 * 6), (int64_t)0x9E3779B97F4A7C15};

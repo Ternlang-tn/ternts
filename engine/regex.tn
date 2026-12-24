@@ -252,7 +252,7 @@ fn rx_term(r: mut Rx) [int]:
             else:
                 ranges, x = rx_escape(&r)
                 if x >= 0:
-                    atom_ = [X_CHAR, rx_fold(x) if r.flags & RF_I != 0 else x]
+                    atom_ = [X_CHAR, rx_fold(x, rx_how(r.flags))]
                     if x > 0xFFFF and r.flags & RF_U == 0:
                         atom_ = [X_CHAR, 0xD800 + ((x - 0x10000) >> 10), X_CHAR, 0xDC00 + (x & 1023)]
                         if r.back:
@@ -268,7 +268,7 @@ fn rx_term(r: mut Rx) [int]:
             if r.flags & RF_U != 0 and c >= 0xD800 and c < 0xDC00 and rx_at(r, 0) >= 0xDC00:
                 d = 0x10000 + ((c - 0xD800) << 10) + (rx_at(r, 0) - 0xDC00)
                 r.i += 1
-            atom_ = [X_CHAR, rx_fold(d) if r.flags & RF_I != 0 else d]
+            atom_ = [X_CHAR, rx_fold(d, rx_how(r.flags))]
     # how often
     c = rx_at(r, 0)
     least = 1
@@ -543,7 +543,7 @@ fn rx_class(r: mut Rx) [int]:
             s = x.strings[len(x.strings) - (k & 0xFFFFFFFF)]
             one: [int] = []
             for c in s if not r.back else s.reversed():
-                append(&one, [X_CHAR, rx_fold(c) if r.flags & RF_I != 0 else c])
+                append(&one, [X_CHAR, rx_fold(c, rx_how(r.flags))])
             out = joined([[X_SPLIT, 0, len(one) + 2], one, [X_JMP, len(out)], out])
         return out
     r.i += 1
@@ -589,48 +589,105 @@ fn rx_class_char(r: mut Rx, ranges: mut [int]) int:
 fn rx_set(ranges: [int], neg: bool, flags: int) [int]:
     bits = [0, 0, 0, 0]
     for c in 0..256:
-        yes = rx_in(ranges, c)
-        if not yes and flags & RF_I != 0:
-            yes = rx_in(ranges, rx_fold(c)) or rx_in(ranges, rx_upper(c))
+        yes = rx_among(ranges, 0, len(ranges) / 2, c, rx_how(flags))
         if yes != neg:
             bits[c >> 6] |= 1 << (c & 63)
     return joined([[X_SET, len(ranges) / 2, 1 if neg else 0], bits, ranges])
 
-fn rx_in(ranges: [int], c: int) bool:
-    for i in 0..len(ranges) / 2:
-        if c >= ranges[i * 2] and c <= ranges[i * 2 + 1]:
+# How letters are compared: 0 as they are, 1 by capitals (/i), 2 by Unicode's simple folding (/iu, /iv).
+fn rx_how(flags: int) int:
+    return 0 if flags & RF_I == 0 else 2 if flags & (RF_U | RF_V) != 0 else 1
+
+# The one letter that stands for all that are the same: the small one in ASCII and with /iu, the capital beyond ASCII with /i.
+fn rx_fold(c: int, how: int) int:
+    if how == 0:
+        return c
+    if c < 128:
+        return c + 32 if c >= 65 and c <= 90 else c
+    if c >= 0x2E80 and c < 0xA640 or c >= 0xAC00 and c < 0xD7A4:
+        return c
+    if how == 1:
+        d = near_partner(c, true)
+        if d != 0 or plain_letter(c, true):
+            return c + d
+        t = cases()
+        u = partner(t.up, c)
+        return c if u < 128 or (c | (1 << 21)) in t.many else u
+    if c == 0x130 or c == 0x131:
+        return c
+    if c == 0x1FD3 or c == 0x1FE3:
+        return 0x390 if c == 0x1FD3 else 0x3B0
+    if c == 0xFB05:
+        return 0xFB06
+    t = cases()
+    return partner(t.down, partner(t.up, c))
+
+# The letters that are the same as another one but aren't its own partner either way, like ς and the Kelvin sign.
+const ALIKE: shared[[{int: [int]}]] = task.shared(no_alike())
+
+fn no_alike() [{int: [int]}]:
+    l: [{int: [int]}] = []
+    return l
+
+fn rx_others(f: int, how: int) [int]:
+    fn once(l: mut [{int: [int]}]) [int]:
+        if len(l) == 0:
+            t = cases()
+            for h in 1..3:
+                m: {int: [int]} = {}
+                none: [int] = []
+                for runs in [t.up, t.down]:
+                    for i in 0..len(runs) / 4:
+                        for k in 0..(runs[i * 4 + 1] - runs[i * 4]) / runs[i * 4 + 2] + 1:
+                            c = runs[i * 4] + k * runs[i * 4 + 2]
+                            g = rx_fold(c, h)
+                            if c != g and c != partner(t.up, g) and c != partner(t.down, g):
+                                had = m.get(g, none)
+                                had.push(c)
+                                m[g] = had
+                l.push(m)
+        nobody: [int] = []
+        return l[how - 1].get(f, nobody)
+    return ALIKE.update(once)
+
+fn rx_within(l: [int], at: int, n: int, c: int) bool:
+    for i in 0..n:
+        if c >= l[at + i * 2] and c <= l[at + i * 2 + 1]:
             return true
     return false
 
-fn rx_fold(c: int) int:                          # to lower case, for letters with a simple partner
-    if c < 128:
-        return c + 32 if c >= 65 and c <= 90 else c
-    if (c >= 192 and c <= 222 and c != 215) or (c >= 913 and c <= 939) or (c >= 1040 and c <= 1071):
-        return c + 32
-    if c >= 1024 and c <= 1039:
-        return c + 80
-    if (c >= 256 and c <= 311) or (c >= 330 and c <= 375) or (c >= 1120 and c <= 1279) or (c >= 7680 and c <= 7935):
-        return c | 1
-    return c
-
-fn rx_upper(c: int) int:
-    if c < 128:
-        return c - 32 if c >= 97 and c <= 122 else c
-    if (c >= 224 and c <= 254 and c != 247) or (c >= 945 and c <= 971 and c != 962) or (c >= 1072 and c <= 1103):
-        return c - 32
-    if c >= 1104 and c <= 1119:
-        return c - 80
-    if c == 255:
-        return 376
-    if (c >= 256 and c <= 311) or (c >= 330 and c <= 375) or (c >= 1120 and c <= 1279) or (c >= 7680 and c <= 7935):
-        return c & ~1
-    return c
+# Is c, or a letter that is the same, in one of the n ranges that start at `at`?
+fn rx_among(l: [int], at: int, n: int, c: int, how: int) bool:
+    if rx_within(l, at, n, c):
+        return true
+    if how == 0:
+        return false
+    f = rx_fold(c, how)
+    if f != c and rx_within(l, at, n, f):
+        return true
+    if f < 128:
+        if f < 97 or f > 122:
+            return false
+        return rx_within(l, at, n, f - 32) or how == 2 and (f == 107 and rx_within(l, at, n, 0x212A) or f == 115 and rx_within(l, at, n, 0x17F))
+    if f >= 0x2E80 and f < 0xA640 or f >= 0xAC00 and f < 0xD7A4:
+        return false
+    t = cases()
+    u = partner(t.up, f)
+    d = partner(t.down, f)
+    if u != f and rx_fold(u, how) == f and rx_within(l, at, n, u) or d != f and rx_fold(d, how) == f and rx_within(l, at, n, d):
+        return true
+    if how == 2 and (f == 0x390 and rx_within(l, at, n, 0x1FD3) or f == 0x3B0 and rx_within(l, at, n, 0x1FE3) or f == 0xFB06 and rx_within(l, at, n, 0xFB05)):
+        return true
+    for x in rx_others(f, how):
+        if rx_within(l, at, n, x):
+            return true
+    return false
 
 # Does the one-character instruction at pc accept c?
-fn rx_one(code: [int], pc: int, c: int, icase: bool) bool:
+fn rx_one(code: [int], pc: int, c: int, how: int) bool:
     match code[pc]:
         X_CHAR:
-            return c == code[pc + 1] or (icase and rx_fold(c) == code[pc + 1])
+            return c == code[pc + 1] or (how != 0 and rx_fold(c, how) == code[pc + 1])
         X_ANY:
             return c != 10 and c != 13 and c != 0x2028 and c != 0x2029
         X_ALL:
@@ -638,13 +695,7 @@ fn rx_one(code: [int], pc: int, c: int, icase: bool) bool:
         _:
             if c < 256:
                 return (code[pc + 3 + (c >> 6)] >> (c & 63)) & 1 == 1
-            yes = false
-            for i in 0..code[pc + 1]:
-                lo = code[pc + 7 + i * 2]
-                hi = code[pc + 8 + i * 2]
-                if (c >= lo and c <= hi) or (icase and ((rx_fold(c) >= lo and rx_fold(c) <= hi) or (rx_upper(c) >= lo and rx_upper(c) <= hi))):
-                    yes = true
-                    break
+            yes = rx_among(code, pc + 7, code[pc + 1], c, how)
             return yes != (code[pc + 2] == 1)
     return false
 
@@ -665,7 +716,7 @@ fn rx_run(vm: Vm, prog: Prog, pc0: int, p: int, start: int, dir: int, caps: mut 
     n = vm.heap[p + 1]
     wide = vm.heap[p] == S_TWO
     off = vm.heap[p + 2]
-    icase = prog.flags & RF_I != 0
+    how = rx_how(prog.flags)
     uni = prog.flags & RF_U != 0 and wide
     marks = prog.groups * 2
     pc = pc0
@@ -686,7 +737,7 @@ fn rx_run(vm: Vm, prog: Prog, pc0: int, p: int, start: int, dir: int, caps: mut 
                         if uni and c >= 0xDC00 and c < 0xE000 and at > 0 and unit(vm, p, at - 1) >= 0xD800 and unit(vm, p, at - 1) < 0xDC00:
                             c = 0x10000 + ((unit(vm, p, at - 1) - 0xD800) << 10) + (c - 0xDC00)
                             at -= 1
-                        ok = rx_one(prog.code, pc, c, icase)
+                        ok = rx_one(prog.code, pc, c, how)
                         pc += rx_size(prog.code, pc)
                 elif at >= n:
                     ok = false
@@ -696,10 +747,10 @@ fn rx_run(vm: Vm, prog: Prog, pc0: int, p: int, start: int, dir: int, caps: mut 
                     if uni and c >= 0xD800 and c < 0xDC00 and at + 1 < n and unit(vm, p, at + 1) >> 10 == 55:
                         c = 0x10000 + ((c - 0xD800) << 10) + (unit(vm, p, at + 1) - 0xDC00)
                         w = 2
-                    if prog.code[pc] == X_CHAR and not icase:
+                    if prog.code[pc] == X_CHAR and how == 0:
                         ok = c == prog.code[pc + 1]
                     else:
-                        ok = rx_one(prog.code, pc, c, icase)
+                        ok = rx_one(prog.code, pc, c, how)
                     at += w
                     pc += rx_size(prog.code, pc)
             X_RUN:
@@ -713,7 +764,7 @@ fn rx_run(vm: Vm, prog: Prog, pc0: int, p: int, start: int, dir: int, caps: mut 
                 lim = most if most >= 0 else n + 1
                 if not greedy:
                     lim = least
-                while dir < 0 and k < lim and e > 0 and rx_one(prog.code, body, unit(vm, p, e - 1), icase):
+                while dir < 0 and k < lim and e > 0 and rx_one(prog.code, body, unit(vm, p, e - 1), how):
                     e -= 1
                     k += 1
                 if dir > 0 and not wide and prog.code[body] == X_SET:
@@ -727,7 +778,7 @@ fn rx_run(vm: Vm, prog: Prog, pc0: int, p: int, start: int, dir: int, caps: mut 
                     lim = k
                 while dir > 0 and k < lim and e < n:
                     c = int(vm.chars[off + e]) if not wide else unit(vm, p, e)
-                    if not rx_one(prog.code, body, c, icase):
+                    if not rx_one(prog.code, body, c, how):
                         break
                     e += 1
                     k += 1
@@ -819,8 +870,12 @@ fn rx_run(vm: Vm, prog: Prog, pc0: int, p: int, start: int, dir: int, caps: mut 
                     while ok and i < b - a:
                         x = unit(vm, p, a + i)
                         y = unit(vm, p, from_ + i)
-                        ok = x == y or icase and rx_fold(x) == rx_fold(y)
                         i += 1
+                        if uni and x >= 0xD800 and x < 0xDC00 and x == y and i < b - a:      # (a pair is one letter)
+                            x = 0x10000 + ((x - 0xD800) << 10) + (unit(vm, p, a + i) - 0xDC00)
+                            y = 0x10000 + ((y - 0xD800) << 10) + (unit(vm, p, from_ + i) - 0xDC00)
+                            i += 1
+                        ok = x == y or how != 0 and rx_fold(x, how) == rx_fold(y, how)
                     at = from_ + b - a if dir > 0 else from_
                 pc += 2
             X_LOOK:
@@ -847,7 +902,7 @@ fn rx_run(vm: Vm, prog: Prog, pc0: int, p: int, start: int, dir: int, caps: mut 
             at = bt[sp + 1]
             least = bt[sp + 2]
             if pc >= 0:
-                if at != least and dir > 0 and not wide and not icase and prog.code[pc] == X_CHAR:
+                if at != least and dir > 0 and not wide and how == 0 and prog.code[pc] == X_CHAR:
                     c = prog.code[pc + 1]        # a run gives back up to where what follows it can start
                     while at > least and (at >= n or int(vm.chars[off + at]) != c):
                         at -= 1
@@ -858,7 +913,7 @@ fn rx_run(vm: Vm, prog: Prog, pc0: int, p: int, start: int, dir: int, caps: mut 
                 q = -1000000 - pc
                 if at < n if dir > 0 else at > 0:
                     c = unit(vm, p, at if dir > 0 else at - 1)
-                    if rx_one(prog.code, q + 5, c, icase):
+                    if rx_one(prog.code, q + 5, c, how):
                         if prog.code[q + 2] < 0 or least + 1 < prog.code[q + 2]:
                             try_later(&bt, &sp, pc, at + dir, least + 1)
                         at += dir

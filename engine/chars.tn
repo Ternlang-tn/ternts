@@ -1,0 +1,597 @@
+# js: letters' other case (toUpperCase, toLowerCase and what languages do differently), and where text may be parted into
+# characters, words and sentences (Intl.Segmenter), by Unicode's rules as ICU has them.
+import task
+
+struct Cases:                                    # read when a letter beyond ASCII first needs them, once for all threads
+    down: [int]                                  # runs of letters: first, last, step, how far their partner is
+    up: [int]
+    many: {int: [int]}                           # a letter -> its lower case, where that's more than one (its upper case: | 1 << 21)
+    cased: [int]                                 # from, to, from, to ...
+    past: [int]                                  # what's looked past around a sigma
+
+const CASES: shared[[Cases]] = task.shared(no_cases())
+
+fn no_cases() [Cases]:
+    l: [Cases] = []
+    return l
+
+fn cases() Cases:
+    fn once(l: mut [Cases]) Cases:
+        if len(l) == 0:
+            l.push(read_cases())
+        return l[0]
+    return CASES.update(once)
+
+fn read_cases() Cases:
+    c = Cases([], [], {}, [], [])
+    b = inflated(CASE_DATA)
+    at = 0
+    c.down = read_partners(b, &at, 0, &c.many)
+    c.up = read_partners(b, &at, 1 << 21, &c.many)
+    c.cased = read_ranges(b, &at)
+    c.past = read_ranges(b, &at)
+    return c
+
+fn read_partners(b: [byte], at: mut int, flag: int, many: mut {int: [int]}) [int]:
+    l: [int] = []
+    c = 0
+    for i in 0..var_int(b, &at):
+        c += var_int(b, &at)
+        l.push(c)
+        n = var_int(b, &at)
+        c += (n >> 1) * ((n & 1) + 1)
+        l.push(c)
+        l.push((n & 1) + 1)
+        d = var_int(b, &at)
+        l.push(-(d >> 1) if d & 1 == 1 else d >> 1)
+    c = 0
+    for i in 0..var_int(b, &at):
+        c += var_int(b, &at)
+        t: [int] = []
+        for j in 0..var_int(b, &at):
+            t.push(var_int(b, &at))
+        many[c | flag] = t
+    return l
+
+fn read_ranges(b: [byte], at: mut int) [int]:
+    l: [int] = []
+    c = 0
+    for i in 0..var_int(b, &at):
+        c += var_int(b, &at)
+        l.push(c)
+        c += var_int(b, &at)
+        l.push(c)
+    return l
+
+# The commonest letters' partners without a look at the tables: how far they are, 0 when the tables must say.
+fn near_partner(c: int, up: bool) int:
+    if c < 0x100:
+        if up:
+            return -32 if c >= 0xE0 and c != 0xF7 and c != 0xFF else 0
+        return 32 if c >= 0xC0 and c < 0xDF and c != 0xD7 else 0
+    if c >= 0x391 and c <= 0x3C9:
+        if up:
+            return -32 if c >= 0x3B1 and c != 0x3C2 else 0
+        return 32 if c <= 0x3A9 and c != 0x3A2 else 0
+    if c >= 0x400 and c < 0x460:
+        if up:
+            return 0 if c < 0x430 else -32 if c < 0x450 else -80
+        return 0 if c >= 0x430 else 32 if c >= 0x410 else 80
+    return 0
+
+# Letters known to stay as they are in this direction.
+fn plain_letter(c: int, up: bool) bool:
+    if c >= 0x400 and c < 0x460:
+        return true
+    if c >= 0x3B1 and c <= 0x3C9 or c >= 0xDF and c < 0x100:
+        return not up
+    return c >= 0x2E80 and c < 0xA640 or c >= 0xAC00 and c < 0xD7A4 or c < 0xB5
+
+fn may_be_many(c: int) bool:
+    return c == 0xDF or c >= 0x130 and c < 0x400 or c >= 0x587 and c < 0x588 or c >= 0x1E96 and c < 0x2000 or c >= 0xFB00 and c < 0xFB18
+
+fn partner(l: [int], c: int) int:
+    lo = 0
+    hi = len(l) / 4
+    while lo < hi:
+        m = (lo + hi) / 2
+        if l[m * 4 + 1] < c:
+            lo = m + 1
+        else:
+            hi = m
+    i = lo * 4
+    if i < len(l) and c >= l[i] and (c - l[i]) % l[i + 2] == 0:
+        return c + l[i + 3]
+    return c
+
+fn in_ranges(l: [int], c: int) bool:
+    lo = 0
+    hi = len(l) / 2
+    while lo < hi:
+        m = (lo + hi) / 2
+        if l[m * 2 + 1] <= c:
+            lo = m + 1
+        else:
+            hi = m
+    return lo * 2 < len(l) and c >= l[lo * 2]
+
+# The character at i of n, and how many units it takes.
+fn point_at(vm: Vm, p: int, n: int, i: int) int:
+    c = unit(vm, p, i)
+    if c & 0xFC00 == 0xD800 and i + 1 < n:
+        d = unit(vm, p, i + 1)
+        if d & 0xFC00 == 0xDC00:
+            return ((c & 0x3FF) << 10 | d & 0x3FF) + 0x10000
+    return c
+
+fn point_before(vm: Vm, p: int, i: int) int:
+    c = unit(vm, p, i - 1)
+    if c & 0xFC00 == 0xDC00 and i >= 2:
+        d = unit(vm, p, i - 2)
+        if d & 0xFC00 == 0xD800:
+            return ((d & 0x3FF) << 10 | c & 0x3FF) + 0x10000
+    return c
+
+fn put_point(out: mut [int], c: int):
+    if c > 0xFFFF:
+        out.push(0xD800 | (c - 0x10000) >> 10)
+        out.push(0xDC00 | c & 0x3FF)
+    else:
+        out.push(c)
+
+const SPEAK_ANY = 0
+const SPEAK_TURKIC = 1                           # Turkish and Azeri: i has a dot in both cases, ı in neither
+const SPEAK_LITHUANIAN = 2                       # an i keeps its dot under an accent
+
+# Is the sigma at i the last letter of its word?
+fn sigma_ends(t: Cases, vm: Vm, p: int, n: int, i: int) bool:
+    k = i
+    c = 0
+    while k > 0:
+        c = point_before(vm, p, k)
+        if not in_ranges(t.past, c):
+            break
+        k -= 2 if c > 0xFFFF else 1
+    if k == 0 or not in_ranges(t.cased, c):
+        return false
+    k = i + 1
+    while k < n:
+        c = point_at(vm, p, n, k)
+        if not in_ranges(t.past, c):
+            return not in_ranges(t.cased, c)
+        k += 2 if c > 0xFFFF else 1
+    return true
+
+fn above(c: int) int:                            # a mark's class: 230 for those above the letter, 0 for no mark
+    if c < 0x300:
+        return 0
+    f = forms()
+    return f.class_[c] if c in f.class_ else 0
+
+# Does a mark above follow (dot: the dot itself), before the next letter?
+fn above_follows(vm: Vm, p: int, n: int, i: int, dot: bool) bool:
+    k = i
+    while k < n:
+        c = point_at(vm, p, n, k)
+        if dot and c == 0x307:
+            return true
+        a = above(c)
+        if a == 0 or a == 230:
+            return a == 230 and not dot
+        k += 2 if c > 0xFFFF else 1
+    return false
+
+fn follows_i(vm: Vm, p: int, i: int, soft: bool) bool:    # is this dot above an I (or a letter that has a dot itself)?
+    k = i
+    while k > 0:
+        c = point_before(vm, p, k)
+        if not soft and c == 0x49 or soft and (c == 0x69 or c == 0x6A or c == 0x12F or c == 0x268 or c == 0x1E2D or c == 0x1ECB):
+            return true
+        a = above(c)
+        if a == 0 or a == 230:
+            return false
+        k -= 2 if c > 0xFFFF else 1
+    return false
+
+fn recase(vm: mut Vm, v: int, up: bool, speak: int) int:
+    p = flat(&vm, v)
+    n = vm.heap[p + 1]
+    if speak == SPEAK_ANY and vm.heap[p] == S_ONE:       # ASCII alone, byte for byte
+        from_ = vm.heap[p + 2]
+        change = false
+        i = 0
+        while i < n:
+            c = int(vm.chars[from_ + i])
+            if c > 127:
+                break
+            if (c >= 97 and c <= 122) if up else (c >= 65 and c <= 90):
+                change = true
+            i += 1
+        if i == n:
+            if not change:
+                return v
+            off = vm.ctop
+            for j in 0..n:
+                c = int(vm.chars[from_ + j])
+                if (c >= 97 and c <= 122) if up else (c >= 65 and c <= 90):
+                    c = c ^ 32
+                vm.chars[off + j] = byte(c)
+            vm.ctop = off + n
+            return str_cell(&vm, S_ONE, n, off)
+    t = cases()
+    out: [int] = []
+    out.reserve(n)
+    changed = false
+    i = 0
+    while i < n:
+        c = point_at(vm, p, n, i)
+        i += 2 if c > 0xFFFF else 1
+        if speak != SPEAK_ANY:
+            to = recase_spoken(&vm, p, n, i, c, up, speak, &out)
+            if to:
+                changed = true
+                continue
+        d = c
+        if c < 128:
+            if (c >= 97 and c <= 122) if up else (c >= 65 and c <= 90):
+                d = c ^ 32
+        elif c == 0x3A3 and not up:
+            d = 0x3C2 if sigma_ends(t, vm, p, n, i - 1) else 0x3C3
+        else:
+            d = c + near_partner(c, up)
+            k = c | (1 << 21 if up else 0)
+            if d == c and may_be_many(c) and k in t.many:
+                changed = true
+                for x in t.many[k]:
+                    put_point(&out, x)
+                continue
+            if d == c and not plain_letter(c, up):
+                d = partner(t.up if up else t.down, c)
+        if d != c:
+            changed = true
+        put_point(&out, d)
+    return units_v(&vm, out) if changed else v
+
+# What a language does to a letter of its own accord; i is where the text goes on. False: nothing.
+fn recase_spoken(vm: mut Vm, p: int, n: int, i: int, c: int, up: bool, speak: int, out: mut [int]) bool:
+    if speak == SPEAK_TURKIC:
+        if up:
+            if c == 0x69:
+                out.push(0x130)
+                return true
+            return false
+        if c == 0x130:
+            out.push(0x69)
+            return true
+        if c == 0x49 and not above_follows(vm, p, n, i, true):
+            out.push(0x131)
+            return true
+        return c == 0x307 and follows_i(vm, p, i - 1, false)
+    if up:
+        return c == 0x307 and follows_i(vm, p, i - 1, true)
+    if (c == 0x49 or c == 0x4A or c == 0x12E) and above_follows(vm, p, n, i, false):
+        out.push(0x12F if c == 0x12E else c + 32)
+        out.push(0x307)
+        return true
+    if c == 0xCC or c == 0xCD or c == 0x128:
+        out.push(0x69)
+        out.push(0x307)
+        out.push(0x300 if c == 0xCC else 0x301 if c == 0xCD else 0x303)
+        return true
+    return false
+
+# ---------------------------------------------------------------- characters, words, sentences
+
+struct Breaks:
+    starts: [int]                                # where a run of characters of one kind begins, and which
+    kind: [int]
+    sets: [byte]                                 # a kind's three classes
+    low: [byte]                                  # the kinds of the first characters, straight
+
+const NEAR = 0x600
+const BREAKS: shared[[Breaks]] = task.shared(no_breaks())
+
+fn no_breaks() [Breaks]:
+    l: [Breaks] = []
+    return l
+
+fn breaks() Breaks:
+    fn once(l: mut [Breaks]) Breaks:
+        if len(l) == 0:
+            l.push(read_breaks())
+        return l[0]
+    return BREAKS.update(once)
+
+fn read_breaks() Breaks:
+    t = Breaks([], [], [], [])
+    b = inflated(BREAK_DATA)
+    at = 0
+    n = var_int(b, &at) * 3
+    for i in 0..n:
+        t.sets.push(b[at + i])
+    at += n
+    n = var_int(b, &at)
+    c = 0
+    for i in 0..n:
+        c += var_int(b, &at)
+        t.starts.push(c)
+    for i in 0..n:
+        t.kind.push(var_int(b, &at))
+    k = 0
+    for i in 0..NEAR:
+        while k + 1 < n and t.starts[k + 1] <= i:
+            k += 1
+        t.low.push(byte(t.kind[k]))
+    return t
+
+fn break_class(t: Breaks, c: int, which: int) int:
+    if c < NEAR:
+        return int(t.sets[int(t.low[c]) * 3 + which])
+    lo = 0
+    hi = len(t.starts) - 1
+    while lo < hi:                               # the last run that begins at c or before
+        m = (lo + hi + 1) / 2
+        if t.starts[m] <= c:
+            lo = m
+        else:
+            hi = m - 1
+    return int(t.sets[t.kind[lo] * 3 + which])
+
+# Classes as chars_data.py numbers them.
+const CHAR_CR = 1
+const CHAR_LF = 2
+const CHAR_CONTROL = 3
+const CHAR_EXTEND = 4
+const CHAR_ZWJ = 5
+const CHAR_FLAG = 6
+const CHAR_PREPEND = 7
+const CHAR_MARK = 8
+const CHAR_L = 9
+const CHAR_V = 10
+const CHAR_T = 11
+const CHAR_LV = 12
+const CHAR_LVT = 13
+const CHAR_CONJUNCT = 0x30                          # what it is in a conjunct: a consonant, an extender or (both) a linker
+const CHAR_CONSONANT = 0x10
+const CHAR_LINKER = 0x30
+const CHAR_PICTURE = 0x40
+
+# Where the character as people see it that begins at i ends.
+fn character_end(t: Breaks, vm: Vm, p: int, n: int, from_: int) int:
+    i = from_
+    c = point_at(vm, p, n, i)
+    i += 2 if c > 0xFFFF else 1
+    if i >= n:
+        return n
+    if c < 0x300 and c != 13 and unit(vm, p, i) < 0x300:
+        return i
+    f = break_class(t, c, 0)
+    g = f & 15
+    if g == CHAR_LVT and (c - 0xAC00) % 28 == 0:
+        g = CHAR_LV
+    picture = 1 if f & CHAR_PICTURE != 0 else 0     # 1 a picture, 2 and a joiner after it
+    conjunct = 1 if f & CHAR_CONJUNCT == CHAR_CONSONANT else 0        # 1 a consonant, 2 and a linker after it
+    flags = 1 if g == CHAR_FLAG else 0
+    while i < n:
+        c = point_at(vm, p, n, i)
+        f = break_class(t, c, 0)
+        k = f & 15
+        if k == CHAR_LVT and (c - 0xAC00) % 28 == 0:
+            k = CHAR_LV
+        if g == CHAR_CR and k == CHAR_LF:
+            return i + 1
+        if g >= CHAR_CR and g <= CHAR_CONTROL or k >= CHAR_CR and k <= CHAR_CONTROL:
+            return i
+        role = f & CHAR_CONJUNCT
+        ok = k == CHAR_EXTEND or k == CHAR_ZWJ or k == CHAR_MARK or g == CHAR_PREPEND
+        if g == CHAR_L and (k == CHAR_L or k == CHAR_V or k == CHAR_LV or k == CHAR_LVT):
+            ok = true
+        elif (g == CHAR_LV or g == CHAR_V) and (k == CHAR_V or k == CHAR_T) or (g == CHAR_LVT or g == CHAR_T) and k == CHAR_T:
+            ok = true
+        elif conjunct == 2 and role == CHAR_CONSONANT or picture == 2 and f & CHAR_PICTURE != 0:
+            ok = true
+        elif g == CHAR_FLAG and k == CHAR_FLAG and flags & 1 == 1:
+            ok = true
+        if not ok:
+            return i
+        flags = flags + 1 if k == CHAR_FLAG else 0
+        if f & CHAR_PICTURE != 0:
+            picture = 1
+        elif not (picture == 1 and k == CHAR_EXTEND):
+            picture = 2 if picture == 1 and k == CHAR_ZWJ else 0
+        if role == CHAR_CONSONANT:
+            conjunct = 1
+        elif role == 0:
+            conjunct = 0
+        elif role == CHAR_LINKER and conjunct > 0:
+            conjunct = 2
+        g = k
+        i += 2 if c > 0xFFFF else 1
+    return n
+
+const WORD_CR = 1
+const WORD_LF = 2
+const WORD_NEWLINE = 3
+const WORD_EXTEND = 4
+const WORD_ZWJ = 5
+const WORD_FLAG = 6
+const WORD_FORMAT = 7
+const WORD_KATAKANA = 8
+const WORD_HEBREW = 9
+const WORD_LETTER = 10
+const WORD_QUOTE = 11
+const WORD_QUOTES = 12
+const WORD_MID_BOTH = 13                            # may stand between letters or digits, between letters, between digits
+const WORD_MID_LETTER = 14
+const WORD_MID_NUMBER = 15
+const WORD_NUMBER = 16
+const WORD_LOW_LINE = 17
+const WORD_SPACE = 18
+const WORD_HANGUL = 19
+const WORD_HIRAGANA = 20
+const WORD_IDEOGRAPH = 21
+const WORD_COMPLEX = 22                             # Thai, Khmer ...: they write no spaces, and only a dictionary knows the words
+
+fn attached(k: int) bool:
+    return k == WORD_EXTEND or k == WORD_FORMAT or k == WORD_ZWJ
+
+# The class of the first character from i that isn't attached to what's before it, and where it is (n: none).
+fn next_base(t: Breaks, vm: Vm, p: int, n: int, i: mut int) int:
+    while i < n:
+        c = point_at(vm, p, n, i)
+        k = break_class(t, c, 1)
+        if not attached(k):
+            return k
+        i += 2 if c > 0xFFFF else 1
+    return 0
+
+# Where the word (or what's between words) that begins at i ends: << 1, | 1 for a word.
+fn word_end(t: Breaks, vm: Vm, p: int, n: int, from_: int) int:
+    i = from_
+    c = point_at(vm, p, n, i)
+    i += 2 if c > 0xFFFF else 1
+    last = break_class(t, c, 1)
+    if last >= WORD_CR and last <= WORD_NEWLINE:
+        if last == WORD_CR and i < n and unit(vm, p, i) == 10:
+            i += 1
+        return i << 1
+    near = last                                  # the class of the very last character
+    flags = 1 if last == WORD_FLAG else 0
+    word = 1 if wordly(last) else 0
+    if attached(last):
+        last = 0
+    while i < n:
+        c = point_at(vm, p, n, i)
+        k = break_class(t, c, 1)
+        to = i + (2 if c > 0xFFFF else 1)
+        if attached(k):
+            near = k
+            i = to
+            if last == WORD_LOW_LINE or last == WORD_QUOTE:       # (as ICU counts: what's attached to these makes no word)
+                word = 0
+            continue
+        letter = last == WORD_LETTER or last == WORD_HEBREW
+        letters = letter and (k == WORD_LETTER or k == WORD_HEBREW)
+        ok = letters or (letter or last == WORD_NUMBER) and k == WORD_NUMBER or last == WORD_NUMBER and (k == WORD_LETTER or k == WORD_HEBREW)
+        if last == k and (k == WORD_KATAKANA or k == WORD_COMPLEX) or near == k and (k == WORD_SPACE or k == WORD_HANGUL):
+            ok = true
+        elif near == WORD_ZWJ and break_class(t, c, 0) & CHAR_PICTURE != 0:
+            ok = true
+            word = 0
+        elif k == WORD_LOW_LINE and (letter or last == WORD_NUMBER or last == WORD_KATAKANA or last == WORD_LOW_LINE):
+            ok = true
+            word = 1
+        elif last == WORD_LOW_LINE and (k == WORD_LETTER or k == WORD_HEBREW or k == WORD_NUMBER or k == WORD_KATAKANA):
+            ok = true
+        elif k == WORD_FLAG and last == WORD_FLAG and flags == 1:
+            ok = true
+            flags = 2
+        elif letter and (k == WORD_MID_BOTH or k == WORD_MID_LETTER or k == WORD_QUOTE or k == WORD_QUOTES and last == WORD_HEBREW) or last == WORD_NUMBER and (k == WORD_MID_BOTH or k == WORD_MID_NUMBER or k == WORD_QUOTE):
+            j = to                               # only with another of its kind behind it
+            b = next_base(t, vm, p, n, &j)
+            if letter and (b == WORD_HEBREW or b == WORD_LETTER and k != WORD_QUOTES) or last == WORD_NUMBER and b == WORD_NUMBER:
+                near = b
+                last = b
+                c = point_at(vm, p, n, j)
+                i = j + (2 if c > 0xFFFF else 1)
+                continue
+            if last == WORD_HEBREW and k == WORD_QUOTE:
+                ok = true
+        if not ok:
+            break
+        if wordly(k):
+            word = 1
+        near = k
+        last = k
+        i = to
+    return i << 1 | word
+
+fn wordly(k: int) bool:
+    return k >= WORD_KATAKANA and k <= WORD_LETTER or k == WORD_NUMBER or k >= WORD_HANGUL
+
+const SEN_CR = 1
+const SEN_LF = 2
+const SEN_SEPARATOR = 3
+const SEN_EXTEND = 4
+const SEN_FORMAT = 5
+const SEN_SPACE = 6
+const SEN_LOWER = 7
+const SEN_UPPER = 8
+const SEN_LETTER = 9
+const SEN_NUMBER = 10
+const SEN_POINT = 11                               # ends a sentence, or an abbreviation
+const SEN_GOES_ON = 12
+const SEN_END = 13
+const SEN_CLOSE = 14
+
+fn sentence_class(t: Breaks, vm: Vm, p: int, n: int, i: int, greek: bool) int:
+    if i >= n:
+        return -1
+    c = point_at(vm, p, n, i)
+    if greek and (c == 0x3B or c == 0x37E):
+        return SEN_END
+    return break_class(t, c, 2)
+
+fn after_marks(t: Breaks, vm: Vm, p: int, n: int, from_: int) int:       # past the character at i and what's attached to it
+    i = from_
+    c = point_at(vm, p, n, i)
+    i += 2 if c > 0xFFFF else 1
+    while i < n:
+        c = point_at(vm, p, n, i)
+        k = break_class(t, c, 2)
+        if k != SEN_EXTEND and k != SEN_FORMAT:
+            break
+        i += 2 if c > 0xFFFF else 1
+    return i
+
+fn sentence_end(t: Breaks, vm: Vm, p: int, n: int, from_: int, greek: bool) int:
+    i = from_
+    before = 0
+    while i < n:
+        k = sentence_class(t, vm, p, n, i, greek)
+        if k >= SEN_CR and k <= SEN_SEPARATOR:
+            return i + 2 if k == SEN_CR and i + 1 < n and unit(vm, p, i + 1) == 10 else i + 1
+        i = after_marks(t, vm, p, n, i)
+        if k != SEN_POINT and k != SEN_END:
+            before = k
+            continue
+        f = sentence_class(t, vm, p, n, i, greek)
+        if k == SEN_POINT and (f == SEN_NUMBER or f == SEN_UPPER and (before == SEN_UPPER or before == SEN_LOWER)):
+            before = k
+            continue
+        before = k
+        while f == SEN_CLOSE:
+            i = after_marks(t, vm, p, n, i)
+            f = sentence_class(t, vm, p, n, i, greek)
+        while f == SEN_SPACE:
+            i = after_marks(t, vm, p, n, i)
+            f = sentence_class(t, vm, p, n, i, greek)
+        if f < 0:
+            return n
+        if f >= SEN_CR and f <= SEN_SEPARATOR:
+            return i + 2 if f == SEN_CR and i + 1 < n and unit(vm, p, i + 1) == 10 else i + 1
+        if f == SEN_GOES_ON or f == SEN_POINT or f == SEN_END:
+            continue
+        if k == SEN_POINT:                         # "etc. (5) and": a small letter comes first
+            j = i
+            while f >= 0 and (f == 0 or f >= SEN_EXTEND and f <= SEN_SPACE or f == SEN_NUMBER or f == SEN_GOES_ON or f == SEN_CLOSE):
+                j = after_marks(t, vm, p, n, j)
+                f = sentence_class(t, vm, p, n, j, greek)
+            if f == SEN_LOWER:
+                continue
+        return i
+    return n
+
+# $.segment(text, kind, from): where what begins there ends, << 1 (| 1: a word). kind: 0 characters, 1 words, 2 sentences,
+# 3 Greek sentences.
+fn segment(vm: mut Vm, v: int, kind: int, from_: int) int:
+    p = flat(&vm, v)
+    n = vm.heap[p + 1]
+    if from_ < 0 or from_ >= n:
+        return n << 1
+    t = breaks()
+    if kind == 0:
+        return character_end(t, vm, p, n, from_) << 1
+    if kind == 1:
+        return word_end(t, vm, p, n, from_)
+    return sentence_end(t, vm, p, n, from_, kind == 3) << 1

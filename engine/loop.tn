@@ -425,6 +425,7 @@ fn run_program(vm: mut Vm, path: str, code_dir: str):
         os.exit(1)
     vm.loop.code_dir = code_dir
     vm.poison = os.env("JS_POISON", "") != ""
+    jit_mode(&vm)
     if vm.poison:
         vm.limit = FIRST
     vm.loop.on = true
