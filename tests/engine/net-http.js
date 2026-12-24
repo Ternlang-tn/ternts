@@ -33,7 +33,7 @@ const R = (line, ...h) => [line + ' HTTP/1.1', 'Host: x', ...h, '', ''].join('\r
     if (p === '/slow') { r.flushHeaders(); setTimeout(() => r.write('later '), 5); setTimeout(() => r.end('done'), 10); return; }
     r.statusCode = 404; r.end('no ' + q.url);
   });
-  for (const x of ['/echo?a=1&b=%20', '/chunks', '/length', '/none', '/same', '/head', '/list', '/latin', '/utf', '/enc', '/trailer', '/close', '/early', '/removed', '/slow', '/x']) log(x, await raw(s, R('GET ' + x)));
+  for (const x of ['/echo?a=1&b=%20', '/chunks', '/length', '/none', '/same', '/head', '/list', '/latin', '/utf', '/enc', '/trailer', '/close', '/early', '/removed', '/slow', '/x']) log(x, await raw(s, R('GET ' + x), { quiet: x === '/slow' ? 500 : 60 }));
   for (const x of ['/echo', '/chunks', '/length', '/head', '/x']) log('HEAD', x, await raw(s, R('HEAD ' + x)));
   log('body', await raw(s, R('POST /echo', 'Content-Length: 5') + 'hello'));
   log('chunked', await raw(s, R('POST /echo', 'Transfer-Encoding: chunked', 'Trailer: X-Z') + '3\r\nabc\r\nA;ext=1\r\n0123456789\r\n0\r\nX-Z: 9\r\nx-z: 8\r\n\r\n'));

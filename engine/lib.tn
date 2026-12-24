@@ -2056,7 +2056,9 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             return UNDEF
         N_PARSEINT:  # parseInt 2
             s = to_text(&vm, a0).trim()
-            base = iarg(&vm, at, n, 1, 0)
+            base = to_i32(&vm, a1)
+            if base != 0 and (base < 2 or base > 36):
+                return NAN
             neg = s.starts_with("-")
             if neg or s.starts_with("+"):
                 s = s[1..]
@@ -2076,6 +2078,11 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
                 k += 1
             if k == 0:
                 return NAN
+            if x > 9007199254740991.0:           # (added up digit by digit, such a one isn't exact)
+                if base == 10:
+                    x = s[..k].to_float(x)
+                elif base & (base - 1) == 0:
+                    x = by_bits(s, 0, k, base)
             return num_v(-x if neg else x)
         N_PARSEFLOAT:  # parseFloat 1
             s = to_text(&vm, a0).trim()

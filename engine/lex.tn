@@ -546,6 +546,7 @@ fn number_at(s: str, start: int) (float, int, bool):
         base = 16.0 if d == 120 else 8.0 if d == 111 else 2.0
         x = 0.0
         i += 2
+        from_ = i
         while true:
             h = hex_of(s.byte(i))
             if s.byte(i) != 95:
@@ -553,6 +554,8 @@ fn number_at(s: str, start: int) (float, int, bool):
                     break
                 x = x * base + float(h)
             i += 1
+        if x > 9007199254740991.0:
+            x = by_bits(s, from_, i, int(base))
         return (x, i + 1, true) if s.byte(i) == 110 else (x, i, false)
     a = i
     under = false
@@ -590,6 +593,26 @@ fn number_at(s: str, start: int) (float, int, bool):
     if t.ends_with("."):
         t += "0"
     return (t.replace(".e", ".0e").to_float(0.0), i + 1, true) if s.byte(i) == 110 else (t.replace(".e", ".0e").to_float(0.0), i, false)
+
+# Digits of a base that is a power of two, rounded once: the bits that fit, and whether anything came after them.
+fn by_bits(s: str, a: int, b: int, base: int) float:
+    m = 0
+    lost = 0
+    more = 0
+    bits = 1 if base == 2 else 2 if base == 4 else 3 if base == 8 else 4 if base == 16 else 5
+    for i in a..b:
+        c = s.byte(i)
+        if c == 95:
+            continue
+        d = c - 48 if c <= 57 else (c | 32) - 87
+        if m < 1 << 54:
+            m = m * base + d
+        else:
+            lost += bits
+            more = more | min(d, 1)
+    if lost == 0:
+        return float(m)
+    return float(m * 2 + more) * math.pow(2.0, float(min(lost, 2000) - 1))
 
 fn hex_of(c: int) int:
     if c >= 48 and c <= 57:
