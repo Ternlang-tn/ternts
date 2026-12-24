@@ -13,12 +13,12 @@ const run = (code, o, f) => new Promise((yes) => { const w = new Worker(code, { 
   await t('myerr', 'class My extends Error{constructor(m){super(m);this.name="My";this.x=2}} throw new My("m")');
   await t('exithandler', 'process.on("exit", c=>console.log("exit handler", c)); process.exit(4)');
   await t('exithandler2', 'process.on("exit", c=>{console.log("exit handler", c); process.exitCode=9})');
-  await t('loop', 'while(true);', {}, (w) => setTimeout(async () => console.log('t', await w.terminate()), 50));
-  await t('loop2', 'let i=0; try { while(true) i++; } catch { console.log("no") } finally { console.log("no") }', {}, (w) => setTimeout(async () => console.log('t', await w.terminate()), 50));
-  await t('loop3', '[1,2].sort(()=>{for(;;);})', {}, (w) => setTimeout(async () => console.log('t', await w.terminate()), 50));
-  await t('loop4', 'function f(){ for(;;) g() } function g(){return 1} setTimeout(()=>f(),1)', {}, (w) => setTimeout(async () => console.log('t', await w.terminate()), 50));
-  await t('idle', 'setInterval(()=>{}, 1000)', {}, (w) => setTimeout(async () => console.log('t', await w.terminate()), 50));
-  await t('wait', 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0)', {}, (w) => setTimeout(async () => console.log('t', await w.terminate()), 50));
+  await t('loop', 'while(true);', {}, (w) => w.once('online', () => setTimeout(async () => console.log('t', await w.terminate()), 50)));
+  await t('loop2', 'let i=0; try { while(true) i++; } catch { console.log("no") } finally { console.log("no") }', {}, (w) => w.once('online', () => setTimeout(async () => console.log('t', await w.terminate()), 50)));
+  await t('loop3', '[1,2].sort(()=>{for(;;);})', {}, (w) => w.once('online', () => setTimeout(async () => console.log('t', await w.terminate()), 50)));
+  await t('loop4', 'function f(){ for(;;) g() } function g(){return 1} setTimeout(()=>f(),1)', {}, (w) => w.once('online', () => setTimeout(async () => console.log('t', await w.terminate()), 50)));
+  await t('idle', 'setInterval(()=>{}, 1000)', {}, (w) => w.once('online', () => setTimeout(async () => console.log('t', await w.terminate()), 50)));
+  await t('wait', 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0)', {}, (w) => w.once('online', () => setTimeout(async () => console.log('t', await w.terminate()), 50)));
   await t('exit in finally', 'try { process.exit(2) } finally { console.log("no") }');
   await t('chdir', 'process.chdir("/")');
   await t('nofile', '/nope/x.js', { eval: false });

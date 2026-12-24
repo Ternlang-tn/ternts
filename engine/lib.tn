@@ -1855,7 +1855,14 @@ fn native(vm: mut Vm, id: int, this: int, at: int, n: int, f: int, target: int) 
             s = to_str(&vm, this)
             return new_iter(&vm, s, I_CHARS)
         N_NORMAL:  # String.prototype.normalize 0
-            return to_str(&vm, this)
+            s = to_str(&vm, this)
+            form = "NFC" if a0 == UNDEF else to_text(&vm, a0)
+            for i, k in ["NFC", "NFD", "NFKC", "NFKD"]:
+                if form == k:
+                    return normalized(&vm, s, i)
+            if not vm.throwing:
+                throw_error(&vm, "RangeError", "The normalization form should be one of NFC, NFD, NFKC, NFKD.")
+            return UNDEF
         # ------------------------------------------------ Number, Math
         N_NUMBER:  # Number 1
             x = num_v(to_num(&vm, a0)) if n > 0 else small(0)

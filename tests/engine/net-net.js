@@ -24,7 +24,7 @@ const later = [];                                    // (what the server says is
   const taken = net.createServer(); taken.listen(port, '127.0.0.1'); let [e] = await once(taken, 'error'); log(e.code, e.syscall, e.errno, e.message === `listen EADDRINUSE: address already in use 127.0.0.1:${port}`, e.port === port);
   free.close(); await once(free, 'close');
   const r = net.connect(port, '127.0.0.1'); r.on('close', (x) => log('refused closes', x)); [e] = await once(r, 'error'); log(e.code, e.syscall, e.errno, e.address, e.message === `connect ECONNREFUSED 127.0.0.1:${port}`); await once(r, 'close');
-  const l = net.connect(port, 'localhost'); [e] = await once(l, 'error'); log(e.constructor.name, e.code, e.message, e.errors.map((x) => x.address)); 
+  const l = net.connect(port, 'localhost'); [e] = await once(l, 'error'); log(e.constructor.name, e.code, e.message, e.errors.map((x) => x.address).sort()); 
   const n = net.connect(80, 'nowhere.invalid'); [e] = await once(n, 'error'); log(e.code, e.syscall, e.hostname, e.message);
   for (const f of [() => net.connect(70000), () => net.connect({ host: 'x' }), () => net.createServer().listen(-1), () => net.createServer().listen({}), () => net.createServer(7)]) try { f(); } catch (e) { log(e.name, e.code, e.message); }
   net.createServer().close((e) => log(e.code, e.message));

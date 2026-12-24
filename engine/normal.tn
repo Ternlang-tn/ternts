@@ -1,0 +1,184 @@
+# js: String.prototype.normalize. Unicode's four forms: characters taken apart (and, in the K forms, replaced by
+# plainer ones), marks put in their order, and, in the C forms, put together again.
+import compress
+import crypto
+import task
+
+struct Forms:                                    # read when a text that needs them is first met, once for all threads
+    class_: {int: int}                           # a mark's combining class
+    parts: [int]
+    canon: {int: int}                            # a character -> where in parts what it's fully made of is, and how many (<< 8)
+    plain: {int: int}                            # the same in the K forms, where it differs
+    whole: {int: int}                            # two that make one: a << 21 | b -> it
+
+const FORMS: shared[[Forms]] = task.shared(no_forms())
+
+fn no_forms() [Forms]:
+    l: [Forms] = []
+    return l
+
+fn forms() Forms:
+    fn once(l: mut [Forms]) Forms:
+        if len(l) == 0:
+            l.push(read_forms())
+        return l[0]
+    return FORMS.update(once)
+
+fn var_int(b: [byte], at: mut int) int:
+    v = 0
+    k = 0
+    while true:
+        x = int(b[at])
+        at += 1
+        v |= (x & 127) << k
+        k += 7
+        if x < 128:
+            return v
+    return v
+
+fn read_forms() Forms:
+    f = Forms({}, [], {}, {}, {})
+    b: [byte] = []
+    match compress.inflate(crypto.base64_decode(NORMAL_DATA)):
+        Ok(s):
+            b = s.to_bytes()
+        Err(_):
+            return f
+    at = 0
+    c = 0
+    for i in 0..var_int(b, &at):
+        c += var_int(b, &at)
+        n = var_int(b, &at)
+        k = var_int(b, &at)
+        for j in 0..n:
+            f.class_[c + j] = k
+    raw: {int: int} = {}
+    list: [int] = []
+    from_: [int] = []
+    c = 0
+    for i in 0..var_int(b, &at):
+        c += var_int(b, &at)
+        how = var_int(b, &at)
+        raw[c] = len(from_) << 9 | how
+        list.push(c)
+        for j in 0..how >> 2:
+            from_.push(var_int(b, &at))
+        if how & 2 == 0:
+            p = len(from_) - 2
+            f.whole[from_[p] << 21 | from_[p + 1]] = c
+    for x in list:
+        out: [int] = []
+        apart(raw, from_, x, false, &out)
+        if out[0] != x:
+            f.canon[x] = len(f.parts) << 8 | len(out)
+            f.parts.extend(out)
+        more: [int] = []
+        apart(raw, from_, x, true, &more)
+        if more != out:
+            f.plain[x] = len(f.parts) << 8 | len(more)
+            f.parts.extend(more)
+    return f
+
+fn apart(raw: {int: int}, from_: [int], c: int, plain: bool, out: mut [int]):
+    if not (c in raw) or raw[c] & 1 == 1 and not plain:
+        out.push(c)
+        return
+    w = raw[c]
+    for i in 0..(w & 511) >> 2:
+        apart(raw, from_, from_[(w >> 9) + i], plain, &out)
+
+const H_SYLLABLE = 0xAC00                        # Korean syllables are made by rule: 19 * 21 * 28 of them
+const H_LEAD = 0x1100
+const H_VOWEL = 0x1161
+const H_TAIL = 0x11A7
+
+# form: 0 NFC, 1 NFD, 2 NFKC, 3 NFKD
+fn normalized(vm: mut Vm, v: int, form: int) int:
+    p = flat(&vm, v)
+    n = vm.heap[p + 1]
+    low = 0x300 if form == 0 else 0xC0 if form == 1 else 0xA0     # what is below this is as it should be
+    i = 0
+    while i < n and unit(vm, p, i) < low:
+        i += 1
+    if i == n:
+        return v
+    f = forms()
+    cs: [int] = []
+    i = 0
+    while i < n:
+        c = unit(vm, p, i)
+        i += 1
+        if c & 0xFC00 == 0xD800 and i < n:
+            d = unit(vm, p, i)
+            if d & 0xFC00 == 0xDC00:
+                c = 0x10000 + ((c - 0xD800) << 10) + d - 0xDC00
+                i += 1
+        s = c - H_SYLLABLE
+        if c < 0xA0:
+            cs.push(c)
+        elif s >= 0 and s < 11172:
+            cs.push(H_LEAD + s / 588)
+            cs.push(H_VOWEL + s % 588 / 28)
+            if s % 28 > 0:
+                cs.push(H_TAIL + s % 28)
+        else:
+            w = f.plain.get(c, 0) if form >= 2 else 0
+            if w == 0:
+                w = f.canon.get(c, 0)
+            if w == 0:
+                cs.push(c)
+            for j in 0..w & 255:
+                cs.push(f.parts[(w >> 8) + j])
+    classes: [int] = []
+    for c in cs:
+        classes.push(0 if c < 0x300 else f.class_.get(c, 0))
+    for k in 1..len(cs):                         # marks by class, those of one class as they came
+        x = classes[k]
+        if x > 0 and classes[k - 1] > x:
+            c = cs[k]
+            j = k
+            while j > 0 and classes[j - 1] > x:
+                cs[j] = cs[j - 1]
+                classes[j] = classes[j - 1]
+                j -= 1
+            cs[j] = c
+            classes[j] = x
+    if form & 1 == 0:
+        join(f, &cs, classes)
+    out: [int] = []
+    for c in cs:
+        if c >= 0x10000:
+            out.push(0xD800 + ((c - 0x10000) >> 10))
+            out.push(0xDC00 + (c & 0x3FF))
+        else:
+            out.push(c)
+    return units_v(&vm, out)
+
+fn join(f: Forms, cs: mut [int], classes: [int]):
+    first = -1                                   # where the last one that isn't a mark went
+    last = 0                                     # the class of what was kept since; -1: nothing
+    n = 0
+    for i in 0..len(cs):
+        c = cs[i]
+        k = classes[i]
+        if first >= 0 and (last == -1 or last < k):
+            a = cs[first]
+            both = 0
+            if a >= H_LEAD and a < H_LEAD + 19 and c >= H_VOWEL and c < H_VOWEL + 21:
+                both = H_SYLLABLE + ((a - H_LEAD) * 21 + c - H_VOWEL) * 28
+            elif a >= H_SYLLABLE and a < H_SYLLABLE + 11172 and (a - H_SYLLABLE) % 28 == 0 and c > H_TAIL and c < H_TAIL + 28:
+                both = a + c - H_TAIL
+            else:
+                both = f.whole.get(a << 21 | c, 0)
+            if both > 0:
+                cs[first] = both
+                continue
+        if k == 0:
+            first = n
+            last = -1
+        else:
+            last = k
+        cs[n] = c
+        n += 1
+    while len(cs) > n:
+        cs.pop()
