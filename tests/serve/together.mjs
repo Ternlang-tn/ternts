@@ -21,10 +21,11 @@ function checkout(d, log, version = 1) {
 export default () => ({ name: 'slow', transform(code, id) { const m = /\\/(f\\d+)\\.ts$/.exec(id); if (!m) return; let x = 0; for (let i = 0; i < 1500000; i++) x += i % 7;
   fs.appendFileSync(${JSON.stringify(path.join(log, 'v' + version))} + '-' + m[1], 'x'); return code.replace('as ', 'made ' + x + ' by v${version} as '); } });\n`);
 }
+const running = new Set(); process.on('exit', () => { for (const p of running) p.kill('SIGKILL'); });      // (also when a check throws)
 async function start(d, cache) {
   const port = await free(), s = { log: '', port };
   s.p = spawn(bin, ['serve', d, '--port', String(port)], { env: { ...process.env, XDG_CACHE_HOME: cache, TERNTS_SERVE_JS: path.join(here, '../../js/serve') }, stdio: ['ignore', 'pipe', 'pipe'] });
-  s.gone = new Promise((r) => s.p.on('exit', r)); s.p.stdout.on('data', (x) => s.log += x); s.p.stderr.on('data', (x) => s.log += x); return s;
+  running.add(s.p); s.gone = new Promise((r) => s.p.on('exit', () => { running.delete(s.p); r(); })); s.p.stdout.on('data', (x) => s.log += x); s.p.stderr.on('data', (x) => s.log += x); return s;
 }
 const read = async (s) => { for (let i = 0; i < 1200 && !s.log.includes('behind import') && s.p.exitCode === null; i++) await sleep(25); return s.log.includes('behind import'); };
 const code = async (s) => { const at = `http://localhost:${s.port}`, page = await (await fetch(at + '/')).text(); let t = ''; for (const m of page.matchAll(/"(\/@b\/\d+)"/g)) t += await (await fetch(at + m[1])).text(); return t; };
