@@ -60,7 +60,7 @@ Next, in this order:
    strict (axe-core has one). Tried
    without gain: constants on the left of `===`. A function used once is only moved to where it's used if that
    doesn't make it more often (not into a loop or another function), which SWC does.
-2. SWC's compiled plugins can't run: say so. `emitIsolatedDts`, `mangle.ie8` and ES5 targets throw errors.
+2. SWC's compiled plugins can't run: say so. `mangle.ie8` and ES5 targets throw errors.
 
 Comments that tools read stay (`kept_comment`, ts/core.tn), only where those tools look: `/*#__PURE__*/` before a call, webpack's
 and Vite's in `import(...)`, `istanbul`/`c8`/`v8 ignore` before statements, licences between statements. Every other place is
@@ -79,6 +79,10 @@ tests pass, 344 with SWC's output; the rest is what SystemJS can't do (names use
 
 `module.lazy` (`js/lazy.cjs`) is made of the CommonJS output in the same way (`js/edits.cjs`): `y_1` becomes a function that loads `y` when
 it's first called. `true` is for packages, not for relative paths, as in SWC; a list names what waits. What is exported again waits too.
+
+`emitIsolatedDts` (`js/dts.cjs`) makes a file's .d.ts from its tree. Over 3,046 files (Nest, rxjs, zod, ajv, pdf-lib, fixtures) TypeScript's
+`isolatedDeclarations` accepts 2,313; 2,306 come out the same here, 1,829 with SWC. What it refuses is refused here, on the same lines but for 52 files. SWC's comments
+are often lost or misplaced; here each `/** */` stays before what it was before.
 
 React refresh (`transform.react.refresh`, with `development` as in SWC) is `ts/refresh.tn`. Compared with SWC in real React
 over 22 edits, as ES modules and CommonJS: the same, but unnamed default exports update here and stay old with SWC.

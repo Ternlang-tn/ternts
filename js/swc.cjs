@@ -129,7 +129,6 @@ function translated(c, file, src) {
   const names = (x) => Object.keys(x || {}).length > 0;
   if (c.env && jsc.target) cannot('`env` and `jsc.target` cannot be used together');
   if (jsc.experimental && (jsc.experimental.plugins || []).length) cannot('SWC plugins (`jsc.experimental.plugins`) are not supported');
-  if (jsc.experimental && jsc.experimental.emitIsolatedDts) cannot('`emitIsolatedDts` is not supported');
   if (c.plugin) cannot('`plugin` is not supported');
   const refresh = react.refresh && react.development ? { reg: react.refresh.refreshReg, sig: react.refresh.refreshSig } : undefined;   // (as SWC: in development only)
   if (names(t.constModules && t.constModules.globals)) cannot('`transform.constModules` is not supported');
@@ -363,6 +362,15 @@ function printSync(program, options) {
 const PRINTING = ['cwd', 'filename', 'sourceFileName', 'sourceRoot', 'sourceMaps', 'inlineSourcesContent', 'outputPath', 'minify', 'jsc', 'module', 'env', 'isModule', 'swcrc', 'configFile', 'root', 'rootMode', 'envName', 'script', '$schema'];
 const print = async (program, options) => printSync(program, options);
 
+// The .d.ts, where SWC has it: in `output`
+function declared(src, c, file, shown) {
+  const { types, jsx, decorators } = parserOf(c, file);
+  if (!types) return {};
+  const { code, errors } = require('./dts.cjs').dts(src, { tsx: jsx, decorators });
+  if (errors.length) throw Object.assign(new Error(errors.map((e) => `${shown}:${e.line}:${e.column}: TS${e.code}: ${e.text}`).join('\n')), { code: 'GenericFailure' });
+  return { output: JSON.stringify({ __swc_isolated_declarations__: code }) };
+}
+
 // ---- the API
 function transformSync(input, options = {}) {
   const { plugin } = options || {};
@@ -401,14 +409,15 @@ function transformSync(input, options = {}) {
       r = { code: least.code, map: o.sourceMaps ? { ...r.map, names: least.map.names, mappings: require('./print.cjs').through(least.map.mappings, r.map.mappings) } : null };
     }
   }
-  if (!o.sourceMaps) return { code: r.code };
+  const more = c.jsc && c.jsc.experimental && c.jsc.experimental.emitIsolatedDts ? declared(src, c, file, options.filename || name) : {};
+  if (!o.sourceMaps) return { code: r.code, ...more };
   const map = { ...r.map, ...(steps === null ? {} : { mappings: require('./print.cjs').through(r.map.mappings, steps) }), sources: [c.sourceFileName || (options.filename ? options.filename : '<anon>')] };
   delete map.file;
   if (c.sourceRoot) map.sourceRoot = c.sourceRoot;
   if (c.inlineSourcesContent !== false) map.sourcesContent = [origin ? origin.src : src]; else delete map.sourcesContent;
   const json = JSON.stringify(map);
-  if (o.sourceMaps !== 'inline') return { code: r.code, map: json };
-  return { code: inlined(r.code, json) };
+  if (o.sourceMaps !== 'inline') return { code: r.code, map: json, ...more };
+  return { code: inlined(r.code, json), ...more };
 }
 const transform = async (src, options) => transformSync(src, options);
 const from = (file, options = {}) => ({ ...options, filename: options.filename || file });
