@@ -211,6 +211,48 @@ fn quoted(s: str, was: int) str:
     out.push(chr(q))
     return "".join(out)
 
+# \u00e9 as é: whatever can be seen; not halves of a pair, nor what could be taken for something else.
+fn spelled(s: str) str:
+    out: [str] = []
+    from_ = 0
+    i = 0
+    while i < len(s):
+        if s.byte(i) != 92:
+            i += 1
+            continue
+        c = s.byte(i + 1) if i + 1 < len(s) else 0
+        v = -1
+        n = 2
+        if c == 120:
+            n = 4
+            v = hex_at(s, i + 2, 2)
+        elif c == 117 and i + 2 < len(s) and s.byte(i + 2) != 123:
+            n = 6
+            v = hex_at(s, i + 2, 4)
+            if v >= 0xD800 and v < 0xDC00 and i + 7 < len(s) and s.byte(i + 6) == 92 and s.byte(i + 7) == 117:
+                w = hex_at(s, i + 8, 4)
+                if w >= 0xDC00 and w < 0xE000:
+                    n = 12
+                    v = 0x10000 + ((v - 0xD800) << 10) + w - 0xDC00
+        if v > 0xA0 and v != 0xAD and not (v >= 0x300 and v < 0x370) and not (v >= 0x600 and v < 0x610) and not (v >= 0x2000 and v < 0x2010) and not (v >= 0x2028 and v < 0x2070) and not (v >= 0xD800 and v < 0xF900) and not (v >= 0xFE00 and v < 0xFE10) and v != 0x3000 and v != 0xFEFF and not (v >= 0xFFF0 and v < 0x10000) and v < 0x20000:
+            out.push(s[from_..i])
+            out.push(utf8(v))
+            from_ = i + n
+        i += n
+    out.push(s[from_..])
+    return "".join(out)
+
+fn hex_at(s: str, at: int, n: int) int:
+    if at + n > len(s):
+        return -1
+    v = 0
+    for i in at..at + n:
+        h = hex(s.byte(i))
+        if h < 0:
+            return -1
+        v = v * 16 + h
+    return v
+
 fn plain_number(s: str) bool:                    # digits only
     for i in 0..len(s):
         if s.byte(i) < 48 or s.byte(i) > 57:
@@ -408,6 +450,8 @@ fn show_plain(p: P, o: mut Out, x: int, low: int):
             put(&o, p.names[n.t].replace("_", ""))
         STR:
             s = quoted(p.names[n.t], n.a)        # (a page may have the script between tags)
+            if not o.ascii and (s.contains("\\u") or s.contains("\\x")):
+                s = spelled(s)
             put(&o, s.replace("</script", "<\\/script") if s.contains("</script") else s)
         TPL:
             show_template(p, &o, n)

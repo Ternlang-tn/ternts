@@ -61,6 +61,16 @@ const LINES = [
   'function ar(a) { a = 5; return arguments[0] } function ar2(a) { return a = arguments.length } console.log(ar(1), ar2(1, 2)); let dead = 1; dead = console.log("kept effect"); dead = 2;',
   'let w1 = 0; for (let i = 0; i < 3; i++) { let v; if (i) v = i; w1 += v || 10 } console.log(w1); let p1 = { a: 1 }, p2; p2 = p1, p1 = p1.a, console.log(p1, p2);',
   'let k = 1; k = k + 1, k; const o2 = { get v() { k = 10; return 1 } }; let z1 = k; z1 = o2.v + k; console.log(z1, new Error("m").message, new Array(3).length);',
+  'let seen = []; for (const x of [1, 2, 3]) { if (x === 2) continue; const y = x * 2; seen.push(y) } for (let i = 0; i < 5; i++) { if (i < 2) continue; if (i > 3) continue; seen.push(i) } let d = 0; do { if (d) continue; seen.push("do") } while (d++ < 2); console.log(seen);',
+  'function lateLet(a) { const f = () => y; if (a) return; let y = 1; console.log(f()) } lateLet(0); lateLet(1);',
+  'console.log(1 | 8, 6 & 3, 5 ^ 1, 1 << 30, 1 << 31, 256 >> 2, 2 ** 3, 4294967295 | 0, 1 | -1);',
+  'const two = (a, b) => a ? "x" : b ? "x" : "y", three = (a, b) => a ? b ? 1 : 2 : 2; console.log(two(0, 0), two(0, 1), two(1), three(0), three(1, 0), three(1, 1)); let e1 = 0; const eff = () => ++e1; eff() ? 1 : 1; console.log(e1);',
+  'function sw(x) { switch (x) { case 1: return "a"; case 2: return "a"; case 3: { if (x) break; return "c" } default: return "a" } return "end" } console.log([1, 2, 3, 4].map(sw));',
+  'a: switch (1) { case 1: for (;;) { break a } } b: for (const x of [1, 2]) { for (;;) { if (x == 1) continue b; break b } } c: { if (e2()) break c; console.log("no") } function e2() { return true } d: for (;;) { switch (1) { case 1: break d } }',
+  'console.log("\\u00e9\\u0338\\ud835\\udd04\\ud800".length, "\\x41\\xe9", "\\u200b\\u2028".length, "\\\\u00e9", Infinity, -Infinity, Number.POSITIVE_INFINITY, "\\u{1F600}");',
+  'function st() { "use strict"; return (function () { "use strict"; return this })() } console.log(st()); const [aa, bb] = ["long constant", 5]; const K1 = "long constant", K2 = 12345; console.log(K1, K1 + K2, K2);',
+  'let order1 = []; const o1 = (x) => (order1.push(x), x); if ((o1(1), o1(0)) || o1(2)) o1(3); (o1(4), o1(5)) && o1(6); console.log(order1); const h = (x) => { const a = { x }, b = [a, void 0]; return ((p, q, r) => [p, q, r])(x, void 0, b) }; console.log(h(1));',
+  'with ({ Infinity: 7, undefined: 8, Error: function () { this.own = 1 }, Number: { POSITIVE_INFINITY: 9 } }) { console.log(Infinity, undefined, new Error().own, Number.POSITIVE_INFINITY, (() => Infinity)()) } console.log(Infinity, undefined);',
   'let late1 = () => value; let value = 3; console.log(late1()); const swap = (a, b) => { [a, b] = [b, a]; return [a, b] }; console.log(swap(1, 2));',
 ];
 

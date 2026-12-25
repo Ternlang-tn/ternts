@@ -32,21 +32,21 @@ The minifier is `min/`: parse.tn (a tree), names.tn (scopes, short names), squee
 Checked: 5,995 package files parse after it; Test262's language tests give the same results but for functions' names and
 reading a `let` before its declaration; react-hook-form's 2,388 tests pass with all 10,625 files of its dependencies
 minified (names kept); a minified TypeScript compiles the same. After gzip it equals SWC (react-dom 52.3 kB to 52.5,
-typescript.js 973 to 974), in less than half the time.
+typescript.js 971 to 974), in less than half the time.
 
 Tools in `harness/min/` (copy `mincheck.tn` to the root and `tern build mincheck.tn -o harness/min/mc`; remove the copy):
 `many.cjs` (does everything still parse), `t262.cjs`, `maps.cjs`, `cmp.cjs` (size and time against SWC, esbuild, terser),
 `inplace.cjs` (minify a project's node_modules, then run its tests). Flags: w whole file, r rename, s rewrite, k keep
 names, d NODE_ENV=production, m map, a ASCII.
 
+It is reached through `js/swc.cjs` (`minify`, `minifySync`, `minify: true`, `jsc.minify`, `optimizer.globals`) and
+`ternts build --minify` (class names are kept where decorators need them). What isn't done (`mangle.props`, name caches)
+throws an error that says so. The `minify` suite runs each case before and after minifying: add one for every new rule.
+
+A rule that changes what a global means (`Infinity`, `undefined`, `Error`) must not apply inside `with` (`m.withs`).
+
 Next, in this order:
 
-1. `js/swc.cjs`: `minify`/`minifySync`, `minify: true` (alone: white space only), `jsc.minify` {compress, mangle}. As SWC:
-   on by default in `minify()`, top level renamed only for modules or with `toplevel`, comments dropped unless
-   `format.comments: 'some'`; keep_classnames, keep_fnames, reserved, global_defs, drop_console, pure_funcs. What isn't
-   done (mangle.props, name caches) throws an error that says so.
-2. `jsc.transform.optimizer.globals` (vars, envs, typeofs) with `replaced()` of min/defs.tn, through `wasm.tn`.
-3. `ternts build --minify` and `ternts IN OUT --minify` (cli.tn's compile(); part of state.tn's shape; keep class names
-   where decorators are on).
-4. A `minify` suite in tests/ (t1.js and t2.js are a start); the README.
-5. Then React refresh outside `serve`, UMD, `parse`/`print`. SWC's compiled plugins can't run: say so.
+1. Shorter output before gzip (react-dom +0.5% to SWC, typescript.js +1.4%): functions called once written where they
+   are called, `var`s that are assigned once and never change. After gzip we're already level or ahead.
+2. React refresh outside `serve`, UMD, `parse`/`print`. SWC's compiled plugins can't run: say so.

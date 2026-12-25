@@ -29,6 +29,7 @@ curl -fsSL https://raw.githubusercontent.com/Ternlang-tn/ternts/main/install.sh 
 ```sh
 npx ternts build          # builds the project in tsconfig.json
 npx ternts dev --warm     # build, run, and restart on save
+npx ternts build --minify # shorter code: names, white space and rewriting, with source maps
 ```
 
 - Jest: `transform: { '^.+\\.tsx?$': '@ternlang/ternts/jest' }`

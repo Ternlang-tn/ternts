@@ -41,6 +41,7 @@ struct Names:
     sloppy: {int: bool}                          # names of functions in blocks of sloppy code: left alone
     finally_: int                                # how many `finally`s are around, in this function
     tries: int                                   # and `try`s
+    withs: int                                   # and `with`s, where any name may be an object's own
     waits: bool                                  # in an async generator, where `return undefined` takes longer than `return`
     more: bool                                   # squeeze.tn changed something that may allow more
     ask: Ask
@@ -435,7 +436,7 @@ fn walk(p: mut P, m: mut Names, x: int, scope: int):
             pass
 
 fn resolve(p: mut P, root: int, whole: bool, ask: Ask) Names:
-    m = Names([], [], {}, p.module or strict_body(p, p.n[root].l), whole, {}, 0, 0, false, false, ask)
+    m = Names([], [], {}, p.module or strict_body(p, p.n[root].l), whole, {}, 0, 0, 0, false, false, ask)
     m.s.push(Scope(-1, 0, {}, [], false, {}, false, false, false, false))
     l = p.n[root].l
     tops = p.ls[l]
