@@ -19,6 +19,7 @@ struct Comp:                # a top-level function React Fast Refresh may track
     name: str
     key: str                # the hooks it calls, in order: when this changes, its state is reset
     hooks: [str]            # its own (not React's) hooks, as expressions
+    bare: bool              # export default () => <p/>: a component without a name
 
 struct Glob:                # import.meta.glob(patterns, options); its place in the code: globs_mark
     patterns: [str]
@@ -347,16 +348,25 @@ fn hooks_in(src: str, t: Toks, from_: int, end: int, c: mut Comp) int:
             c.hooks.push(src[t.a[s]..t.b[k]])
     return first
 
-# Top-level `function Name` and `const Name = ...` whose name is a component's or a hook's, and a default export without a name
-# that calls hooks (`exports.default = memo(() => ...)`, `function default_1()`).
+fn has_jsx(src: str, t: Toks, from_: int, end: int) bool:              # (compiled already)
+    for k in from_..min(end, len(t.kind)):
+        if t.kind[k] == T_NAME and (t_is(src, t, k, "jsx") or t_is(src, t, k, "jsxs") or t_is(src, t, k, "jsxDEV") or t_is(src, t, k, "createElement")):
+            return true
+    return false
+
+# Top-level `function Name` and `const Name = ...` whose name is a component's or a hook's.
 fn find_comps(src: str, t: Toks, out: mut [Comp]):
     n = len(t.kind)
     for i in 0..n:
         if t.depth[i] != 0 or t.kind[i] != T_NAME or i + 2 >= n:
             continue
-        if t_op(t, i + 1, 46) and t.kw[i + 2] == K_DEFAULT and t_op(t, i + 3, 61) and t_is(src, t, i, "exports"):
-            c = Comp("exports.default", "", [])
-            if hooks_in(src, t, i + 4, end_of_statement(t, i + 4), &c) >= 0:
+        # export const App = memo(() => ...), export default () => ...: only their hooks are said, under no name of their
+        # own (the page knows what a module exports)
+        if t_is(src, t, i, "exports") and t_op(t, i + 1, 46) and i + 4 < n and t.kind[i + 2] == T_NAME and t_op(t, i + 3, 61):
+            stop = end_of_statement(t, i + 4)
+            c = Comp(src[t.a[i]..t.b[i + 2]], "", [], false)
+            c.bare = c.name == "exports.default" and has_jsx(src, t, i + 4, stop) and may_be_component(src, t, i + 4, stop)
+            if (hooks_in(src, t, i + 4, stop, &c) >= 0 and may_be_component(src, t, i + 4, stop)) or c.bare:
                 out.push(c)
             continue
         if t.kind[i + 1] != T_NAME:
@@ -364,7 +374,7 @@ fn find_comps(src: str, t: Toks, out: mut [Comp]):
         kw = t.kw[i]
         name = src[t.a[i + 1]..t.b[i + 1]]
         up = name.byte(0) >= 65 and name.byte(0) <= 90
-        if not up and not is_hook_name(name) and name != "default_1":
+        if not up and not is_hook_name(name) and not name.starts_with("default_"):        # (export default function () {})
             continue
         end = i
         if kw == K_FUNCTION and t_op(t, i + 2, 40):
@@ -373,7 +383,7 @@ fn find_comps(src: str, t: Toks, out: mut [Comp]):
             end = end_of_statement(t, i + 3)
         else:
             continue
-        c = Comp(name, "", [])
+        c = Comp(name, "", [], name.starts_with("default_") and has_jsx(src, t, i + 2, end))
         _ = hooks_in(src, t, i + 2, end, &c)
         out.push(c)
 

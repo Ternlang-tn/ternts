@@ -36,8 +36,9 @@ fn jsx_expr(p: mut P):
 
 # Continue lexing after the JSX that ends at `end`.
 fn jsx_resume(p: mut P, end: int):
-    p.pos = end
-    p.te = end
+    to = p.n if p.err != "" else min(end, p.n)   # (nothing is read twice after an error)
+    p.pos = to
+    p.te = to
     next(&p)
 
 fn jsx_at(p: mut P, i: int) int:
@@ -47,7 +48,7 @@ fn jsx_at(p: mut P, i: int) int:
 
 # Skip whitespace and comments (between attributes).
 fn jsx_ws(p: mut P, i: int) int:
-    j = i
+    j = min(i, p.n)                              # (code that breaks off in a tag)
     while j < p.n:
         c = p.src.byte(j)
         if c == 32 or c == 9 or c == 10 or c == 13:
@@ -72,7 +73,7 @@ fn has_nl(s: str, a: int, b: int) bool:
 
 # A JSX name: letters, digits, "-", with ":" (namespace, whitespace allowed around it) or "." (members).
 fn jsx_name_end(p: mut P, i: int) int:
-    j = i
+    j = min(i, p.n)
     while j < p.n:
         c = p.src.byte(j)
         if is_id(c) or c == 45 or c == 58 or c == 46:
@@ -96,7 +97,7 @@ fn jsx_name_end(p: mut P, i: int) int:
 
 # The name at [a, b) as tsc writes it (without whitespace around a namespace's ":").
 fn jsx_name_text(p: mut P, a: int, b: int) str:
-    t = p.src[a..b]
+    t = p.src[min(a, b)..b]
     if not (t.contains(" ") or t.contains("\t") or t.contains("\n") or t.contains("\r")):
         return t
     out = ""
@@ -306,6 +307,9 @@ fn jsx_after_slash(p: mut P) int:
 # The tag of an element: "div" for intrinsic names, else the expression (Foo, a.b).
 fn jsx_tag(p: mut P, a: int, b: int) str:
     name = jsx_name_text(&p, a, b)
+    if name == "":
+        jsx_fail(&p, a, "expected a tag's name after '<'")
+        return ""
     c = name.byte(0)
     if (c >= 97 and c <= 122 and not name.contains(".")) or name.contains("-") or name.contains(":"):
         return js_string(name)
@@ -799,6 +803,9 @@ fn jsx_copy(p: mut P, a: int):
         return
     e = jsx_name_end(&p, i)
     name = jsx_name_text(&p, i, e)
+    if name == "":
+        jsx_fail(&p, i, "expected a tag's name after '<'")
+        return
     c = name.byte(0)
     if not ((c >= 97 and c <= 122 and not name.contains(".")) or name.contains("-") or name.contains(":")):
         emit_to(&p, i)
@@ -846,7 +853,11 @@ fn jsx_copy(p: mut P, a: int):
             j = jsx_ws(&p, j + 1)
             q = jsx_at(&p, j)
             if q == 34 or q == 39:
-                j = p.src.find_from(chr(q), j + 1) + 1
+                close = p.src.find_from(chr(q), j + 1)
+                if close < 0:
+                    jsx_fail(&p, j, "unterminated attribute string")
+                    return
+                j = close + 1
             elif q == 123:
                 jsx_copy_brace(&p, j)
                 j = p.jsx_brace_end

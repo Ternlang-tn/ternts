@@ -124,6 +124,7 @@ fn add_file(w: mut Watcher, d: int, path: str, c: mut Change):
     w.files.push(path)
     w.stamps.push(stamp(path))
     w.dir_files[d].push(k)
+    events.file(&w.ev, path)                 # (heard of sooner than through its directory)
     c.added.push(path)
 
 fn below(dir: str, n: str) str:

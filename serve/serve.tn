@@ -589,10 +589,11 @@ struct Watching:
     every: int                   # ms between looks, without events
     saved_at: int                # when the plugins last had something to do
     looked_at: int
+    again: bool                  # this look is the second one for a save
 
 fn watching(s: Site) Watching:
     root = s.cfg.root
-    w = Watching(events.open([root]), [root], {root: true}, 0, fs.stat(s.set.file).modified, fs.stat(root + "/index.html").modified, 50, time.mono_ns(), 0)
+    w = Watching(events.open([root]), [root], {root: true}, 0, fs.stat(s.set.file).modified, fs.stat(root + "/index.html").modified, 50, time.mono_ns(), 0, false)
     events.add(&w.ev, root)
     return w
 
@@ -625,12 +626,15 @@ fn listen(w: mut Watching, l: Live) bool:
         return false
     w.version = l.version
     fresh: [str] = []
+    files: [str] = []
     for m in l.g.mods:
         f = app_file(m)
         if f != "":
             see_dir(&w, tsconfig.dir_of(f), &fresh)
+            files.push(f)
         if m.user:
             for x in m.files:
+                files.push(x)
                 see_dir(&w, tsconfig.dir_of(x), &fresh)
     roots = w.roots
     for d in fresh:
@@ -645,10 +649,14 @@ fn listen(w: mut Watching, l: Live) bool:
         for d in w.dirs.keys():
             if w.ev.on:
                 events.add(&w.ev, d)
+        for f in files:
+            events.file(&w.ev, f)
         return true
     for d in fresh:
         if w.ev.on:
             events.add(&w.ev, d)
+    for f in files:
+        events.file(&w.ev, f)
     return false
 
 fn see_dir(w: mut Watching, d: str, fresh: mut [str]):
@@ -656,16 +664,18 @@ fn see_dir(w: mut Watching, d: str, fresh: mut [str]):
         w.dirs[d] = true
         fresh.push(d)
 
-# Waits for an event, at most SLOW_LOOK. It sleeps between asking: waiting in the system would hold
-# up the tasks that share this thread (sending a page its update).
+# Waits for an event, at most SLOW_LOOK: on a thread of its own, as waiting in the system would hold up
+# the tasks that share this one (sending a page its update).
 fn heard(e: mut events.Events) bool:
-    for i in 0..SLOW_LOOK / 10:
-        if events.wait(&e, 0):
-            return true
-        if not e.on:
-            return false
-        time.sleep(10)
-    return false
+    mine = e
+    came, after = task.blocking(fn() waited(mine))
+    e = after
+    return came
+
+fn waited(e0: events.Events) (bool, events.Events):
+    e = e0
+    came = events.wait(&e, SLOW_LOOK)
+    return (came, e)
 
 const QUIET = 60000000000        # ns without a save after which the plugins' engine gives its memory back
 const SLOW_LOOK = 1000           # ms: for files the system says nothing about (linked from elsewhere)
@@ -683,7 +693,7 @@ fn watch(s: Site, state: shared[Live], clients: shared[Clients], w: mut Watching
             else:
                 time.sleep(w.every)
         none: [int] = []
-        if look(&w, s, state, clients, &none, false):
+        if look(&w, s, state, clients, &none, false) or time.mono_ns() - w.saved_at < 1000000000:       # (a save is said twice)
             idle = false
 
 # Between two batches of the first start's reading: a save shouldn't wait for all of it. Whether there was one.
@@ -694,6 +704,31 @@ fn look_between(w: mut Watching, s: Site, state: shared[Live], clients: shared[C
     if time.mono_ns() - w.looked_at > (SLOW_LOOK if w.ev.on else w.every) * 1000000:
         due = true
     return due and look(&w, s, state, clients, &later, true)
+
+# Reads what was saved, in a task of its own: should ternts have a bug that a file brings out, that file gets
+# an error, and the server goes on. False: that happened, and g is as it was.
+fn read_saved(g: mut Graph, cfg: Config, changed: [int], later: mut [int], starting: bool) bool:
+    out: chan[(Graph, [int])] = task.channel(1)
+    g0 = g
+    later0 = later
+    work = task.spawn(fn() out.send(read_both(g0, cfg, changed, later0, starting)))
+    got = (g0, later0)
+    while not out.recv_timeout(&got, 100):
+        if work.done() and not out.try_recv(&got):
+            return false
+        if work.done():
+            break
+    g, later = got
+    return true
+
+fn read_both(g0: Graph, cfg: Config, changed: [int], later0: [int], starting: bool) (Graph, [int]):
+    g = g0
+    later = later0
+    if starting:
+        read_now(&g, cfg, changed, &later)
+    else:
+        read_from(&g, cfg, changed)
+    return (g, later)
 
 # Takes the saves since the last look; whether there were any. `starting`: the rest is still being read, so
 # what only import() leads to is left for `later`.
@@ -726,7 +761,12 @@ fn look(w: mut Watching, s: Site, state: shared[Live], clients: shared[Clients],
             s.cfg.plugins.host.update(fn(h) engine.rest(&h))
             w.saved_at = 0
         return false
-    time.sleep(5)                            # (an editor may still be writing)
+    for id in changed:                       # An editor may still be writing: it empties the file first.
+        for i in 0..20:
+            size = fs.stat(disk_path(l.g.mods[id].path)).size
+            if size > l.g.mods[id].size / 2 or (i >= 5 and size > 0):
+                break
+            time.sleep(1)
     t1 = time.mono_ns()
     cfg = s.cfg
     cfg.res = forget(cfg.res)        # (files may have come or gone)
@@ -739,13 +779,26 @@ fn look(w: mut Watching, s: Site, state: shared[Live], clients: shared[Clients],
                 said = cfg.plugins.host.update(fn(h) engine.changed(&h, f))
                 if said != "[]":
                     broadcast(clients, "{\"type\":\"custom\",\"list\":" + said + "}")
-    if starting:
-        read_now(&l.g, cfg, changed, &later)
-    else:
-        read_from(&l.g, cfg, changed)
+    if not read_saved(&l.g, cfg, changed, &later, starting):
+        for id in changed:                       # (what was there before stays)
+            st = fs.stat(disk_path(l.g.mods[id].path))
+            l.g.mods[id].modified = st.modified
+            l.g.mods[id].size = st.size
+            l.g.mods[id].err = f"{name_of(cfg, l.g.mods[id].path)}: ternts itself failed on this. Please report it, with the file: https://github.com/Ternlang-tn/ternts/issues"
+    elif not starting:
         for id in remade(&l.g, cfg):             # (after the start's reading that's done once, for all of it)
             if not (id in changed):
                 changed.push(id)
+    if not w.again:                              # half of a file: once more, when it's there
+        for id in changed:
+            st = fs.stat(disk_path(l.g.mods[id].path))
+            if l.g.mods[id].err != "" or (st.exists and (st.modified != l.g.mods[id].modified or st.size != l.g.mods[id].size)):
+                w.again = true
+        if w.again:
+            time.sleep(5)
+            done = look(&w, s, state, clients, &later, starting)
+            w.again = false
+            return done
     save_plugins(cfg)
     looked = changed
     for id in before..len(l.g.mods):

@@ -88,14 +88,24 @@ project's own `core-js-compat` package (SWC has a list built in); it takes in a 
 
 ES5 (`js/es5.cjs`, then `js/generator.cjs` for generators) is made of the ES2015 output, a tree to a tree; it's also what comes out without a
 `target` or `env`, as in SWC, and what `env.targets` with IE or old browsers gets. es3 is the same. The minifier then adds nothing newer (`Ask.old`). Of
-1,751 of Test262's language tests 89 fail as ES5 (SWC, over a larger part: 15%); most of the rest is what ES5 can't do (names used before their `let`,
+1,751 of Test262's language tests 89 fail as ES5, 257 with SWC; most of the 89 are what ES5 can't do (names used before their `let`,
 direct eval, arrays whose iterator was changed). TypeScript, acorn and Prettier turned to ES5 give the same results. It takes 2.5 times SWC's time.
 
 Where a rule writes something else in the place of `{...a}`, `[a] ** b`, `<b/>`, use `apart` (ts/core.tn): in minified code no space may stand before it. When
 `super()` is inside an expression or a block, class fields are set by `_init()` after each call; tsc sets them before, which throws.
 
+Hot updates in `ternts serve`: `node harness/hot.mjs BIN NODE_MODULES [package.json beside playwright-core]` tries 10 ways to
+write a component in Chrome. Unnamed ones keep their state too: ts/scan.tn marks them `bare`.
+
 React refresh (`transform.react.refresh`, with `development` as in SWC) is `ts/refresh.tn`. Compared with SWC in real React
 over 22 edits, as ES modules and CommonJS: the same, but unnamed default exports update here and stay old with SWC.
+
+`node harness/cuts.mjs tests/fixtures --most 10` compiles half-typed code (files cut off anywhere): run it after changes to
+the parser. A crash there used to end `ternts serve`; now only the saved file gets an error (`read_saved` in serve.tn).
+
+A save in `ternts serve` is on screen in about 7 ms (Excalidraw, macOS): events/events_macos.tn hears of known files through
+kqueue, as FSEvents takes 11 ms. On Linux it's inotify with `poll`; that is compiled but wasn't run yet.
+`ternts watch` hears of saves the same way: 4 ms from a save to the JavaScript on disk (it was 14).
 
 Several suites at once: build first (`tern build main.tn -o /tmp/ternts`), then `TERNTS_BIN=/tmp/ternts node tests/run.mjs X &`
 for each; otherwise every run builds its own.
