@@ -84,6 +84,9 @@ it's first called. `true` is for packages, not for relative paths, as in SWC; a 
 `isolatedDeclarations` accepts 2,313; 2,306 come out the same here, 1,829 with SWC. What it refuses is refused here, on the same lines but for 52 files. SWC's comments
 are often lost or misplaced; here each `/** */` stays before what it was before.
 
+`transform.constModules` and `env.mode` (`js/early.cjs`) are edits to the source before the rest. Which modules of core-js a name needs comes from the
+project's own `core-js-compat` package (SWC has a list built in); it takes in a few more than SWC, never fewer in 31 cases tried.
+
 React refresh (`transform.react.refresh`, with `development` as in SWC) is `ts/refresh.tn`. Compared with SWC in real React
 over 22 edits, as ES modules and CommonJS: the same, but unnamed default exports update here and stay old with SWC.
 

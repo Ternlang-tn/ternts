@@ -70,9 +70,9 @@ function yearOf(env, cwd) {
   if (!years.has(key)) years.set(key, foundYear(env, cwd));
   return years.get(key);
 }
-function foundYear(env, cwd) {
-  if (env.mode) cannot('`env.mode` (polyfills from core-js) is not supported; import core-js yourself');
-  for (const k of ['include', 'exclude', 'forceAllTransforms']) if (env[k] === true || (env[k] && env[k].length)) cannot(`\`env.${k}\` is not supported`);
+const OF_CORE = /^(es|esnext|web)\./;               // (in `env.include` and `env.exclude`: a module of core-js, not a syntax)
+// [browser, version] ... that `env.targets`, or browserslist, names
+function browsers(env, cwd) {
   let t = env.targets, list = [];
   if (t && typeof t === 'object' && !Array.isArray(t) && t.browsers) t = t.browsers;
   const dir = env.path || cwd;
@@ -88,6 +88,27 @@ function foundYear(env, cwd) {
       if (q) list = bl(q, { path: dir }).map((x) => x.split(' '));
     }
   } else if (typeof t === 'object') list = Object.entries(t);
+  return list;
+}
+// What core-js has that these browsers don't: `env.mode`
+function cores(env, cwd) {
+  const { mode, coreJs = '3', shippedProposals, include = [], exclude = [], skip = [] } = env;
+  if (mode !== 'usage' && mode !== 'entry') cannot("`env.mode` must be 'usage' or 'entry'");
+  let compat = null;
+  for (const from of [env.path || cwd, cwd, __dirname]) try { compat = compat || { list: require(require.resolve('core-js-compat', { paths: [from] })), entries: require(require.resolve('core-js-compat/entries', { paths: [from] })) }; } catch { /* not installed there */ }
+  if (!compat) cannot('`env.mode` needs the core-js-compat package: npm install -D core-js-compat');
+  if (!/^3(\.|$)/.test(String(coreJs))) cannot(`\`env.coreJs\` ${coreJs} is not supported; 3 is`);
+  const targets = {}, list = browsers(env, cwd);
+  for (const [who, of] of list) {
+    const name = who.toLowerCase(), v = name === 'node' && (of === 'current' || of === true) ? process.versions.node : String(of).split('-')[0];
+    if (/^\d/.test(v) && !PASSED_OVER.includes(name) && (!targets[name] || older(v, targets[name]))) targets[name] = v;
+  }
+  const version = /\./.test(coreJs) ? String(coreJs) : '3.0';
+  return { mode, entries: compat.entries, needed: compat.list({ ...(list.length ? { targets } : {}), version }).list, level: shippedProposals ? 'actual' : 'stable', include: include.filter((x) => OF_CORE.test(x)), exclude: [...exclude.filter((x) => typeof x !== 'string' || OF_CORE.test(x)), ...skip] };
+}
+function foundYear(env, cwd) {
+  for (const k of ['include', 'exclude', 'forceAllTransforms']) if (env[k] === true || (env[k] && env[k].length && !(env.mode && env[k].every((x) => OF_CORE.test(x))))) cannot(`\`env.${k}\` is not supported`);
+  const list = browsers(env, cwd);
   let year = 2022;
   for (const [who, of] of list) {
     const name = who.toLowerCase(), v = name === 'node' && (of === 'current' || of === true) ? process.versions.node : String(of).split('-')[0];
@@ -126,12 +147,10 @@ function parserOf(c, file) {
 // ---- SWC's options as ternts takes them: a tsconfig's
 function translated(c, file, src) {
   const jsc = c.jsc || {}, t = jsc.transform || {}, react = t.react || {}, mod = c.module || {};
-  const names = (x) => Object.keys(x || {}).length > 0;
   if (c.env && jsc.target) cannot('`env` and `jsc.target` cannot be used together');
   if (jsc.experimental && (jsc.experimental.plugins || []).length) cannot('SWC plugins (`jsc.experimental.plugins`) are not supported');
   if (c.plugin) cannot('`plugin` is not supported');
   const refresh = react.refresh && react.development ? { reg: react.refresh.refreshReg, sig: react.refresh.refreshSig } : undefined;   // (as SWC: in development only)
-  if (names(t.constModules && t.constModules.globals)) cannot('`transform.constModules` is not supported');
   const target = String(jsc.target || (c.env ? yearOf(c.env, c.cwd) : 'es2015')).toLowerCase();           // (SWC's own default is ES5)
   if (!TARGETS.includes(target)) cannot(`target ${target} is not supported; the oldest is es2015`);
   const type = mod.type || 'es6';
@@ -144,7 +163,7 @@ function translated(c, file, src) {
     target: target === 'es2023' || target === 'es2024' ? 'es2022' : target,
     module: esm ? 'esnext' : 'commonjs',
     esModuleInterop: !mod.noInterop && mod.importInterop !== 'none',
-    useDefineForClassFields: t.useDefineForClassFields !== false,
+    useDefineForClassFields: t.useDefineForClassFields !== false && !jsc.loose && !(jsc.assumptions && jsc.assumptions.setPublicClassFields),
     experimentalDecorators: !!t.legacyDecorator, emitDecoratorMetadata: !!t.decoratorMetadata,
     verbatimModuleSyntax: !!t.verbatimModuleSyntax, strictNullChecks: true,
     alwaysStrict: !esm && mod.strictMode !== false,
@@ -256,8 +275,6 @@ function askedOf(c, src) {
   if (c.minify !== undefined && c.minify !== null && typeof c.minify !== 'boolean') cannot('`minify` must be a boolean here; the options go into `jsc.minify`');
   if (m !== undefined && m !== null && !isObject(m)) cannot('`jsc.minify` must be an object');
   if (!c.minify && !(m && (m.compress || m.mangle))) return null;       // (with these but no `minify`, SWC sets the result out in lines; here it is short)
-  if (m && m.format && m.format.preamble) cannot('`jsc.minify.format.preamble` is not supported; `minify()` has it');
-  if (m && m.extractComments) cannot('`jsc.minify.extractComments` is not supported; `minify()` has it');
   const script = c.isModule !== undefined && c.isModule !== true;
   const ask = m ? asked(m, src, false) : { rename: false, squeeze: false, comments: 1 };
   if (c.jsc && c.jsc.keepClassNames) ask.keep_classes = true;
@@ -395,8 +412,13 @@ function transformSync(input, options = {}) {
   const c = configured(options, file);
   if (c === null) throw new Error(`cannot process file because it's ignored by .swcrc: ${file}`);
   if (isObject(input) && !origin && c.sourceMaps) cannot('there can be a source map only of a tree that `parse` gave');
-  const o = translated(c, file, origin ? origin.src : src), name = path.basename(file), as = name.replace(/\.[cm]?[jt]sx?$/, '') + o.ext;     // (what the parser is told, not the file's name)
-  const ask = askedOf(c, src);
+  const given = src, o = translated(c, file, origin ? origin.src : src), name = path.basename(file), as = name.replace(/\.[cm]?[jt]sx?$/, '') + o.ext;     // (what the parser is told, not the file's name)
+  const ask = askedOf(c, src), globals = c.jsc && c.jsc.transform && c.jsc.transform.constModules && c.jsc.transform.constModules.globals;
+  if ((globals && Object.keys(globals).length) || (c.env && c.env.mode)) {
+    const { types, decorators } = parserOf(c, file), { through } = require('./print.cjs');
+    const m = require('./early.cjs').early(src, { syntax: types ? 'typescript' : 'ecmascript', tsx: o.jsx, jsx: o.jsx, decorators, isModule: c.isModule ?? true }, { globals, cores: c.env && c.env.mode ? cores(c.env, c.cwd) : null, refuse: cannot, sourceMap: !!c.sourceMaps });
+    if (m) { origin = origin || { src }; steps = steps === null ? m.mappings : m.mappings === null ? null : through(m.mappings, steps); src = m.code; }
+  }
   let r;
   try { r = transpiler({ compilerOptions: o.compilerOptions, jestHoist: o.jestHoist, importMetaCjs: o.importMetaCjs, wrap: o.wrap, keepDynamic: o.keepDynamic, defs: o.defs, refresh: o.refresh, minify: o.system || o.late ? null : ask }).transform(src, as, { esm: o.esm, sourceMap: !!o.sourceMaps, rename: renames(src, file, c) }); }
   catch (e) { throw e instanceof SyntaxError && e.message.startsWith(as + ':') ? Object.assign(new SyntaxError((options.filename || name) + e.message.slice(as.length)), { code: 'GenericFailure' }) : e; }
@@ -409,7 +431,9 @@ function transformSync(input, options = {}) {
       r = { code: least.code, map: o.sourceMaps ? { ...r.map, names: least.map.names, mappings: require('./print.cjs').through(least.map.mappings, r.map.mappings) } : null };
     }
   }
-  const more = c.jsc && c.jsc.experimental && c.jsc.experimental.emitIsolatedDts ? declared(src, c, file, options.filename || name) : {};
+  const more = c.jsc && c.jsc.experimental && c.jsc.experimental.emitIsolatedDts ? declared(given, c, file, options.filename || name) : {};
+  const before = ask && c.jsc && c.jsc.minify && c.jsc.minify.format && c.jsc.minify.format.preamble;
+  if (before) { const lines = `${before}`.replace(/\n?$/, '\n'); r = { code: lines + r.code, map: r.map && { ...r.map, mappings: ';'.repeat(lines.split('\n').length - 1) + r.map.mappings } }; }
   if (!o.sourceMaps) return { code: r.code, ...more };
   const map = { ...r.map, ...(steps === null ? {} : { mappings: require('./print.cjs').through(r.map.mappings, steps) }), sources: [c.sourceFileName || (options.filename ? options.filename : '<anon>')] };
   delete map.file;

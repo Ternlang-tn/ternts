@@ -143,6 +143,23 @@ export async function runSwc() {
     const values = [[true, 'one', 3, 'number'], 3, 4, 2], short = { jsc: { minify: { compress: true, mangle: true } }, top: { minify: true } };
     return is([ran(true), ran(true, short), ran(['./two']), ran(false)], [[values, ['./two', 'side', 'begun', '-', 'one', 'three', 'four']], [values, ['./two', 'side', 'begun', '-', 'one', 'three', 'four']], [values, ['one', 'three', 'side', 'four', 'begun', '-', './two']], [values, ['one', './two', 'three', 'side', 'four', 'begun', '-']]]);
   });
+  await test('loose class fields are assigned', () => { const src = 'class P { set x(v) { this.seen = true; } seen = false; } class C extends P { x = 1; } export const c = new C().seen;'; return is([{ loose: true }, { assumptions: { setPublicClassFields: true } }, { loose: true, target: 'es2022' }, {}].map((o) => run(go(src, o).code).c), [true, true, true, false]); });
+  await test('transform.constModules', () => {
+    const o = { transform: { constModules: { globals: { '@f': { A: 'true', N: '-1', S: "'x'" } } } } }, src = "import { A, N as n, S } from '@f';\nimport * as f from '@f';\nlet r; if (A) r = { S, n: 2 ** (n + 3), A: 1, t: f.S, s: ((A) => A)(5) };\nexport const all: typeof r = r;";
+    const refused = (s) => { try { go(s, o); return null; } catch (e) { return /@f has no `B`/.test(e.message); } };
+    return is(run(go(src, o).code).all, { S: 'x', n: 4, A: 1, t: 'x', s: 5 }) || is([/@f/.test(go(src, o).code), refused("import { B } from '@f'; B"), refused("import * as f from '@f'; f.B")], [false, true, true]);
+  });
+  await test('env.mode: core-js', () => {
+    const dir = tmpdir('swc-corejs'), pkg = path.join(dir, 'node_modules/core-js-compat');
+    try {
+      fs.mkdirSync(pkg, { recursive: true });
+      fs.writeFileSync(path.join(pkg, 'index.js'), "module.exports = (o) => ({ list: ['es.array.at', 'es.array.iterator', 'es.promise', 'es.promise.any', 'es.object.from-entries', 'es.string.at'].filter((x) => o.targets.chrome === '60' && o.version === '3.30') });");
+      fs.writeFileSync(path.join(pkg, 'entries.json'), JSON.stringify({ 'core-js/stable': ['es.array.at', 'es.promise'], 'core-js/stable/instance/at': ['es.array.at', 'es.string.at'], 'core-js/stable/promise': ['es.promise', 'es.promise.any'], 'core-js/stable/promise/any': ['es.promise', 'es.promise.any'], 'core-js/stable/object/from-entries': ['es.object.from-entries'] }));
+      const made = (src, more = {}, top = {}) => [...swc.transformSync(src, { filename: path.join(dir, 'a.ts'), cwd: dir, swcrc: false, env: { mode: 'usage', coreJs: '3.30', targets: 'chrome 60', ...more }, jsc: { parser: { syntax: 'typescript' } }, ...top }).code.matchAll(/(import|require\()\s*"core-js\/modules\/(.*?)\.js"/g)].map((m) => (m[1] === 'import' ? '' : 'r:') + m[2]).join(' ');
+      return is([made('x.at(1)'), made("const { at } = x; Object.fromEntries(y)"), made('Promise.any(x)'), made('let p: Promise<1>; function f(Promise) { new Promise(); }'), made('async () => { for (const a of b); }'), made('x["at"]', { exclude: ['es.string.at'] }), made("import 'core-js/stable'; y()", { mode: 'entry' }), made('x.at(1)', {}, { isModule: false })],
+        ['es.array.at es.string.at', 'es.array.at es.object.from-entries es.string.at', 'es.promise es.promise.any', '', 'es.array.iterator es.promise', 'es.array.at', 'es.array.at es.promise', 'r:es.array.at r:es.string.at']);
+    } finally { fs.rmSync(dir, { recursive: true }); }
+  });
   // ---- .d.ts files, against TypeScript's own
   const dts = (src) => JSON.parse(swc.transformSync(src, { filename: 'a.ts', swcrc: false, jsc: { target: 'es2022', parser: { syntax: 'typescript', decorators: true }, experimental: { emitIsolatedDts: true } } }).output).__swc_isolated_declarations__;
   const tsc5 = createRequire(path.join(ROOT, 'harness/package.json'))('ts5');
