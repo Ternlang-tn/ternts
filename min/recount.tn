@@ -1,0 +1,186 @@
+# How often each name is used, counted again after squeeze.tn changed the tree. Whose a name is doesn't change (nothing is
+# moved to where its names mean something else), so nothing needs to be looked up as names.tn does.
+
+fn recount(p: P, m: mut Names, root: int):
+    for i in 0..len(m.y):
+        m.y[i].uses = 0
+        m.y[i].writes = 0
+        m.y[i].decls = 0
+        m.y[i].caught = false
+        m.y[i].def = -1
+    m.more = false
+    for x in p.ls[p.n[root].l]:
+        count_in(p, &m, x, 0)
+        if p.n[x].k == EXPORTDEF:
+            d = p.n[p.n[x].a]
+            if (d.k == FUNC or d.k == CLASS) and d.a >= 0 and d.d & F_DECL != 0:
+                m.y[p.n[d.a].a].uses += 1
+
+fn names_in(p: P, m: mut Names, x: int, def: int):           # x: NAME or a pattern; its values and keys count too
+    if x < 0:
+        return
+    n = p.n[x]
+    match n.k:
+        NAME:
+            if n.a >= 0:
+                m.y[n.a].decls += 1
+                m.y[n.a].def = def if m.y[n.a].decls == 1 else -1
+        ARRAY | OBJECT:
+            for y in p.ls[n.l]:
+                names_in(p, &m, y, -1)
+        PROP:
+            names_in(p, &m, n.b, -1)
+        SPREAD | ASSIGN:
+            names_in(p, &m, n.a, -1)
+        _:
+            pass
+
+fn values_in(p: P, m: mut Names, x: int, f: int):            # of a pattern that declares
+    if x < 0:
+        return
+    n = p.n[x]
+    match n.k:
+        ARRAY | OBJECT:
+            for y in p.ls[n.l]:
+                values_in(p, &m, y, f)
+        PROP:
+            if n.d & P_COMPUTED != 0:
+                count_in(p, &m, n.a, f)
+            values_in(p, &m, n.b, f)
+        SPREAD:
+            values_in(p, &m, n.a, f)
+        ASSIGN:
+            values_in(p, &m, n.a, f)
+            count_in(p, &m, n.b, f)
+        _:
+            pass
+
+fn use_of(m: mut Names, y: int, f: int):
+    if y >= 0:
+        m.y[y].uses += 1
+        if m.s[m.y[y].scope].fun != f:
+            m.y[y].caught = true
+
+fn target_in(p: P, m: mut Names, x: int, f: int):
+    if x < 0:
+        return
+    n = p.n[x]
+    match n.k:
+        NAME:
+            use_of(&m, n.a, f)
+            if n.a >= 0:
+                m.y[n.a].writes += 1
+        ARRAY | OBJECT:
+            for y in p.ls[n.l]:
+                target_in(p, &m, y, f)
+        PROP:
+            if n.d & P_COMPUTED != 0:
+                count_in(p, &m, n.a, f)
+            target_in(p, &m, n.b, f)
+        SPREAD:
+            target_in(p, &m, n.a, f)
+        ASSIGN:
+            target_in(p, &m, n.a, f)
+            count_in(p, &m, n.b, f)
+        _:
+            count_in(p, &m, x, f)
+
+fn count_in_all(p: P, m: mut Names, l: int, f: int):
+    if l >= 0:
+        for x in p.ls[l]:
+            count_in(p, &m, x, f)
+
+# f: the scope of the function that x is in.
+fn count_in(p: P, m: mut Names, x: int, f: int):
+    if x < 0:
+        return
+    n = p.n[x]
+    match n.k:
+        NAME:
+            use_of(&m, n.a, f)
+        STR | NUM | BIG | REGEX | TRUE | FALSE | NULL | THIS | SUPER | HOLE | META | QUASI | IMPORTF | KEY | PRIV | IMPORT | EXPORTALL | DIRECTIVE | BREAK | CONTINUE | EMPTY | DEBUGGER:
+            if n.k == IMPORT:
+                names_in(p, &m, n.a, -1)
+                names_in(p, &m, n.b, -1)
+                if n.l >= 0:
+                    for y in p.ls[n.l]:
+                        names_in(p, &m, p.n[y].a, -1)
+        ARRAY | OBJECT | TPL | SEQ | VAR | BLOCK:
+            count_in_all(p, &m, n.l, f)
+        MEMBER | UNARY | SPREAD | YIELD | AWAIT | PAREN | EXPR | RETURN | THROW | LABEL | EXPORTDEF | EXPORTDECL:
+            count_in(p, &m, n.a, f)
+        BINARY | INDEX | TAGGED:
+            count_in(p, &m, n.a, f)
+            count_in(p, &m, n.b, f)
+        CALL | NEW | SWITCH | CASE:
+            count_in(p, &m, n.a, f)
+            count_in_all(p, &m, n.l, f)
+        IF | COND:
+            count_in(p, &m, n.a, f)
+            count_in(p, &m, n.b, f)
+            count_in(p, &m, n.c, f)
+        PROP | METHOD | FIELD:
+            if n.d & P_COMPUTED != 0:
+                count_in(p, &m, n.a, f)
+            count_in(p, &m, n.b, -2 if n.k == FIELD else f)
+        FUNC:
+            if n.a >= 0:
+                names_in(p, &m, n.a, x)
+            for y in p.ls[n.l]:
+                names_in(p, &m, y, -1)
+                if p.n[y].k != NAME:
+                    values_in(p, &m, y, n.t)
+            count_in(p, &m, n.c, n.b)
+        CLASS:
+            if n.a >= 0:
+                names_in(p, &m, n.a, x)
+            count_in(p, &m, n.b, f)
+            count_in_all(p, &m, n.l, f)
+        STATIC:
+            count_in(p, &m, n.c, -2)
+        UPDATE:
+            target_in(p, &m, n.a, f)
+            if p.n[n.a].k == NAME:               # (x++ and x += 1 look at x as well)
+                use_of(&m, p.n[n.a].a, f)
+        ASSIGN:
+            target_in(p, &m, n.a, f)
+            if n.t != X_SET and p.n[n.a].k == NAME:
+                use_of(&m, p.n[n.a].a, f)
+            count_in(p, &m, n.b, f)
+        DECL:
+            names_in(p, &m, n.a, x)
+            if p.n[n.a].k != NAME:
+                values_in(p, &m, n.a, f)
+            elif p.n[n.a].a >= 0 and m.s[m.y[p.n[n.a].a].scope].fun != f:
+                m.y[p.n[n.a].a].caught = true
+            count_in(p, &m, n.b, f)
+        FOR | FORIN | FOROF:
+            if n.k == FOR or p.n[n.a].k == VAR:
+                count_in(p, &m, n.a, f)
+            else:
+                target_in(p, &m, n.a, f)
+            count_in(p, &m, n.b, f)
+            if n.k == FOR:
+                count_in(p, &m, n.c, f)
+            else:
+                if p.n[n.a].k == VAR:
+                    y = p.n[p.ls[p.n[n.a].l][0]].a
+                    if p.n[y].k == NAME and p.n[y].a >= 0:           # (it gets values without one written)
+                        m.y[p.n[y].a].writes += 1
+            count_in(p, &m, n.d, f)
+        WHILE | DO | WITH:
+            count_in(p, &m, n.a, f)
+            count_in(p, &m, n.d, f)
+        TRY:
+            count_in(p, &m, n.a, f)
+            if n.c >= 0:
+                names_in(p, &m, n.b, -1)
+                values_in(p, &m, n.b, f)
+                count_in(p, &m, n.c, f)
+            count_in(p, &m, n.d, f)
+        EXPORT:
+            if n.t < 0:
+                for y in p.ls[n.l]:
+                    count_in(p, &m, p.n[y].a, f)
+        _:
+            pass
