@@ -584,6 +584,7 @@ struct Watching:
     ev: events.Events
     roots: [str]                 # the app's directory, and those of the packages linked from elsewhere
     dirs: {str: bool}            # every directory with a file of the app
+    outside: bool                # some are in none of the roots
     version: int                 # of the graph these are for
     set_at: float
     page_at: float
@@ -591,11 +592,13 @@ struct Watching:
     saved_at: int                # when the plugins last had something to do
     looked_at: int
     again: bool                  # this look is the second one for a save
+    told: bool                   # the last change was one that an event told of: they do come here
+    waiting: bool                # there was an event, or more to look at after one: be quick
     owed: bool                   # only what the system named was looked at: look at the rest too
 
 fn watching(s: Site) Watching:
     root = s.cfg.root
-    w = Watching(events.open([root]), [root], {root: true}, 0, fs.stat(s.set.file).modified, fs.stat(root + "/index.html").modified, 50, time.mono_ns(), 0, false, false)
+    w = Watching(events.open([root]), [root], {root: true}, false, 0, fs.stat(s.set.file).modified, fs.stat(root + "/index.html").modified, 50, time.mono_ns(), 0, false, false, true, false)
     events.add(&w.ev, root)
     return w
 
@@ -640,6 +643,7 @@ fn listen(w: mut Watching, l: Live) bool:
                 see_dir(&w, tsconfig.dir_of(x), &fresh)
     roots = w.roots
     for d in fresh:
+        w.outside = w.outside or too_high(d)
         if not below_any(roots, d) and not too_high(d):      # (what's in none is looked at every SLOW_LOOK)
             top = package_of(d)
             roots = roots.filter(fn(r) not r.starts_with(top + "/"))
@@ -681,6 +685,7 @@ fn waited(e0: events.Events, ms: int) (bool, events.Events):
 
 const QUIET = 60000000000        # ns without a save after which the plugins' engine gives its memory back
 const REST = 30                  # ms after a save that was heard of by name, for what else there may be
+const RARE_LOOK = 5000           # ms: ... where events have told of changes, just in case
 const SLOW_LOOK = 1000           # ms: for files the system says nothing about (linked from elsewhere)
 
 # Looks at the app's own files when the system says something below their directories changed, or by
@@ -692,7 +697,9 @@ fn watch(s: Site, state: shared[Live], clients: shared[Clients], w: mut Watching
             if w.ev.on:
                 if idle:
                     time.sleep(min(w.every, 100))      # (something else is busy there: a build, git)
-                idle = heard(&w.ev, REST if w.owed else SLOW_LOOK)
+                w.waiting = w.owed
+                idle = heard(&w.ev, REST if w.owed else RARE_LOOK if w.told and not w.outside else SLOW_LOOK)
+                w.waiting = w.waiting or idle
             else:
                 time.sleep(w.every)
         none: [int] = []
@@ -709,7 +716,7 @@ fn look_between(w: mut Watching, s: Site, state: shared[Live], clients: shared[C
     return due and look(&w, s, state, clients, &later, true)
 
 # The app's files that aren't as they were when read: of those named, or (none are) of all.
-fn moved_of(g: Graph, named: [str]) [int]:
+fn moved_of(g: Graph, named: [str], quick: bool) [int]:
     these: {str: bool} = {}
     for f in named:
         these[f] = true
@@ -725,8 +732,12 @@ fn moved_of(g: Graph, named: [str]) [int]:
                 continue
         ids.push(id)
     moved = [false] * len(ids)
-    parallel for k in 0..len(ids):
-        moved[k] = has_moved(g.mods[ids[k]])
+    if quick and len(ids) > 64:
+        parallel for k in 0..len(ids):
+            moved[k] = has_moved(g.mods[ids[k]])
+    else:                                        # (all cores together take several times the CPU time)
+        for k in 0..len(ids):
+            moved[k] = has_moved(g.mods[ids[k]])
     out: [int] = []
     for k in 0..len(ids):
         if moved[k]:
@@ -767,10 +778,10 @@ fn read_both(g0: Graph, cfg: Config, changed: [int], later0: [int], starting: bo
 fn look(w: mut Watching, s: Site, state: shared[Live], clients: shared[Clients], later: mut [int], starting: bool) bool:
     t0 = time.mono_ns()
     l = state.get()
-    changed = moved_of(l.g, w.ev.told) if len(w.ev.told) > 0 else []
+    changed = moved_of(l.g, w.ev.told, true) if len(w.ev.told) > 0 else []
     w.owed = len(changed) > 0
     if not w.owed:
-        changed = moved_of(l.g, [])
+        changed = moved_of(l.g, [], w.waiting or starting)
     at = fs.stat(s.cfg.root + "/index.html").modified
     w.looked_at = time.mono_ns()
     w.every = max(50, (time.mono_ns() - t0) / 1000000 * 50)
@@ -791,6 +802,7 @@ fn look(w: mut Watching, s: Site, state: shared[Live], clients: shared[Clients],
             s.cfg.plugins.host.update(fn(h) engine.rest(&h))
             w.saved_at = 0
         return false
+    w.told = w.waiting
     for id in changed:                       # An editor may still be writing: it empties the file first.
         events.saved(&w.ev, disk_path(l.g.mods[id].path))
         for i in 0..20:
