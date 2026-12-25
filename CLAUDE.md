@@ -31,8 +31,10 @@ The minifier is `min/`: parse.tn (a tree), names.tn (scopes, short names), squee
 
 Checked: 5,995 package files parse after it; Test262's language tests give the same results but for functions' names and
 reading a `let` before its declaration; react-hook-form's 2,388 tests pass with all 10,625 files of its dependencies
-minified (names kept); a minified TypeScript compiles the same. After gzip it equals SWC (react-dom 52.3 kB to 52.5,
-typescript.js 971 to 974), in less than half the time.
+minified (names kept); a minified TypeScript compiles the same. Over 1,077 package files it takes 1.1 s of CPU to SWC's
+3.8, and the output is still slightly larger: +0.78%, after gzip +0.31% (+0.58% before functions stayed where they're
+written). On single files it goes either way: typescript.js 962 kB to 974 after gzip, react-dom 52.6 to 52.5. Judge a rule
+by all the files together, never by those two.
 
 Tools in `harness/min/` (copy `mincheck.tn` to the root and `tern build mincheck.tn -o harness/min/mc`; remove the copy):
 `many.cjs` (does everything still parse), `t262.cjs`, `maps.cjs`, `cmp.cjs` (size and time against SWC, esbuild, terser),
@@ -47,8 +49,9 @@ A rule that changes what a global means (`Infinity`, `undefined`, `Error`) must 
 
 Next, in this order:
 
-1. Shorter output before gzip (typescript.js +0.7% to SWC, react-dom +0.4%): `var`s that are assigned once and never
-   change. After gzip we're ahead of SWC (964 kB to 974). A function used once is only moved to where it's used if that
+1. The rest of the gap to SWC. Our names compress as well as SWC's (tried by swapping them), so it's rewriting: `use strict`
+   inside a strict function and other directives without meaning, `var`s that are assigned once and never change. Tried
+   without gain: constants on the left of `===`. A function used once is only moved to where it's used if that
    doesn't make it more often (not into a loop or another function), which SWC does.
 2. UMD, `parse`/`print`. SWC's compiled plugins can't run: say so.
 3. `ternts serve`: `export default memo(() => ...)` whose hooks change keeps its state (React then complains); through
