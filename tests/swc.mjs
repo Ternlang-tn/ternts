@@ -129,6 +129,31 @@ export async function runSwc() {
     return is([e.originalLine, e.originalColumn, JSON.parse(r.map).sources], [2, 9, ['a.ts']]);
   });
   for (const [what, jsc, more] of [['es5', { target: 'es5' }], ['plugins', { experimental: { plugins: [['x', {}]] } }], ['env.mode', { target: undefined }, { env: { targets: { chrome: '100' }, mode: 'usage' } }], ['needs ES5', { target: undefined }, { env: { targets: { ie: '11' } } }], ['is not known', { target: undefined }, { env: { targets: { rhino: '1' } } }], ['together', {}, { env: { targets: { node: '18' } } }], ['systemjs', {}, { module: { type: 'systemjs' } }]]) await test('refuses ' + what, () => refuses(what, () => go('1', jsc, more)));
-  await test('refuses the rest', async () => { const said = []; for (const k of ['parse', 'bundle', 'print']) await swc[k]('a').catch((e) => said.push(e.message.includes('not supported'))); return is(said, [true, true, true]) || refuses('not supported', () => swc.parseSync('a')); });
+  await test('imports of a JavaScript file stay', () => is(["a.js", "a.ts"].map((filename) => /from "y"/.test(swc.transformSync('import {x} from "y"; let a = 1', { filename, swcrc: false }).code)), [true, false]));
+  // ---- the syntax tree, against SWC's own
+  const real = createRequire(import.meta.url)('../harness/node_modules/@swc/core'), plain = (t) => JSON.stringify(t, (k, v) => k === 'ctxt' || k === 'bodyCtxt' ? 0 : v);
+  const CODE = [
+    ['typescript', `import a, { type b, c as d } from 'x' with { type: 'json' };\nexport abstract class A<T extends object = {}> extends B<T> implements C, D.E { @dec() private readonly x?: number = 1; static { y } constructor(public z: string) { super() } get [k](): T { return this.#p } #p; [i: string]: any; }\nenum E { A = 1, 'b' }\nnamespace N.M { export const x = <T,>(y: T): y is T & {} => y! as any }\ntype F = { readonly [K in keyof T as \`a\${K}\`]-?: T[K] extends infer U ? [a: U, b?: 1, ...c: U[]] : never };\ninterface I<in out T> { (a: 1): b; new (): c; m?(): void }\ndeclare global { let g: typeof import('y').z<1> }\nexport = q;`],
+    ['ecmascript', `#!/usr/bin/env node\n'use strict';\nlabel: for (const [a, , { b = 1, ...c }] of d) if (a) continue label; else break;\nfor await (x of y);\nconst é = "é\\u{1F600}'", re = /[/]\\/a/gi, n = 0xff + 1_000 + 1e21 + 10n - -a, t = tag\`a\${b}c\`;\na?.b?.[c]?.(d).e; (a?.b).c; new (f())(); new a.b; (function () {})(); ({}).x; x = async (a, ...b) => ({ ...a, get b() { return 1 }, async *[c]() { yield* d } });\nswitch (a) { case 1: { b } default: c }\ntry { a } catch { b } finally { c }\ndo x++; while (y)\nif (a) { if (b) c } else d;\n<A.b c="d&amp;" {...e}>&nbsp;{f}{}<></></A.b>;`],
+  ];
+  for (const [syntax, src] of CODE) {
+    const o = { syntax, jsx: true, decorators: true };
+    await test('parse: ' + syntax, () => is(plain(swc.parseSync(src, o)), plain(real.parseSync(src, o))));
+    await test('print: ' + syntax, () => is(swc.printSync(swc.parseSync(src, o)).code.replace('<T,>(', '<T>('), real.printSync(real.parseSync(src, o), {}).code));
+    await test('print, short: ' + syntax, () => { const bare = (t) => plain(t).replace(/"(start|end)":\d+|"raw":("(\\.|[^"\\])*"|null)/g, '').replace(/"arguments":null/g, '"arguments":[]'), t = swc.parseSync(src, o); return is(bare(swc.parseSync(swc.printSync(t, { minify: true }).code, o)), bare(t)); });
+  }
+  await test('print: parentheses where a changed tree needs them', () => {
+    const e = (s) => swc.parseSync(s).body[0].expression, out = (expression) => swc.printSync({ type: 'Script', span: {}, body: [{ type: 'ExpressionStatement', span: {}, expression }], interpreter: null }).code.trim();
+    const times = e('a * b'), arrow = e('a => b'), chain = e('a.b'), call = e('f()'), made = e('new C()');
+    return is([out({ ...times, left: e('c + d') }), out({ ...times, right: e('c, d') }), out({ ...arrow, body: e('({})').expression }), out({ ...chain, object: e('x?.y') }), out({ ...chain, object: e('5') }), out({ ...call, callee: arrow }), out({ ...made, callee: call }), out({ ...e('a ?? b'), left: e('c || d') }), out({ ...e('a ** b'), left: e('-c') })],
+      ['(c + d) * b;', 'a * (c, d);', '(a)=>({});', '(x?.y).b;', '5..b;', '((a)=>b)();', 'new (f())();', '(c || d) ?? b;', '(-c) ** b;']);
+  });
+  await test('a tree in place of the source, `plugin`, and their source maps', () => {
+    const src = 'const gone = 1;\nexport function f(first: A) {\n  return first.there;\n}', o = { filename: 'a.ts', swcrc: false, sourceMaps: true, jsc: { target: 'es2022', parser: { syntax: 'typescript' } } };
+    const a = swc.transformSync(src, { ...o, plugin: swc.plugins([(m) => ({ ...m, body: m.body.slice(1) }), (m) => m]) }), b = swc.transformSync(swc.parseSync(src, o.jsc.parser), o), p = swc.printSync(swc.parseSync(src, o.jsc.parser), { sourceMaps: true });
+    const at = (r) => { const l = r.code.split('\n').findIndex((x) => x.includes('first.there')), m = JSON.parse(r.map), e = new SourceMap(m).findEntry(l, r.code.split('\n')[l].indexOf('first.')); return [e.originalLine, e.originalColumn, m.sourcesContent[0] === src]; };
+    return is([at(a), at(b), at(p), /gone/.test(a.code), /gone/.test(b.code), /: A/.test(b.code)], [[2, 9, true], [2, 9, true], [2, 9, true], false, true, false]);
+  });
+  await test('refuses the rest', async () => { const said = []; for (const k of ['bundle', 'experimental_analyze']) await swc[k]('a').catch((e) => said.push(e.message.includes('not supported'))); return is(said, [true, true]); });
   return res;
 }

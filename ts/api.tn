@@ -44,6 +44,9 @@ fn opts() Opts:
     return Opts(false, false, false, false, false, JSX_AUTO, "react", "React.createElement", "React.Fragment", "", true, true, false, false, false, false, false, 0, false, false, false, false, [], false, false, false, 0, false, false)
 
 # The year ternts lowers to: ESNext (9999) when no target is given; ES2015 at the lowest.
+fn is_js(name: str) bool:
+    return name.ends_with(".js") or name.ends_with(".jsx") or name.ends_with(".mjs") or name.ends_with(".cjs")
+
 fn target_of_opts(o: Opts) int:
     if o.target <= 0:
         return 9999
@@ -146,7 +149,7 @@ fn transpile_src(source: str, o: Opts, pr: Project, file: str) Output:
         p.esdec_helpers = o.esdec_helpers
         p.esdec_pass = o.esdec_pass
         p.keep_pprops = o.keep_pprops
-        p.verbatim = o.verbatim
+        p.verbatim = o.verbatim or is_js(o.file_name)     # (a JavaScript file's imports all stay)
         p.import_meta_cjs = o.import_meta_cjs
         p.jest_hoist = o.jest_hoist
         p.wrap = o.wrap

@@ -53,13 +53,18 @@ Next, in this order:
 
 1. Shorter output before gzip (react-dom +0.5% to SWC, typescript.js +1.4%): functions called once written where they
    are called, `var`s that are assigned once and never change. After gzip we're already level or ahead.
-2. `parse`/`print`, `module.type: systemjs`. SWC's compiled plugins can't run: say so.
+2. `module.type: systemjs`. SWC's compiled plugins can't run: say so.
 3. `ternts serve`: `export default memo(() => ...)` whose hooks change keeps its state (React then complains); through
    `js/swc.cjs` it's right (`ts/refresh.tn`), serve/graph.tn needs the same for exports without a name.
 
 Comments that tools read stay (`kept_comment`, ts/core.tn), only where those tools look: `/*#__PURE__*/` before a call, webpack's
 and Vite's in `import(...)`, `istanbul`/`c8`/`v8 ignore` before statements, licences between statements. Every other place is
 unsafe: much of `ts/` looks at the text of parameters and keys.
+
+`parse` and `print` are JavaScript (`js/ast.cjs`, `js/print.cjs`): SWC's tree and SWC's layout. Compared with SWC 1.16.12 over
+12,000 files (Nest, fixtures, packages, half of Test262): 2 trees differ (SWC reads an escaped `get` wrongly), 99% print
+the same text; the short form reads back as the same tree. A tree given to `transform`, or changed by the `plugin` option, is printed and then
+transformed; source maps go through both steps. A JavaScript file's imports all stay, used or not (as tsc and SWC).
 
 UMD and AMD (`ts/wrap.tn`): CommonJS output inside a function that gets the imports. Run against SWC's as Node, AMD and page
 modules: the same. `module.globals` works as SWC documents it (SWC 1.16.12 itself ignores it).

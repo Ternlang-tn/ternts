@@ -1,5 +1,5 @@
 // The API of @swc/core, done by ternts: for tools that load SWC (Jest, NestJS's builder, unplugin-swc, swc-loader, ts-node ...).
-// Reads .swcrc files and options as SWC does. What ternts can't do (SWC plugins, ES5, the syntax tree) throws an
+// Reads .swcrc files and options as SWC does. What ternts can't do (SWC's compiled plugins, ES5) throws an
 // error that says so; nothing is left out in silence.
 'use strict';
 const fs = require('node:fs');
@@ -117,9 +117,15 @@ function amdName(src) {
   return [...top.matchAll(/^\s*\/\/\/\s*<amd-module\s+name\s*=\s*(["'])(.*?)\1/gm)].map((m) => m[2]).pop() || '';
 }
 
+// What the file is read as: SWC goes by its name when `jsc.parser` doesn't say.
+function parserOf(c, file) {
+  const parser = (c.jsc && c.jsc.parser) || {}, types = parser.syntax ? parser.syntax === 'typescript' : /\.[cm]?tsx?$/.test(file);
+  return { types, jsx: !!(types ? parser.tsx : parser.jsx) || /\.[jt]sx$/.test(file), decorators: !!parser.decorators };
+}
+
 // ---- SWC's options as ternts takes them: a tsconfig's
 function translated(c, file, src) {
-  const jsc = c.jsc || {}, t = jsc.transform || {}, react = t.react || {}, mod = c.module || {}, parser = jsc.parser || {};
+  const jsc = c.jsc || {}, t = jsc.transform || {}, react = t.react || {}, mod = c.module || {};
   const names = (x) => Object.keys(x || {}).length > 0;
   if (c.env && jsc.target) cannot('`env` and `jsc.target` cannot be used together');
   if (jsc.experimental && (jsc.experimental.plugins || []).length) cannot('SWC plugins (`jsc.experimental.plugins`) are not supported');
@@ -146,7 +152,7 @@ function translated(c, file, src) {
     jsxImportSource: react.importSource || 'react',
     jsxFactory: react.pragma || 'React.createElement', jsxFragmentFactory: react.pragmaFrag || 'React.Fragment',
   };
-  const types = parser.syntax === 'typescript', jsx = (types ? parser.tsx : parser.jsx) || /\.[jt]sx$/.test(file);
+  const { types, jsx } = parserOf(c, file);
   const wrap = script ? undefined : type === 'umd' ? { kind: 1, name: path.parse(file).name, globals: mod.globals || {} } : type === 'amd' ? { kind: 2, id: mod.moduleId || amdName(src) } : undefined;
   return { compilerOptions, esm, wrap, keepDynamic: type === 'umd' || !!mod.ignoreDynamic, importMetaCjs: (type === 'commonjs' || type === 'amd') && !mod.preserveImportMeta, jestHoist: !!(t.hidden && t.hidden.jest), ext: types ? (jsx ? '.tsx' : '.ts') : jsx ? '.jsx' : '.js', sourceMaps: c.sourceMaps, refresh, defs: globals(t.optimizer && t.optimizer.globals) };
 }
@@ -298,24 +304,69 @@ function renames(src, file, c) {
   return out;
 }
 
+// ---- the syntax tree
+// What a tree was read from, for its source map: held as SWC holds it, out of sight of JSON.
+const ORIGIN = Symbol('ternts.programSource');
+const text = (src, what) => typeof src === 'string' ? src : Buffer.isBuffer(src) ? src.toString() : cannot(`\`${what}\` takes the source as a string`);
+function parseSync(source, options) {
+  const src = text(source, 'parse').replace(/^\ufeff/, ''), o = { syntax: 'ecmascript', ...options }, kind = o.isModule ?? true;
+  if (o.syntax !== 'ecmascript' && o.syntax !== 'typescript') cannot(`\`syntax\` must be 'ecmascript' or 'typescript', not ${JSON.stringify(o.syntax)}`);
+  if (![true, false, 'unknown', 'commonjs'].includes(kind)) cannot("`isModule` must be a boolean, 'unknown' or 'commonjs'");
+  return Object.defineProperty(require('./ast.cjs').parse(src, o, kind), ORIGIN, { value: { src } });
+}
+const parse = async (src, options) => parseSync(src, options);
+const parseFileSync = (file, options) => parseSync(fs.readFileSync(file, 'utf8'), options);
+const parseFile = async (file, options) => parseSync(await fs.promises.readFile(file, 'utf8'), options);
+
+const inlined = (code, json) => `${code}\n//# sourceMappingURL=data:application/json;base64,${Buffer.from(json).toString('base64')}`;
+function printSync(program, options) {
+  const o = options || {}, origin = program && program[ORIGIN], short = !!o.minify;
+  for (const k of Object.keys(o)) if (!PRINTING.includes(k)) cannot(`\`${k}\` is not an option of \`print\``);
+  if (o.sourceMaps && !origin) cannot('`print` can make a source map only of a tree that `parse` gave');
+  const r = require('./print.cjs').print(program, o.sourceMaps ? origin.src : undefined, short);
+  if (!o.sourceMaps) return { code: r.code, diagnostics: [] };
+  const json = JSON.stringify({ version: 3, sources: [o.filename || ''], ...(o.inlineSourcesContent === false ? {} : { sourcesContent: [origin.src] }), names: [], mappings: r.mappings });
+  return o.sourceMaps === 'inline' ? { code: inlined(r.code, json), diagnostics: [] } : { code: r.code, map: json, diagnostics: [] };
+}
+const PRINTING = ['cwd', 'filename', 'sourceFileName', 'sourceRoot', 'sourceMaps', 'inlineSourcesContent', 'outputPath', 'minify', 'jsc', 'module', 'env', 'isModule', 'swcrc', 'configFile', 'root', 'rootMode', 'envName', 'script', '$schema'];
+const print = async (program, options) => printSync(program, options);
+
 // ---- the API
-function transformSync(src, options = {}) {
-  if (typeof src !== 'string') { if (Buffer.isBuffer(src)) src = src.toString(); else cannot('transforming a syntax tree is not supported; pass the source'); }
+function transformSync(input, options = {}) {
+  const { plugin } = options || {};
+  if (plugin) {
+    const { plugin: _, ...rest } = options, file = path.resolve(options.cwd || process.cwd(), options.filename || 'input.js'), c = configured(rest, file);
+    if (c === null) throw new Error(`cannot process file because it's ignored by .swcrc: ${file}`);
+    const { types, jsx, decorators } = parserOf(c, file), own = isObject(input) && !Buffer.isBuffer(input);
+    const tree = own ? input : parseSync(input, { syntax: types ? 'typescript' : 'ecmascript', tsx: jsx, jsx, decorators, isModule: c.isModule }), made = plugin(tree);
+    if (!isObject(made)) cannot('a `plugin` must return the program');
+    if (!made[ORIGIN] && tree[ORIGIN]) Object.defineProperty(made, ORIGIN, { value: tree[ORIGIN] });
+    return transformSync(made, rest);
+  }
+  let src = input, origin = null, steps = null;
+  if (typeof src !== 'string') {
+    if (Buffer.isBuffer(src)) src = src.toString();
+    else if (isObject(src)) {
+      origin = src[ORIGIN];
+      ({ code: src, mappings: steps } = require('./print.cjs').print(src, origin && origin.src));
+    } else cannot('`transform` takes the source or its syntax tree');
+  }
   const file = path.resolve(options.cwd || process.cwd(), options.filename || 'input.js');
   const c = configured(options, file);
   if (c === null) throw new Error(`cannot process file because it's ignored by .swcrc: ${file}`);
-  const o = translated(c, file, src), name = path.basename(file), as = name.replace(/\.[cm]?[jt]sx?$/, '') + o.ext;     // (what the parser is told, not the file's name)
+  if (isObject(input) && !origin && c.sourceMaps) cannot('there can be a source map only of a tree that `parse` gave');
+  const o = translated(c, file, origin ? origin.src : src), name = path.basename(file), as = name.replace(/\.[cm]?[jt]sx?$/, '') + o.ext;     // (what the parser is told, not the file's name)
   let r;
   try { r = transpiler({ compilerOptions: o.compilerOptions, jestHoist: o.jestHoist, importMetaCjs: o.importMetaCjs, wrap: o.wrap, keepDynamic: o.keepDynamic, defs: o.defs, refresh: o.refresh, minify: askedOf(c, src) }).transform(src, as, { esm: o.esm, sourceMap: !!o.sourceMaps, rename: renames(src, file, c) }); }
   catch (e) { throw e instanceof SyntaxError && e.message.startsWith(as + ':') ? Object.assign(new SyntaxError((options.filename || name) + e.message.slice(as.length)), { code: 'GenericFailure' }) : e; }
   if (!o.sourceMaps) return { code: r.code };
-  const map = { ...r.map, sources: [c.sourceFileName || (options.filename ? options.filename : '<anon>')] };
+  const map = { ...r.map, ...(steps === null ? {} : { mappings: require('./print.cjs').through(r.map.mappings, steps) }), sources: [c.sourceFileName || (options.filename ? options.filename : '<anon>')] };
   delete map.file;
   if (c.sourceRoot) map.sourceRoot = c.sourceRoot;
-  if (c.inlineSourcesContent !== false) map.sourcesContent = [src]; else delete map.sourcesContent;
+  if (c.inlineSourcesContent !== false) map.sourcesContent = [origin ? origin.src : src]; else delete map.sourcesContent;
   const json = JSON.stringify(map);
   if (o.sourceMaps !== 'inline') return { code: r.code, map: json };
-  return { code: `${r.code}\n//# sourceMappingURL=data:application/json;base64,${Buffer.from(json).toString('base64')}` };
+  return { code: inlined(r.code, json) };
 }
 const transform = async (src, options) => transformSync(src, options);
 const from = (file, options = {}) => ({ ...options, filename: options.filename || file });
@@ -323,10 +374,10 @@ const transformFileSync = (file, options) => transformSync(fs.readFileSync(file,
 const transformFile = async (file, options) => transformSync(await fs.promises.readFile(file, 'utf8'), from(file, options));
 
 const absent = {};
-for (const [what, list] of [['the syntax tree (parse, print)', ['parse', 'parseSync', 'parseFile', 'parseFileSync', 'print', 'printSync']], ['bundling', ['bundle']], ['analyzing', ['experimental_analyze']]]) {
+for (const [what, list] of [['bundling', ['bundle']], ['analyzing', ['experimental_analyze']]]) {
   for (const k of list) absent[k] = k.endsWith('Sync') ? () => cannot(`${what} is not supported`) : async () => cannot(`${what} is not supported`);
 }
-const api = { minify, minifySync, transform, transformSync, transformFile, transformFileSync, ...absent };
+const api = { minify, minifySync, transform, transformSync, transformFile, transformFileSync, parse, parseSync, parseFile, parseFileSync, print, printSync, ...absent };
 class Compiler {}
 Object.assign(Compiler.prototype, api);
 
@@ -335,12 +386,12 @@ exports.transform = transform;
 exports.transformSync = transformSync;
 exports.transformFile = transformFile;
 exports.transformFileSync = transformFileSync;
-exports.parse = absent.parse;
-exports.parseSync = absent.parseSync;
-exports.parseFile = absent.parseFile;
-exports.parseFileSync = absent.parseFileSync;
-exports.print = absent.print;
-exports.printSync = absent.printSync;
+exports.parse = parse;
+exports.parseSync = parseSync;
+exports.parseFile = parseFile;
+exports.parseFileSync = parseFileSync;
+exports.print = print;
+exports.printSync = printSync;
 exports.minify = minify;
 exports.minifySync = minifySync;
 exports.bundle = absent.bundle;
@@ -348,7 +399,7 @@ exports.experimental_analyze = absent.experimental_analyze;
 exports.Compiler = Compiler;
 exports.DEFAULT_EXTENSIONS = DEFAULT_EXTENSIONS;
 exports.version = '1.15.32';     // the version of @swc/core this follows
-exports.plugins = () => cannot('plugins are not supported');
+exports.plugins = (list) => (program) => list.reduce((m, one) => one(m), program);
 exports.getBinaryMetadata = () => ({ target: undefined });
 exports.experimental_newMangleNameCache = () => cannot('name caches are not supported');
 exports.__experimental_registerGlobalTraceConfig = () => {};
