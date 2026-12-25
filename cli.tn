@@ -2,6 +2,7 @@
 # `ternts build`. Shared by main.tn (native) and wasi.tn (WebAssembly).
 import fs
 import json
+import min
 import nest
 import swagger
 import os
@@ -33,6 +34,7 @@ fn parse(args: [str]) Args:
     target = 0
     target_next = false
     config_next = false
+    minify = false
     rest: [str] = []
     for k in 1..len(args):
         if project_next:
@@ -82,6 +84,8 @@ fn parse(args: [str]) Args:
             os.setenv("TERNTS_IMPORT_META_CJS", "1")
         elif args[k] == "--jest-hoist":
             os.setenv("TERNTS_JEST_HOIST", "1")
+        elif args[k] == "--minify":
+            minify = true
         elif args[k] == "--sourcemap":
             os.setenv("TERNTS_SOURCEMAP", "1")
         elif args[k].starts_with("@"):
@@ -92,6 +96,7 @@ fn parse(args: [str]) Args:
             rest.push(args[k])
     o = mk_opts(use_define, esm, interop, strict, jsx, jsx_source, jsx_factory, jsx_frag)
     o.target = target
+    o.minify = minify
     return Args(args, o, jsx_given, project, rest)
 
 # Whether the command needs tasks or processes: dev, build --watch, --serve.
@@ -218,7 +223,11 @@ fn run(a: Args):
     if len(rest) < 1:
         os.eprint("usage: ternts IN.ts [OUT.js] | --outdir DIR FILE... | --bench N FILE...")
         os.exit(1)
-    o = ts.transpile_with(read_or_exit(rest[0]), for_file(a.o, rest[0]), ts.empty_project(), "")
+    fo = for_file(a.o, rest[0])
+    o = ts.transpile_with(read_or_exit(rest[0]), fo, ts.empty_project(), "")
+    if fo.minify and o.err == "":
+        q = min.minify(o.head + o.code, shorter(fo, o.head), false, "")
+        o = ts.Output("", q.code, q.err)
     if o.err != "":
         os.eprint(rest[0] + ":" + o.err)
         os.exit(1)
@@ -471,14 +480,33 @@ fn compile(j: Job, opt: ts.Opts, pr: ts.Project, maps: bool, nst: nest.Nest) Mad
     if maps:
         link = "\n//# sourceMappingURL=" + base_name(out) + ".map"
     code = r.head + r.code
+    q = min.Min("", "", "")
+    if fo.minify:
+        if len(text) != len(src):
+            plain = swagger.blanked(plain)
+        q = min.minify(code, shorter(fo, r.head), maps, ts.mappings_from(src, r.head + plain, len(r.head)) if maps else "")
+        if q.err != "":
+            none.err = file + ": in its JavaScript, " + q.err
+            return none
+        code = q.code
     if j.only_new and fs.read(out) == code + link:
         return none
     m = ""
-    if maps:
+    if maps and fo.minify:
+        m = ts.map_json(q.map, base_name(out), rel_path(dir_of(out), file))
+    elif maps:
         if len(text) != len(src):
             plain = swagger.blanked(plain)
         m = ts.source_map_from(src, r.head + plain, len(r.head), base_name(out), rel_path(dir_of(out), file))
     return Made(true, code, link, m, "")
+
+# How --minify is done. Classes keep their names where there are decorators: frameworks look at them.
+fn shorter(o: ts.Opts, head: str) min.Ask:
+    a = min.ask()
+    a.module = o.esm
+    a.whole = head.contains("__esModule")
+    a.keep_classes = o.metadata and head.contains("__decorate")
+    return a
 
 fn find_byte(s: str, at: int, b: int) int:
     for k in at..len(s):

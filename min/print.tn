@@ -846,7 +846,8 @@ fn show_statement(p: P, o: mut Out, x: int) bool:
 fn show_source(p: P, o: mut Out, n: Node):
     show(p, &o, n.t, L_MEMBER)
     if n.d >= 0:
-        put(&o, p.names[n.d])
+        put(&o, p.names[p.n[n.d].t])
+        show(p, &o, n.d, L_MEMBER)
 
 fn show_specs(p: P, o: mut Out, l: int, out_: bool):         # a: this module's name, b: the other's
     put(&o, "{")

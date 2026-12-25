@@ -20,6 +20,7 @@ struct Scope:
     from_: {int: bool}                           # symbols of scopes around it that are used in here
     catch_: bool                                 # it is for the parameter of a catch
     args: bool                                   # a function that has `arguments`
+    argued: bool                                 # and looks at them
     close: bool                                  # it can't have names that the scope around it declares
 
 struct Sym:
@@ -28,6 +29,7 @@ struct Sym:
     keep: bool                                   # its name, and it itself: something else may look for it
     stay: bool                                   # its name only
     def: int                                     # the DECL, FUNC or CLASS that makes it (one only), -1
+    caught: bool                                 # used in another function than its own
     short: int                                   # its new name: which of nth_name's
 
 struct Names:
@@ -37,13 +39,15 @@ struct Names:
     strict: bool
     whole: bool                                  # the file's own top level may be changed too
     sloppy: {int: bool}                          # names of functions in blocks of sloppy code: left alone
+    finally_: int                                # how many `finally`s are around, in this function
+    tries: int                                   # and `try`s
     waits: bool                                  # in an async generator, where `return undefined` takes longer than `return`
     more: bool                                   # squeeze.tn changed something that may allow more
     ask: Ask
 
 fn new_scope(m: mut Names, up: int, is_fun: bool) int:
     id = len(m.s)
-    m.s.push(Scope(up, id if is_fun else m.s[up].fun, {}, [], false, {}, false, false, false))
+    m.s.push(Scope(up, id if is_fun else m.s[up].fun, {}, [], false, {}, false, false, false, false))
     return id
 
 fn declare(p: mut P, m: mut Names, x: int, scope: int, kind: int, def: int) int:
@@ -55,7 +59,7 @@ fn declare(p: mut P, m: mut Names, x: int, scope: int, kind: int, def: int) int:
             m.s[scope].at[t] = y
     if y < 0:
         y = len(m.y)
-        m.y.push(Sym(t, scope, kind, 0, 0, 0, false, false, def, -1))
+        m.y.push(Sym(t, scope, kind, 0, 0, 0, false, false, def, false, -1))
         m.s[scope].at[t] = y
         m.s[scope].own.push(y)
     m.y[y].decls += 1
@@ -162,6 +166,7 @@ fn look(p: mut P, m: mut Names, x: int, scope: int, writes: bool):
                 m.y[y].writes += 1
             return
         if m.s[s].args and t == W_ARGUMENTS:
+            m.s[s].argued = true
             break
         s = m.s[s].up
     p.n[x].a = -1
@@ -170,6 +175,8 @@ fn look(p: mut P, m: mut Names, x: int, scope: int, writes: bool):
 fn used_from(m: mut Names, y: int, scope: int):  # a symbol is used in a scope
     s = scope
     d = m.y[y].scope
+    if m.s[scope].fun != m.s[d].fun:
+        m.y[y].caught = true
     while s >= 0 and s != d and not (y in m.s[s].from_):
         m.s[s].from_[y] = true
         s = m.s[s].up
@@ -224,6 +231,10 @@ fn target(p: mut P, m: mut Names, x: int, scope: int):       # what is assigned 
             walk(&p, &m, n.b, scope)
         _:
             walk(&p, &m, x, scope)
+
+fn read_too(p: P, m: mut Names, x: int):         # x++ and x += 1 look at x as well
+    if p.n[x].k == NAME and p.n[x].a >= 0:
+        m.y[p.n[x].a].uses += 1
 
 fn pattern(p: mut P, m: mut Names, x: int, scope: int):      # one that declares: only its values and keys are uses
     if x < 0:
@@ -333,8 +344,11 @@ fn walk(p: mut P, m: mut Names, x: int, scope: int):
             walk_all(&p, &m, l, s)
         UPDATE:
             target(&p, &m, n.a, scope)
+            read_too(p, &m, n.a)
         ASSIGN:
             target(&p, &m, n.a, scope)
+            if n.t != X_SET:
+                read_too(p, &m, n.a)
             walk(&p, &m, n.b, scope)
         CALL | NEW:
             walk(&p, &m, n.a, scope)
@@ -421,8 +435,8 @@ fn walk(p: mut P, m: mut Names, x: int, scope: int):
             pass
 
 fn resolve(p: mut P, root: int, whole: bool, ask: Ask) Names:
-    m = Names([], [], {}, p.module or strict_body(p, p.n[root].l), whole, {}, false, false, ask)
-    m.s.push(Scope(-1, 0, {}, [], false, {}, false, false, false))
+    m = Names([], [], {}, p.module or strict_body(p, p.n[root].l), whole, {}, 0, 0, false, false, ask)
+    m.s.push(Scope(-1, 0, {}, [], false, {}, false, false, false, false))
     l = p.n[root].l
     tops = p.ls[l]
     for x in tops:

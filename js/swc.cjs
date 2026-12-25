@@ -1,10 +1,10 @@
 // The API of @swc/core, done by ternts: for tools that load SWC (Jest, NestJS's builder, unplugin-swc, swc-loader, ts-node ...).
-// Reads .swcrc files and options as SWC does. What ternts can't do (SWC plugins, minifying, ES5, the syntax tree) throws an
+// Reads .swcrc files and options as SWC does. What ternts can't do (SWC plugins, ES5, the syntax tree) throws an
 // error that says so; nothing is left out in silence.
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
-const { transpiler } = require('./wasm.cjs');
+const { transpiler, minify: shorter } = require('./wasm.cjs');
 const { stripJsonc } = require('./tsconfig.cjs');
 
 const DEFAULT_EXTENSIONS = Object.freeze(['.js', '.jsx', '.es6', '.es', '.mjs', '.ts', '.tsx', '.cts', '.mts']);
@@ -100,6 +100,62 @@ function foundYear(env, cwd) {
   return 'es' + year;
 }
 
+// ---- minifying, and names with values: SWC's options as ternts' minifier takes them (min/min.tn's Ask)
+function globals(g) {
+  if (!g) return undefined;
+  const defs = {}, text = (v) => typeof v === 'string' ? v : JSON.stringify(v);
+  for (const [k, v] of Object.entries(g.vars || {})) defs[k] = text(v).trim().startsWith('{') ? `(${text(v)})` : text(v);
+  if (Array.isArray(g.envs)) { for (const k of g.envs) if (process.env[k] !== undefined) defs['process.env.' + k] = JSON.stringify(process.env[k]); }
+  else for (const [k, v] of Object.entries(g.envs || {})) defs['process.env.' + k] = text(v);
+  const kinds = g.typeofs || {};
+  return Object.keys(defs).length + Object.keys(kinds).length ? { defs, kinds } : undefined;
+}
+
+function asked(o) {
+  const all = (x) => isObject(x) ? x : {}, m = all(o.mangle), z = all(o.compress), f = all(o.format), either = (k) => [o, m, z].some((x) => x[k]);
+  if (m.props) cannot('`mangle.props` is not supported');
+  const comments = f.comments ?? false;
+  if (comments !== false && comments !== 'some') cannot("`format.comments` can be false or 'some'");
+  const defs = {};
+  for (const [k, v] of Object.entries(z.global_defs || {})) defs[k.replace(/^@/, '')] = k[0] === '@' ? String(v) : JSON.stringify(v);
+  const listed = (l) => Object.fromEntries((Array.isArray(l) ? l : []).map((k) => [k, true]));
+  return {
+    rename: !!o.mangle, squeeze: !!o.compress, defs, whole: either('toplevel') || !!m.topLevel, reserved: listed(m.reserved), pure: listed(z.pure_funcs),
+    keep_fns: either('keep_fnames') || !!m.keepFnNames, keep_classes: either('keep_classnames') || !!m.keepClassNames, keep_unused: z.unused === false,
+    drop_console: !!z.drop_console, keep_debugger: z.drop_debugger === false, no_legal: comments === false, ascii: !!(f.asciiOnly || f.ascii_only),
+  };
+}
+
+// In a transform `minify: true` alone is about white space; jsc.minify says what else is to be done.
+function inTransform(c, o) {
+  if (!c.minify && !(o && (o.compress || o.mangle))) return undefined;
+  if (!o) return { rename: false, squeeze: false };
+  const a = asked(o);
+  if (c.jsc.keepClassNames) a.keep_classes = true;
+  return a;
+}
+
+function minifySync(src, options = {}, extras = {}) {
+  if (extras && extras.mangleNameCache) cannot('name caches are not supported');
+  const text = typeof src === 'string' || Buffer.isBuffer(src) ? String(src) : Object.values(src).join('\n');
+  const { module, sourceMap, inlineSourcesContent, format, ...o } = options, a = { ...asked({ ...o, format, compress: o.compress ?? true, mangle: o.mangle ?? true }), sourceMap: !!sourceMap };
+  const likely = module === true || (module !== false && /^[ \t]*(import|export)\b/m.test(text));      // (not said: by what's in it)
+  let r;
+  try { r = shorter(text, 'input.js', { ...a, module: likely }); }
+  catch (e) {
+    if (module === true || !likely) throw e;
+    r = shorter(text, 'input.js', { ...a, module: false });
+  }
+  const code = (format && format.preamble ? format.preamble : '') + r.code;
+  if (!sourceMap) return { code };
+  const first = format && format.preamble ? ';'.repeat(format.preamble.split('\n').length - 1) : '';
+  const map = { ...r.map, sources: ['<anon>'], sourcesContent: [text], mappings: first + r.map.mappings };
+  delete map.file;
+  if (inlineSourcesContent === false) delete map.sourcesContent;
+  return { code, map: JSON.stringify(map) };
+}
+const minify = async (src, options, extras) => minifySync(src, options, extras);
+
 // ---- SWC's options as ternts takes them: a tsconfig's
 function translated(c, file) {
   const jsc = c.jsc || {}, t = jsc.transform || {}, react = t.react || {}, mod = c.module || {}, parser = jsc.parser || {};
@@ -108,11 +164,8 @@ function translated(c, file) {
   if (jsc.experimental && (jsc.experimental.plugins || []).length) cannot('SWC plugins (`jsc.experimental.plugins`) are not supported');
   if (jsc.experimental && jsc.experimental.emitIsolatedDts) cannot('`emitIsolatedDts` is not supported');
   if (c.plugin) cannot('`plugin` is not supported');
-  if (c.minify) cannot('`minify` is not supported');
   if (react.refresh) cannot('`transform.react.refresh` is not supported; `ternts serve` has Fast Refresh of its own');
   if (names(t.constModules && t.constModules.globals)) cannot('`transform.constModules` is not supported');
-  const g = t.optimizer && t.optimizer.globals;
-  if (g && (names(g.vars) || names(g.envs) || names(g.typeofs))) cannot('`transform.optimizer.globals` is not supported');
   const target = String(jsc.target || (c.env ? yearOf(c.env, c.cwd) : 'es2015')).toLowerCase();           // (SWC's own default is ES5)
   if (!TARGETS.includes(target)) cannot(`target ${target} is not supported; the oldest is es2015`);
   const type = mod.type || 'es6';
@@ -132,7 +185,7 @@ function translated(c, file) {
     jsxFactory: react.pragma || 'React.createElement', jsxFragmentFactory: react.pragmaFrag || 'React.Fragment',
   };
   const types = parser.syntax === 'typescript', jsx = (types ? parser.tsx : parser.jsx) || /\.[jt]sx$/.test(file);
-  return { compilerOptions, esm: type !== 'commonjs', importMetaCjs: type === 'commonjs' && !mod.preserveImportMeta, jestHoist: !!(t.hidden && t.hidden.jest), ext: types ? (jsx ? '.tsx' : '.ts') : jsx ? '.jsx' : '.js', sourceMaps: c.sourceMaps };
+  return { compilerOptions, esm: type !== 'commonjs', importMetaCjs: type === 'commonjs' && !mod.preserveImportMeta, jestHoist: !!(t.hidden && t.hidden.jest), ext: types ? (jsx ? '.tsx' : '.ts') : jsx ? '.jsx' : '.js', sourceMaps: c.sourceMaps, defs: globals(t.optimizer && t.optimizer.globals), minify: inTransform(c, jsc.minify) };
 }
 
 // ---- jsc.paths and jsc.baseUrl
@@ -186,7 +239,7 @@ function transformSync(src, options = {}) {
   if (c === null) throw new Error(`cannot process file because it's ignored by .swcrc: ${file}`);
   const o = translated(c, file), name = path.basename(file), as = name.replace(/\.[cm]?[jt]sx?$/, '') + o.ext;     // (what the parser is told, not the file's name)
   let r;
-  try { r = transpiler({ compilerOptions: o.compilerOptions, jestHoist: o.jestHoist, importMetaCjs: o.importMetaCjs }).transform(src, as, { esm: o.esm, sourceMap: !!o.sourceMaps, rename: renames(src, file, c) }); }
+  try { r = transpiler({ compilerOptions: o.compilerOptions, jestHoist: o.jestHoist, importMetaCjs: o.importMetaCjs, defs: o.defs, minify: o.minify }).transform(src, as, { esm: o.esm, sourceMap: !!o.sourceMaps, rename: renames(src, file, c) }); }
   catch (e) { throw e instanceof SyntaxError && e.message.startsWith(as + ':') ? Object.assign(new SyntaxError((options.filename || name) + e.message.slice(as.length)), { code: 'GenericFailure' }) : e; }
   if (!o.sourceMaps) return { code: r.code };
   const map = { ...r.map, sources: [c.sourceFileName || (options.filename ? options.filename : '<anon>')] };
@@ -203,10 +256,10 @@ const transformFileSync = (file, options) => transformSync(fs.readFileSync(file,
 const transformFile = async (file, options) => transformSync(await fs.promises.readFile(file, 'utf8'), from(file, options));
 
 const absent = {};
-for (const [what, list] of [['the syntax tree (parse, print)', ['parse', 'parseSync', 'parseFile', 'parseFileSync', 'print', 'printSync']], ['minifying', ['minify', 'minifySync']], ['bundling', ['bundle']], ['analyzing', ['experimental_analyze']]]) {
+for (const [what, list] of [['the syntax tree (parse, print)', ['parse', 'parseSync', 'parseFile', 'parseFileSync', 'print', 'printSync']], ['bundling', ['bundle']], ['analyzing', ['experimental_analyze']]]) {
   for (const k of list) absent[k] = k.endsWith('Sync') ? () => cannot(`${what} is not supported`) : async () => cannot(`${what} is not supported`);
 }
-const api = { transform, transformSync, transformFile, transformFileSync, ...absent };
+const api = { transform, transformSync, transformFile, transformFileSync, minify, minifySync, ...absent };
 class Compiler {}
 Object.assign(Compiler.prototype, api);
 
@@ -221,8 +274,8 @@ exports.parseFile = absent.parseFile;
 exports.parseFileSync = absent.parseFileSync;
 exports.print = absent.print;
 exports.printSync = absent.printSync;
-exports.minify = absent.minify;
-exports.minifySync = absent.minifySync;
+exports.minify = minify;
+exports.minifySync = minifySync;
 exports.bundle = absent.bundle;
 exports.experimental_analyze = absent.experimental_analyze;
 exports.Compiler = Compiler;
@@ -230,5 +283,5 @@ exports.DEFAULT_EXTENSIONS = DEFAULT_EXTENSIONS;
 exports.version = '1.15.32';     // the version of @swc/core this follows
 exports.plugins = () => cannot('plugins are not supported');
 exports.getBinaryMetadata = () => ({ target: undefined });
-exports.experimental_newMangleNameCache = () => cannot('minifying is not supported');
+exports.experimental_newMangleNameCache = () => cannot('name caches are not supported');
 exports.__experimental_registerGlobalTraceConfig = () => {};

@@ -31,6 +31,7 @@ import { runKeep } from './keep.mjs';
 import { runInstall } from './install.mjs';
 import { runRun } from './runs.mjs';
 import { runSwc } from './swc.mjs';
+import { runMinify } from './minify.mjs';
 
 const args = process.argv.slice(2);
 const update = args.includes('--update');
@@ -39,7 +40,7 @@ const tsconf = args.includes('--tsconformance');
 const group = args.find((a) => a.startsWith('--group='));
 const only = group ? group.slice(8).split(',') : null;
 let suites = args.filter((a) => !a.startsWith('--'));
-if (suites.length === 0) suites = ['fixtures', 'wasm', 'project', 'cli', 'watch', 'nest', 'plugins', 'keep', 'install', 'run', 'swc'];
+if (suites.length === 0) suites = ['fixtures', 'wasm', 'project', 'cli', 'watch', 'nest', 'plugins', 'keep', 'install', 'run', 'swc', 'minify'];
 
 const t0 = Date.now();
 const bin = terntsBin();
@@ -60,7 +61,8 @@ for (const s of suites) {
   else if (s === 'install') r = await runInstall({ bin });
   else if (s === 'run') r = await runRun({ bin });
   else if (s === 'swc') r = await runSwc();
-  else { console.error(`unknown suite ${s} (fixtures, wasm, project, cli, watch, nest, plugins, keep, install, run, swc)`); process.exit(2); }
+  else if (s === 'minify') r = await runMinify(bin);
+  else { console.error(`unknown suite ${s} (fixtures, wasm, project, cli, watch, nest, plugins, keep, install, run, swc, minify)`); process.exit(2); }
   r.ms = Date.now() - t;
   results.push(r);
 }

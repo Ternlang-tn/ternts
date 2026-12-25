@@ -122,6 +122,7 @@ function transpiler(options = {}) {
   if (options.importMetaCjs) opts.$importMetaCjs = true;
   if (options.jestHoist) opts.$jestHoist = true;
   if (options.target) opts.$target = String(options.target);
+  if (options.defs) opts.$defs = options.defs;
   if (options.minify) opts.$minify = options.minify;
   const json = JSON.stringify(opts);
   if (cache.has(json)) return cache.get(json);
