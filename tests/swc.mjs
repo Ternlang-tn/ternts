@@ -1,0 +1,42 @@
+// swc.mjs: js/swc.cjs, which stands in for @swc/core: how it reads .swcrc files and options, what comes out when that runs,
+// and that what it can't do is refused. (It was compared with @swc/core 1.15.32 itself in Jest, NestJS's builder, webpack,
+// Vite, @swc-node/register, ts-node and @swc/cli.)
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+import { ROOT, tmpdir, wasmState, Results } from './lib.mjs';
+
+const FILE = path.join(ROOT, 'js/swc.cjs');
+const ts = { syntax: 'typescript', decorators: true }, cjs = { type: 'commonjs' };
+
+export async function runSwc() {
+  const res = new Results('swc'), state = wasmState('ternts.wasm');
+  if (state) { res.skip('all', `js/ternts.wasm is ${state} (--build-wasm)`); return res; }
+  const swc = createRequire(import.meta.url)(FILE);
+  const run = (code, mods = {}) => { const m = { exports: {} }; vm.runInNewContext(`(function (exports, require, module, __filename) {${code}\n})`, { Reflect: { metadata: (k, v) => () => { (run.meta ??= []).push([k, v]); } }, console })(m.exports, (k) => mods[k] ?? createRequire(FILE)(k), m, '/a/b.js'); return m.exports; };
+  const go = (src, jsc = {}, more = {}) => swc.transformSync(src, { filename: 'a.ts', swcrc: false, module: cjs, ...more, jsc: { target: 'es2022', parser: ts, ...jsc } });
+  const test = async (name, f) => { try { const bad = await f(); if (bad) res.fail(name, String(bad)); else res.pass(name); } catch (e) { res.fail(name, e.stack); } };
+  const is = (got, want) => JSON.stringify(got) === JSON.stringify(want) ? '' : `got ${JSON.stringify(got)}, not ${JSON.stringify(want)}`;
+  const refuses = (what, f) => { try { f(); } catch (e) { return e.message.includes(what) ? '' : `says ${e.message}`; } return `${what} isn't refused`; };
+
+  await test('names for import', async () => { const m = await import(pathToFileURL(FILE)); return is(['transform', 'transformSync', 'minify', 'parseSync', 'Compiler', 'version', 'DEFAULT_EXTENSIONS'].filter((k) => !(k in m)), []); });
+  await test('modules', () => is([run(go("import d, { a as b } from 'x'; export const n = d + b; export default 1; export enum E { A = 'q' }").code, { x: { a: 2, default: 3, __esModule: true } }), go("import type { T } from 'x'; export const a: T = 1", {}, { module: { type: 'es6' } }).code.includes('export const a = 1')], [{ n: 5, E: { A: 'q' }, default: 1 }, true]));
+  await test('interop', () => is([run(go("import d from 'x'; export const n = d").code, { x: 7 }).n, run(go("import d from 'x'; export const n = d", {}, { module: { type: 'commonjs', noInterop: true } }).code, { x: { default: 8 } }).n], [7, 8]));
+  await test('class fields', () => { const src = 'class P { set x(v: number) { this.seen = true; } seen = false; } class C extends P { x = 1; } export const c = new C().seen;'; return is([run(go(src).code).c, run(go(src, { target: 'es2021' }).code).c, run(go(src, { transform: { useDefineForClassFields: false } }).code).c], [false, false, true]); });
+  await test('decorators', () => { run.meta = []; run(go('const D: any = () => () => {}; class K {} class S { @D() a: string | null; @D() b: K; @D() c: number; }', { transform: { legacyDecorator: true, decoratorMetadata: true } }).code); return is(run.meta.map(([, v]) => v.name), ['Object', 'K', 'Number']); });
+  await test('jsx', () => { const x = (react, parser = {}) => go('export const a = <b/>', { parser: { syntax: 'typescript', ...parser }, transform: { react } }, { filename: 'a.tsx' }).code; return is([/React\.createElement\("b"/.test(x()), /h\("b"/.test(x({ pragma: 'h' })), /preact\/jsx-runtime/.test(x({ runtime: 'automatic', importSource: 'preact' })), /jsx-dev-runtime/.test(x({ runtime: 'automatic', development: true })), /<b\/>/.test(x({ runtime: 'preserve' }))], [true, true, true, true, true]); });
+  await test('jest and import.meta', () => { const c = go("import x from './x'; jest.mock('./x'); x(import.meta.url);", { transform: { hidden: { jest: true } } }).code; return is([c.indexOf('jest.mock') < c.indexOf('require("./x")'), c.includes('import.meta')], [true, false]); });
+  await test('source maps', () => { const a = go('let a: number = 1', {}, { sourceMaps: true }), b = go('let a = 1', {}, { sourceMaps: 'inline' }), m = JSON.parse(a.map); return is([m.sources, m.sourcesContent, 'map' in b, /sourceMappingURL=data:application\/json;base64,/.test(b.code), 'map' in go('1')], [['a.ts'], ['let a: number = 1'], false, true, false]); });
+  await test('.swcrc', () => {
+    const dir = tmpdir('swc'), deep = path.join(dir, 'src/deep'); fs.mkdirSync(deep, { recursive: true });
+    fs.writeFileSync(path.join(dir, '.swcrc'), '[{ // by file\n "test": ".*\\\\.ts$", "exclude": ["skip"], "jsc": { "parser": { "syntax": "typescript" }, "target": "es2022" }, "module": { "type": "commonjs" }, }, { "test": "\\\\.mjs$", "jsc": { "target": "es2015" } }]');
+    const t = (file, more) => { fs.writeFileSync(path.join(deep, file), 'export const a = 1 ** 2'); return swc.transformFileSync(path.join(deep, file), { cwd: dir, ...more }).code; };
+    return is([t('a.ts').includes('exports.a = 1 ** 2'), t('b.mjs').includes('export const a = Math.pow(1, 2)'), t('a.ts', { module: { type: 'es6' } }).includes('export const a = 1 ** 2')], [true, true, true]) || refuses('ignored by .swcrc', () => t('skip.ts'));
+  });
+  await test('mistakes', () => refuses('a.ts:2', () => go('let a = 1;\nlet b = ;')));
+  for (const [what, jsc, more] of [['es5', { target: 'es5' }], ['plugins', { experimental: { plugins: [['x', {}]] } }], ['minify', {}, { minify: true }], ['paths', { paths: { '@/*': ['./*'] } }], ['env', {}, { env: { targets: 'defaults' } }], ['umd', {}, { module: { type: 'umd' } }], ['refresh', { transform: { react: { refresh: true } } }], ['globals', { transform: { optimizer: { globals: { vars: { A: '1' } } } } }]]) await test('refuses ' + what, () => refuses(what, () => go('1', jsc, more)));
+  await test('refuses the rest', async () => { const said = []; for (const k of ['parse', 'minify', 'bundle', 'print']) await swc[k]('a').catch((e) => said.push(e.message.includes('not supported'))); return is(said, [true, true, true, true]) || refuses('not supported', () => swc.parseSync('a')); });
+  return res;
+}

@@ -94,9 +94,9 @@ function load() {
 const cache = new Map();
 
 function transpiler(options = {}) {
-  const co = options.project ? compilerOptions(options.project) : {};
+  const co = options.compilerOptions || (options.project ? compilerOptions(options.project) : {});     // (given as they are: swc.cjs)
   const opts = { ...co };
-  if (options.project) opts.$project = true;       // else ternts' defaults, as the CLI's
+  if (options.project || options.compilerOptions) opts.$project = true;       // else ternts' defaults, as the CLI's
   if (options.useDefineForClassFields) opts.$define = true;
   if (options.interop) opts.$interop = true;
   if (options.strict) opts.$strict = true;

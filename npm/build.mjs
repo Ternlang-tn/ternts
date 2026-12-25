@@ -134,6 +134,7 @@ if (!noMain) {
   const exportsMap = {
     '.': './js/index.cjs', './jest': './js/jest.cjs', './vite': { import: './js/vite-plugin-ternts.mjs' },
     './register': './js/register.mjs', './client': './js/client.cjs', './wasm': './js/wasm.cjs',
+    './swc': './js/swc.cjs',
     './package.json': './package.json',
   };
   const pkg = { ...base, version, main: './js/index.cjs', bin: { ternts: 'js/cli.cjs' }, exports: exportsMap,
@@ -141,7 +142,14 @@ if (!noMain) {
     optionalDependencies: Object.fromEntries(PLATFORMS.map((p) => [`@ternlang/ternts-${p.name}`, version])) };
   write(path.join(main, 'package.json'), json(pkg));
 
+  // what stands in for SWC: "@swc/core": "npm:@ternlang/swc-core". Its version is that of the @swc/core it follows, since tools ask for a range.
+  const swc = path.join(OUT, 'swc-core'), follows = /version = '([\d.]+)'/.exec(fs.readFileSync(path.join(ROOT, 'js/swc.cjs'), 'utf8'))[1];
+  write(path.join(swc, 'index.js'), "module.exports = require('@ternlang/ternts/swc');\n");
+  fs.copyFileSync(path.join(HERE, 'swc-core.md'), path.join(swc, 'README.md'));
+  write(path.join(swc, 'package.json'), json({ name: '@ternlang/swc-core', version: opt('--swc-version', follows), description: 'ternts in place of @swc/core: the same API, one line in package.json.',
+    license: base.license, repository: base.repository, main: 'index.js', files: ['index.js'], dependencies: { '@ternlang/ternts': version } }));
+
 }
 
-for (const d of noMain ? built : [...built, 'ternts']) run('npm', ['pack', '--pack-destination', OUT, '--silent'], path.join(OUT, d));
+for (const d of noMain ? built : [...built, 'ternts', 'swc-core']) run('npm', ['pack', '--pack-destination', OUT, '--silent'], path.join(OUT, d));
 console.log(`\nnpm/out: ${fs.readdirSync(OUT).filter((f) => f.endsWith('.tgz')).join(', ')}`);

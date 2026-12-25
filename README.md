@@ -34,6 +34,9 @@ npx ternts dev --warm     # build, run, and restart on save
 - Jest: `transform: { '^.+\\.tsx?$': '@ternlang/ternts/jest' }`
 - Vitest: `plugins: [ternts()]` from `@ternlang/ternts/vite`
 - Node: `node --import @ternlang/ternts/register src/main.ts`
+- Tools built on SWC (Jest with `@swc/jest`, `nest build -b swc`, `unplugin-swc`, `swc-loader`, `@swc-node/register`, `ts-node`): one line
+  puts ternts in SWC's place, with your `.swcrc` as it is: `"@swc/core": "npm:@ternlang/swc-core"` (from the next release).
+  SWC plugins, minifying, `env`, `jsc.paths` and targets below ES2015 aren't supported, and say so.
 
 ### NestJS
 
