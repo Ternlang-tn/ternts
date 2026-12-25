@@ -20,10 +20,11 @@ struct Events:
     on: bool                     # false: there are no events here, so poll
     fd: int
     buf: [byte]
+    told: [str]                  # the files and directories the last wait heard of by name (not yet)
 
 fn open(roots: [str]) Events:
     fd = inotify_init1(NONBLOCK_CLOEXEC)
-    return Events(fd >= 0, fd, [byte(0)] * 65536)
+    return Events(fd >= 0, fd, [byte(0)] * 65536, [])
 
 # A directory below a root. Past the system's limit (fs.inotify.max_user_watches) it polls.
 fn add(e: mut Events, dir: str):
@@ -32,6 +33,9 @@ fn add(e: mut Events, dir: str):
 
 # A file that is worth hearing of at once. (inotify says so at once anyway.)
 fn file(e: mut Events, path: str):
+    pass
+
+fn saved(e: mut Events, path: str):
     pass
 
 # Waits for an event, at most `ms`: whether there was one.

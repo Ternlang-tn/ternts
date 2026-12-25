@@ -20,6 +20,8 @@ import tsconfig
 
 const KEEP_MAX = 134217728                       # bytes of records on disk, over all projects; those not started for longest go first
 
+const FEW = 32
+
 struct Rec:
     node: int
     size: int
@@ -156,16 +158,18 @@ fn take_paths(r: mut binary.Reader) [str]:
 fn write_keep(c: Config, g: Graph):
     if c.keep.dir == "":
         return
-    news = false
+    news = 0
     ids: [int] = []
     paths: [str] = []
     for id in 0..len(g.mods):
         if keepable(c, g.mods[id], g):
             ids.push(id)
             paths.push(g.mods[id].path)
-            news = news or not (key_of(g.mods[id]) in c.keep.recs)
-    if not news and len(ids) == len(c.keep.recs):
-        return                                   # (it's all there already)
+            if not (key_of(g.mods[id]) in c.keep.recs):
+                news += 1
+    gone = len(c.keep.recs) - (len(ids) - news)
+    if news + gone <= min(FEW, len(c.keep.recs) / 100):
+        return                                   # (reading a few files again costs a start less than writing all this)
     looked = c.res.looked.get()                  # (files only looked through: a package's index)
     once: {str: bool} = {}
     for f in looked:

@@ -168,7 +168,8 @@ fn read_rest(cfg: Config, s: Site, state: shared[Live], clients: shared[Clients]
                     ids.push(id)
             broadcast(clients, update_of(l, again, ids))
     if not saved:                                # (else what was found is of two times: the next start does it)
-        write_keep(c, l.g)
+        g = l.g
+        _ = task.spawn(fn() write_keep(c, g))    # (a save doesn't wait for it)
     save_plugins(c)
     end_turn(c.plugins)
     part_ways(c.plugins)
@@ -590,10 +591,11 @@ struct Watching:
     saved_at: int                # when the plugins last had something to do
     looked_at: int
     again: bool                  # this look is the second one for a save
+    owed: bool                   # only what the system named was looked at: look at the rest too
 
 fn watching(s: Site) Watching:
     root = s.cfg.root
-    w = Watching(events.open([root]), [root], {root: true}, 0, fs.stat(s.set.file).modified, fs.stat(root + "/index.html").modified, 50, time.mono_ns(), 0, false)
+    w = Watching(events.open([root]), [root], {root: true}, 0, fs.stat(s.set.file).modified, fs.stat(root + "/index.html").modified, 50, time.mono_ns(), 0, false, false)
     events.add(&w.ev, root)
     return w
 
@@ -666,18 +668,19 @@ fn see_dir(w: mut Watching, d: str, fresh: mut [str]):
 
 # Waits for an event, at most SLOW_LOOK: on a thread of its own, as waiting in the system would hold up
 # the tasks that share this one (sending a page its update).
-fn heard(e: mut events.Events) bool:
+fn heard(e: mut events.Events, ms: int) bool:
     mine = e
-    came, after = task.blocking(fn() waited(mine))
+    came, after = task.blocking(fn() waited(mine, ms))
     e = after
     return came
 
-fn waited(e0: events.Events) (bool, events.Events):
+fn waited(e0: events.Events, ms: int) (bool, events.Events):
     e = e0
-    came = events.wait(&e, SLOW_LOOK)
+    came = events.wait(&e, ms)
     return (came, e)
 
 const QUIET = 60000000000        # ns without a save after which the plugins' engine gives its memory back
+const REST = 30                  # ms after a save that was heard of by name, for what else there may be
 const SLOW_LOOK = 1000           # ms: for files the system says nothing about (linked from elsewhere)
 
 # Looks at the app's own files when the system says something below their directories changed, or by
@@ -689,7 +692,7 @@ fn watch(s: Site, state: shared[Live], clients: shared[Clients], w: mut Watching
             if w.ev.on:
                 if idle:
                     time.sleep(min(w.every, 100))      # (something else is busy there: a build, git)
-                idle = heard(&w.ev)
+                idle = heard(&w.ev, REST if w.owed else SLOW_LOOK)
             else:
                 time.sleep(w.every)
         none: [int] = []
@@ -704,6 +707,35 @@ fn look_between(w: mut Watching, s: Site, state: shared[Live], clients: shared[C
     if time.mono_ns() - w.looked_at > (SLOW_LOOK if w.ev.on else w.every) * 1000000:
         due = true
     return due and look(&w, s, state, clients, &later, true)
+
+# The app's files that aren't as they were when read: of those named, or (none are) of all.
+fn moved_of(g: Graph, named: [str]) [int]:
+    these: {str: bool} = {}
+    for f in named:
+        these[f] = true
+    ids: [int] = []
+    for id in 0..len(g.mods):
+        if not g.mods[id].user or not g.mods[id].read:
+            continue
+        if len(named) > 0 and not (disk_path(g.mods[id].path) in these):
+            other = false
+            for f in g.mods[id].files:
+                other = other or f in these
+            if not other:
+                continue
+        ids.push(id)
+    moved = [false] * len(ids)
+    parallel for k in 0..len(ids):
+        moved[k] = has_moved(g.mods[ids[k]])
+    out: [int] = []
+    for k in 0..len(ids):
+        if moved[k]:
+            out.push(ids[k])
+    return out
+
+fn has_moved(m: Mod) bool:
+    st = fs.stat(disk_path(m.path))
+    return st.exists and (st.modified != m.modified or st.size != m.size or (len(m.files) > 0 and newest(m.files) != m.files_at))
 
 # Reads what was saved, in a task of its own: should ternts have a bug that a file brings out, that file gets
 # an error, and the server goes on. False: that happened, and g is as it was.
@@ -735,12 +767,10 @@ fn read_both(g0: Graph, cfg: Config, changed: [int], later0: [int], starting: bo
 fn look(w: mut Watching, s: Site, state: shared[Live], clients: shared[Clients], later: mut [int], starting: bool) bool:
     t0 = time.mono_ns()
     l = state.get()
-    changed: [int] = []
-    for id in 0..len(l.g.mods):
-        if l.g.mods[id].user and l.g.mods[id].read:
-            st = fs.stat(disk_path(l.g.mods[id].path))
-            if st.exists and (st.modified != l.g.mods[id].modified or st.size != l.g.mods[id].size or (len(l.g.mods[id].files) > 0 and newest(l.g.mods[id].files) != l.g.mods[id].files_at)):
-                changed.push(id)
+    changed = moved_of(l.g, w.ev.told) if len(w.ev.told) > 0 else []
+    w.owed = len(changed) > 0
+    if not w.owed:
+        changed = moved_of(l.g, [])
     at = fs.stat(s.cfg.root + "/index.html").modified
     w.looked_at = time.mono_ns()
     w.every = max(50, (time.mono_ns() - t0) / 1000000 * 50)
@@ -762,6 +792,7 @@ fn look(w: mut Watching, s: Site, state: shared[Live], clients: shared[Clients],
             w.saved_at = 0
         return false
     for id in changed:                       # An editor may still be writing: it empties the file first.
+        events.saved(&w.ev, disk_path(l.g.mods[id].path))
         for i in 0..20:
             size = fs.stat(disk_path(l.g.mods[id].path)).size
             if size > l.g.mods[id].size / 2 or (i >= 5 and size > 0):

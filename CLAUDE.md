@@ -68,6 +68,9 @@ the parser. A crash there used to end `ternts serve`; now only the saved file ge
 
 A save in `ternts serve` is on screen in about 7 ms (Excalidraw, macOS): events/events_macos.tn hears of known files through
 kqueue, as FSEvents takes 11 ms. On Linux it's inotify with `poll`; that is compiled but wasn't run yet.
+The events name what was saved (`told`), and only that is looked at; the rest 30 ms later (`owed`), in case a name is missing. So a
+save costs the same in a big app: 3-4 ms until the page is told with 10,000 modules (it was 16-29). Linux and Windows don't give
+names yet: there every look is at all files, on all cores.
 `ternts watch` hears of saves the same way: 4 ms from a save to the JavaScript on disk (it was 14).
 
 Several suites at once: build first (`tern build main.tn -o /tmp/ternts`), then `TERNTS_BIN=/tmp/ternts node tests/run.mjs X &`

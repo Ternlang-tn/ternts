@@ -58,6 +58,7 @@ struct Events:
     files: {str: int}            # its files: each one is kept open
     names: {int: str}
     heard: [byte]
+    told: [str]                  # the files and directories the last wait heard of by name (there may be more)
 
 # Everything below these directories.
 fn open(roots: [str]) Events:
@@ -87,7 +88,7 @@ fn open(roots: [str]) Events:
     return e
 
 fn none() Events:
-    return Events(false, null, null, null, -1, null, null, {}, {}, [])
+    return Events(false, null, null, null, -1, null, null, {}, {}, [], [])
 
 # A directory below a root (one made later, too): what comes and goes in it is heard of at once, and also where FSEvents
 # says nothing, in one linked from elsewhere.
@@ -104,6 +105,10 @@ const KEVENT = 32                # the size of one, on 64 bits
 # A file below a root that is worth hearing of at once.
 fn file(e: mut Events, path: str):
     listen(&e, path, MOST_FILES)
+
+# One that was just saved: likely again.
+fn saved(e: mut Events, path: str):
+    listen(&e, path, MOST_FILES + MOST_DIRS)
 
 fn listen(e: mut Events, path: str, most: int):
     if not e.on or path in e.files or len(e.files) >= most:
@@ -146,6 +151,8 @@ fn drain(e: mut Events):
             fd = 0
             for j in 0..4:
                 fd = fd | (int(e.heard[at + j]) << (8 * j))
+            if fd in e.names:
+                e.told.push(e.names[fd])
             if int(e.heard[at + 12]) & FILE_GONE != 0 and fd in e.names:
                 path = e.names[fd]
                 e.names.remove(fd)
@@ -160,6 +167,7 @@ fn drain(e: mut Events):
 
 # Waits for an event, at most `ms`: whether there was one.
 fn wait(e: mut Events, ms: int) bool:
+    e.told = []
     now = CFRunLoopGetCurrent()
     if now != e.loop:            # (this task moved to another thread)
         FSEventStreamScheduleWithRunLoop(e.stream, now, e.mode)
