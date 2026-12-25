@@ -117,11 +117,12 @@ struct P:
     err: str
     fa, fg, fn_, noin, module: bool  # in an async function, a generator, a function; for (x in ...)'s start
     pure: bool
+    every: bool                      # keep all comments, not only licences
     legal: [(int, str)]              # comments to keep
     modern: bool                     # it has syntax of ES2015 or later already
 
 fn new_p(src: str, module: bool) P:
-    p = P(src, len(src), 0, 0, 0, 0, 0, 0, false, false, [], {}, {}, [], [], "", false, false, false, false, module, false, [], module)
+    p = P(src, len(src), 0, 0, 0, 0, 0, 0, false, false, [], {}, {}, [], [], "", false, false, false, false, module, false, false, [], module)
     for w in WORDS.split(" "):
         _ = atom(&p, w)
     for w in OPS.split(" "):
@@ -185,8 +186,10 @@ fn space(p: mut P):                              # whitespace and comments
         elif c == 32 or c == 9 or c == 11 or c == 12:
             p.i += 1
         elif c == 47 and ch(p, p.i + 1) == 47:
+            a = p.i
             while p.i < p.size and p.src.byte(p.i) != 10 and p.src.byte(p.i) != 13 and not line_sep(p, p.i):
                 p.i += 1
+            comment(&p, a)
         elif c == 47 and ch(p, p.i + 1) == 42:
             a = p.i
             p.i += 2
@@ -200,8 +203,7 @@ fn space(p: mut P):                              # whitespace and comments
                 return
             if p.i - a < 40 and p.src[a..p.i].contains("__PURE__"):
                 p.pure = true
-            elif ch(p, a + 2) == 33 or is_legal(p, a, p.i):
-                p.legal.push((a, p.src[a..p.i]))
+            comment(&p, a)
         elif c >= 128 and blank(p, p.i) > 0:
             p.nl = p.nl or line_sep(p, p.i)
             p.i += blank(p, p.i)
@@ -221,15 +223,17 @@ fn blank(p: P, i: int) int:                      # how long the white space beyo
 fn line_sep(p: P, i: int) bool:                  # U+2028, U+2029
     return p.src.byte(i) == 0xE2 and ch(p, i + 1) == 0x80 and (ch(p, i + 2) == 0xA8 or ch(p, i + 2) == 0xA9)
 
-fn is_legal(p: P, a: int, b: int) bool:
-    k = a
-    while k < b:
-        if p.src.byte(k) == 64:
-            s = p.src[k..min(k + 9, b)]
-            if s.starts_with("@license") or s.starts_with("@preserve") or s.starts_with("@cc_on"):
-                return true
-        k += 1
-    return false
+fn comment(p: mut P, a: int):                    # one from a to p.i
+    if len(p.legal) > 0 and p.legal[len(p.legal) - 1].0 >= a:
+        return                                   # (read again)
+    s = p.src[a..p.i]
+    if p.every or is_legal(s):
+        p.legal.push((a, s))
+
+fn is_legal(s: str) bool:                        # (what SWC takes for one)
+    if s.starts_with("/*!"):
+        return true
+    return s.contains("@") and (s.contains("@lic") or s.contains("@preserve") or s.contains("@copyright") or s.contains("@cc_on"))
 
 fn next(p: mut P):
     if p.err != "":

@@ -211,6 +211,26 @@ fn quoted(s: str, was: int) str:
     out.push(chr(q))
     return "".join(out)
 
+fn for_page(s: str) str:                         # nothing that a page would take for its own
+    out: [str] = []
+    from_ = 0
+    for i in 0..len(s):
+        if s.byte(i) != 60:
+            continue
+        if ch_at(s, i + 1) == 47 and s[i + 2..min(i + 8, len(s))].lower() == "script":
+            out.push(s[from_..i + 1])
+            out.push("\\")
+            from_ = i + 1
+        elif s[i..min(i + 4, len(s))] == "<!--":
+            out.push(s[from_..i])
+            out.push("\\x3c")
+            from_ = i + 1
+    out.push(s[from_..])
+    return "".join(out)
+
+fn ch_at(s: str, i: int) int:
+    return s.byte(i) if i < len(s) else 0
+
 fn plain_number(s: str) bool:                    # digits only
     for i in 0..len(s):
         if s.byte(i) < 48 or s.byte(i) > 57:
@@ -298,7 +318,7 @@ fn show_body(p: P, o: mut Out, x: int):
     was = o.noin
     o.noin = false
     put(&o, "{")
-    show_statements(p, &o, p.ls[p.n[x].l], false)
+    _ = show_statements(p, &o, p.ls[p.n[x].l], false)
     put(&o, "}")
     o.noin = was
 
@@ -408,7 +428,7 @@ fn show_plain(p: P, o: mut Out, x: int, low: int):
             put(&o, p.names[n.t].replace("_", ""))
         STR:
             s = quoted(p.names[n.t], n.a)        # (a page may have the script between tags)
-            put(&o, s.replace("</script", "<\\/script") if s.contains("</script") else s)
+            put(&o, for_page(s) if s.contains("<") else s)
         TPL:
             show_template(p, &o, n)
         THIS:
@@ -599,12 +619,12 @@ fn show_binary(p: P, o: mut Out, x: int):
     show(p, &o, n.b, L_MEMBER if mixed_b else right)
 
 # ------------------------------------------------ statements
-fn show_statements(p: P, o: mut Out, xs: [int], top: bool):
+fn show_statements(p: P, o: mut Out, xs: [int], top: bool) bool:     # does what comes after them need a ; before it?
     open_ = false                                # does what comes next need a ; before it?
     for x in xs:
         if open_:
             put(&o, ";")
-        if top:
+        if top or p.every:
             while o.legal < len(p.legal):
                 at, text = p.legal[o.legal]
                 if at > p.n[x].p:
@@ -617,6 +637,7 @@ fn show_statements(p: P, o: mut Out, xs: [int], top: bool):
                 o.last = 0
                 o.legal += 1
         open_ = show_statement(p, &o, x)
+    return open_
 
 fn is_open_if(p: P, x0: int) bool:               # would an `else` after it be taken for its own?
     x = x0
@@ -667,7 +688,7 @@ fn show_statement(p: P, o: mut Out, x: int) bool:
             return true
         BLOCK:
             put(&o, "{")
-            show_statements(p, &o, p.ls[n.l], false)
+            _ = show_statements(p, &o, p.ls[n.l], false)
             put(&o, "}")
             return false
         FUNC:
@@ -867,7 +888,9 @@ fn show_specs(p: P, o: mut Out, l: int, out_: bool):         # a: this module's 
 
 fn printed(p: P, root: int, names: [int], marked: bool, ascii: bool) Out:
     o = Out([], 0, 0, names, [], marked, false, 0, ascii)
-    show_statements(p, &o, p.ls[p.n[root].l], true)
+    open_ = show_statements(p, &o, p.ls[p.n[root].l], true)
+    if open_:                                    # (something may be put after it)
+        put(&o, ";")
     while o.legal < len(p.legal):
         _, text = p.legal[o.legal]
         o.parts.push("\n" + text)

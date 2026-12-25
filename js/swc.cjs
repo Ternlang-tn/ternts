@@ -1,10 +1,10 @@
 // The API of @swc/core, done by ternts: for tools that load SWC (Jest, NestJS's builder, unplugin-swc, swc-loader, ts-node ...).
-// Reads .swcrc files and options as SWC does. What ternts can't do (SWC plugins, minifying, ES5, the syntax tree) throws an
+// Reads .swcrc files and options as SWC does. What ternts can't do (SWC plugins, ES5, the syntax tree) throws an
 // error that says so; nothing is left out in silence.
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
-const { transpiler } = require('./wasm.cjs');
+const { transpiler, minify: shorten } = require('./wasm.cjs');
 const { stripJsonc } = require('./tsconfig.cjs');
 
 const DEFAULT_EXTENSIONS = Object.freeze(['.js', '.jsx', '.es6', '.es', '.mjs', '.ts', '.tsx', '.cts', '.mts']);
@@ -108,7 +108,6 @@ function translated(c, file) {
   if (jsc.experimental && (jsc.experimental.plugins || []).length) cannot('SWC plugins (`jsc.experimental.plugins`) are not supported');
   if (jsc.experimental && jsc.experimental.emitIsolatedDts) cannot('`emitIsolatedDts` is not supported');
   if (c.plugin) cannot('`plugin` is not supported');
-  if (c.minify) cannot('`minify` is not supported');
   if (react.refresh) cannot('`transform.react.refresh` is not supported; `ternts serve` has Fast Refresh of its own');
   if (names(t.constModules && t.constModules.globals)) cannot('`transform.constModules` is not supported');
   const g = t.optimizer && t.optimizer.globals;
@@ -134,6 +133,109 @@ function translated(c, file) {
   const types = parser.syntax === 'typescript', jsx = (types ? parser.tsx : parser.jsx) || /\.[jt]sx$/.test(file);
   return { compilerOptions, esm: type !== 'commonjs', importMetaCjs: type === 'commonjs' && !mod.preserveImportMeta, jestHoist: !!(t.hidden && t.hidden.jest), ext: types ? (jsx ? '.tsx' : '.ts') : jsx ? '.jsx' : '.js', sourceMaps: c.sourceMaps };
 }
+
+// ---- minifying: SWC's options as min/min.tn's Ask
+const FLAGS = 'expression ie8 arguments arrows booleans booleans_as_integers collapse_vars comparisons computed_props conditionals const_to_let dead_code defaults directives ecma evaluate hoist_funs hoist_props hoist_vars if_return inline join_vars keep_fargs keep_infinity loops module negate_iife passes properties pure_getters reduce_funcs reduce_vars sequences side_effects switches typeofs unsafe unsafe_arrows unsafe_comps unsafe_function unsafe_hoist_global_objects_alias unsafe_hoist_static_method_alias unsafe_math unsafe_methods unsafe_passes unsafe_proto unsafe_regexp unsafe_symbols unsafe_undefined'.split(' ');
+const KNOWN = {               // (what only says how hard to try, or how it should look, changes nothing here)
+  '': ['compress', 'mangle', 'format', 'output', 'ecma', 'keep_classnames', 'keep_fnames', 'module', 'safari10', 'toplevel', 'sourceMap', 'extractComments', 'outputPath', 'inlineSourcesContent', 'emitSourceMapColumns', 'emitSourceMapScopes'],
+  'compress.': [...FLAGS, 'drop_console', 'drop_debugger', 'global_defs', 'keep_classnames', 'keep_fnames', 'pure_funcs', 'top_retain', 'toplevel', 'unused'],
+  'mangle.': ['props', 'topLevel', 'toplevel', 'keepClassNames', 'keep_classnames', 'keepFnNames', 'keep_fnames', 'keepPrivateProps', 'keep_private_props', 'ie8', 'safari10', 'reserved'],
+};
+function known(o, where) {
+  for (const k of Object.keys(o)) if (o[k] !== undefined && !KNOWN[where].includes(k)) cannot(`\`${where}${k}\` is not an option of \`minify\``);
+  return o;
+}
+const part = (x, where, on) => x === undefined || x === null ? (on ? {} : null) : x === true ? {} : x === false ? null : isObject(x) ? known(x, where) : cannot(`\`${where.slice(0, -1)}\` must be a boolean or an object`);
+const setOf = (x, what) => Object.fromEntries((x === undefined || x === null ? [] : Array.isArray(x) ? x : cannot(`\`${what}\` must be a list of names`)).map((k) => [k, true]));
+const either = (a, ...names) => { for (const n of names) if (a && a[n] !== undefined && a[n] !== null) return a[n]; };
+
+// Which comments, as SWC says it: a test for their text, or how many (Ask.comments).
+function which(x, what) {
+  if (x === undefined || x === null || x === false) return 0;
+  if (x === 'some' || (x === true && what === 'extractComments')) return 1;
+  if (x === 'all' || x === true) return 2;
+  if (isObject(x) && typeof x.regex === 'string') return new RegExp(x.regex);
+  return cannot(`\`${what}\` must be a boolean, 'some', 'all' or { regex }`);
+}
+// SWC tests what is between the comment's marks.
+const inside = (text) => text.startsWith('//') ? text.slice(2) : text.slice(2, -2);
+const licence = (text) => /^\/\*!|@lic|@preserve|@copyright|@cc_on/.test(text);
+// All that could be a comment of src and fits: min.tn keeps those that are one.
+function fitting(src, test) {
+  const only = {};
+  for (let i = src.indexOf('/'); i >= 0; i = src.indexOf('/', i + 1)) {
+    const line = src[i + 1] === '/';
+    if (!line && src[i + 1] !== '*') continue;
+    let end = line ? src.slice(i).search(/[\n\r\u2028\u2029]/) : src.indexOf('*/', i + 2);
+    end = end < 0 ? src.length : line ? i + end : end + 2;
+    const text = src.slice(i, end);
+    if (test.test(inside(text))) only[text] = true;
+  }
+  return only;
+}
+
+// always: minify() itself, which compresses and mangles unless told not to; in `jsc.minify` both are to be asked for.
+function asked(m, src, always) {
+  known(m, '');
+  const compress = part(m.compress, 'compress.', always), mangle = part(m.mangle, 'mangle.', always), format = m.format || m.output || {};
+  if (mangle && mangle.props) cannot('`mangle.props` is not supported');
+  if (mangle && mangle.ie8) cannot('`mangle.ie8` is not supported');
+  const defs = {};
+  for (const [k, v] of Object.entries(either(compress, 'global_defs') || {})) {
+    if (v === undefined) continue;
+    if (k.startsWith('@')) { if (typeof v !== 'string') cannot(`\`global_defs\`: ${k} must be JavaScript in a string`); defs[k.slice(1)] = v; } else defs[k] = JSON.stringify(v);
+  }
+  const keep = (...names) => !!(m[names[names.length - 1]] || either(compress, ...names) || either(mangle, ...names));
+  const top = either(compress, 'toplevel') ?? m.toplevel, names = either(mangle, 'toplevel', 'topLevel') ?? m.toplevel;
+  const comments = which(format.comments, 'format.comments');
+  return {
+    rename: !!mangle, squeeze: !!compress,
+    whole: !!top, keep_top: top === false, top_names: names === undefined || names === null ? 0 : names ? 1 : -1,
+    defs, keep_fns: keep('keepFnNames', 'keep_fnames'), keep_classes: keep('keepClassNames', 'keep_classnames'),
+    keep_unused: either(compress, 'unused') === false, keep_debugger: either(compress, 'drop_debugger') === false, drop_console: !!either(compress, 'drop_console'),
+    reserved: setOf(either(mangle, 'reserved'), 'mangle.reserved'), pure: setOf(either(compress, 'pure_funcs'), 'compress.pure_funcs'),
+    retain: setOf([].concat(either(compress, 'top_retain') || []), 'compress.top_retain'),
+    comments: comments instanceof RegExp ? 0 : comments, only: comments instanceof RegExp ? fitting(src, comments) : {},
+    ascii: !!either(format, 'asciiOnly', 'ascii_only'),
+  };
+}
+
+// The Ask for transform(); null when nothing is to be minified. As SWC: a module's top level is always its own.
+function askedOf(c, src) {
+  const m = c.jsc && c.jsc.minify;
+  if (c.minify !== undefined && c.minify !== null && typeof c.minify !== 'boolean') cannot('`minify` must be a boolean here; the options go into `jsc.minify`');
+  if (m !== undefined && m !== null && !isObject(m)) cannot('`jsc.minify` must be an object');
+  if (!c.minify && !(m && (m.compress || m.mangle))) return null;       // (with these but no `minify`, SWC sets the result out in lines; here it is short)
+  if (m && m.format && m.format.preamble) cannot('`jsc.minify.format.preamble` is not supported; `minify()` has it');
+  if (m && m.extractComments) cannot('`jsc.minify.extractComments` is not supported; `minify()` has it');
+  const script = c.isModule !== undefined && c.isModule !== true;
+  const ask = m ? asked(m, src, false) : { rename: false, squeeze: false, comments: 1 };
+  return script ? { ...ask, guess: true } : { ...ask, whole: true, keep_top: false, top_names: 1 };
+}
+
+function minifySync(src, options = {}, extras = {}) {
+  let name = '<anon>';
+  if (Buffer.isBuffer(src)) src = src.toString();
+  else if (isObject(src)) {
+    const all = Object.entries(src);
+    if (all.length !== 1) cannot('`minify` takes one file at a time');
+    [[name, src]] = all;
+  }
+  if (typeof src !== 'string') cannot('`minify` takes the source, or { name: source }');
+  if (extras && extras.mangleNameCache) cannot('name caches (`mangleNameCache`) are not supported');
+  const o = options || {}, ask = asked(o, src, true), take = which(o.extractComments, 'extractComments'), format = o.format || o.output || {};
+  if (o.sourceMap && o.sourceMap !== true) cannot('`sourceMap` must be a boolean');
+  if (![undefined, null, true, false, 'unknown'].includes(o.module)) cannot("`module` must be a boolean or 'unknown'");
+  let r;
+  try { r = shorten(src, name, { ...ask, module: o.module === true, guess: o.module === 'unknown', list: take !== 0, sourceMap: !!o.sourceMap }); }
+  catch (e) { throw e instanceof SyntaxError ? Object.assign(e, { code: 'GenericFailure' }) : e; }
+  const head = format.preamble ? String(format.preamble).replace(/\n?$/, '\n') : '', bang = head && /^#!.*\n?/.exec(r.code);
+  const out = { code: head ? (bang ? bang[0] + head + r.code.slice(bang[0].length) : head + r.code) : r.code };
+  if (o.sourceMap) out.map = JSON.stringify({ version: 3, sources: [name], ...(o.inlineSourcesContent === false ? {} : { sourcesContent: [src] }), names: r.map.names, mappings: ';'.repeat(head.split('\n').length - 1) + r.map.mappings });
+  if (take !== 0) out.extractedComments = r.comments.filter((t) => take === 2 || (take === 1 ? licence(t) : take.test(inside(t))));
+  return out;
+}
+const minify = async (src, options, extras) => minifySync(src, options, extras);
 
 // ---- jsc.paths and jsc.baseUrl
 const ENDS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.json', '.node', '.d.ts'];
@@ -186,7 +288,7 @@ function transformSync(src, options = {}) {
   if (c === null) throw new Error(`cannot process file because it's ignored by .swcrc: ${file}`);
   const o = translated(c, file), name = path.basename(file), as = name.replace(/\.[cm]?[jt]sx?$/, '') + o.ext;     // (what the parser is told, not the file's name)
   let r;
-  try { r = transpiler({ compilerOptions: o.compilerOptions, jestHoist: o.jestHoist, importMetaCjs: o.importMetaCjs }).transform(src, as, { esm: o.esm, sourceMap: !!o.sourceMaps, rename: renames(src, file, c) }); }
+  try { r = transpiler({ compilerOptions: o.compilerOptions, jestHoist: o.jestHoist, importMetaCjs: o.importMetaCjs, minify: askedOf(c, src) }).transform(src, as, { esm: o.esm, sourceMap: !!o.sourceMaps, rename: renames(src, file, c) }); }
   catch (e) { throw e instanceof SyntaxError && e.message.startsWith(as + ':') ? Object.assign(new SyntaxError((options.filename || name) + e.message.slice(as.length)), { code: 'GenericFailure' }) : e; }
   if (!o.sourceMaps) return { code: r.code };
   const map = { ...r.map, sources: [c.sourceFileName || (options.filename ? options.filename : '<anon>')] };
@@ -203,10 +305,10 @@ const transformFileSync = (file, options) => transformSync(fs.readFileSync(file,
 const transformFile = async (file, options) => transformSync(await fs.promises.readFile(file, 'utf8'), from(file, options));
 
 const absent = {};
-for (const [what, list] of [['the syntax tree (parse, print)', ['parse', 'parseSync', 'parseFile', 'parseFileSync', 'print', 'printSync']], ['minifying', ['minify', 'minifySync']], ['bundling', ['bundle']], ['analyzing', ['experimental_analyze']]]) {
+for (const [what, list] of [['the syntax tree (parse, print)', ['parse', 'parseSync', 'parseFile', 'parseFileSync', 'print', 'printSync']], ['bundling', ['bundle']], ['analyzing', ['experimental_analyze']]]) {
   for (const k of list) absent[k] = k.endsWith('Sync') ? () => cannot(`${what} is not supported`) : async () => cannot(`${what} is not supported`);
 }
-const api = { transform, transformSync, transformFile, transformFileSync, ...absent };
+const api = { minify, minifySync, transform, transformSync, transformFile, transformFileSync, ...absent };
 class Compiler {}
 Object.assign(Compiler.prototype, api);
 
@@ -221,8 +323,8 @@ exports.parseFile = absent.parseFile;
 exports.parseFileSync = absent.parseFileSync;
 exports.print = absent.print;
 exports.printSync = absent.printSync;
-exports.minify = absent.minify;
-exports.minifySync = absent.minifySync;
+exports.minify = minify;
+exports.minifySync = minifySync;
 exports.bundle = absent.bundle;
 exports.experimental_analyze = absent.experimental_analyze;
 exports.Compiler = Compiler;
@@ -230,5 +332,5 @@ exports.DEFAULT_EXTENSIONS = DEFAULT_EXTENSIONS;
 exports.version = '1.15.32';     // the version of @swc/core this follows
 exports.plugins = () => cannot('plugins are not supported');
 exports.getBinaryMetadata = () => ({ target: undefined });
-exports.experimental_newMangleNameCache = () => cannot('minifying is not supported');
+exports.experimental_newMangleNameCache = () => cannot('name caches are not supported');
 exports.__experimental_registerGlobalTraceConfig = () => {};

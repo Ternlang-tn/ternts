@@ -81,10 +81,10 @@ function load() {
       const m = new Uint8Array(memory.buffer);
       let nl = r;
       while (m[nl] !== 10) nl++;
-      const [e, c, s] = Buffer.from(m.subarray(r, nl)).toString().split(' ').map(Number);
-      const body = Buffer.from(m.subarray(nl + 1, nl + 1 + e + c + s));   // a copy
+      const [e, c, s, n = 0] = Buffer.from(m.subarray(r, nl)).toString().split(' ').map(Number);
+      const body = Buffer.from(m.subarray(nl + 1, nl + 1 + e + c + s + n));   // a copy
       x.tern_free(r);
-      return [body.toString('utf8', 0, e), body.toString('utf8', e, e + c), s ? body.toString('utf8', e + c) : ''];
+      return [body.toString('utf8', 0, e), body.toString('utf8', e, e + c), s ? body.toString('utf8', e + c, e + c + s) : '', n ? body.toString('utf8', e + c + s) : ''];
   };
   lib = {
     transpile: (src, file, esm, map, options) => call([src, file, options], (p) => x.transpile(p[0], p[1], esm ? 1 : 0, map ? 1 : 0, p[2])),
@@ -107,9 +107,9 @@ function withoutNuls(src, run) {
 
 // JavaScript in fewer bytes. options: min/min.tn's Ask.
 function minify(src, file, { sourceMap = false, ...options } = {}) {
-  const [err, code, map] = withoutNuls(src, (text) => load().minify(text, file, sourceMap, JSON.stringify(options)));
+  const [err, code, map, said] = withoutNuls(src, (text) => load().minify(text, file, sourceMap, JSON.stringify(options)));
   if (err) throw new SyntaxError(`${file}:${err}`);
-  return { code, map: map ? JSON.parse(map) : null };
+  return { code, map: map ? JSON.parse(map) : null, comments: said ? JSON.parse(said) : [] };
 }
 
 function transpiler(options = {}) {

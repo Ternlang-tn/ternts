@@ -3,7 +3,10 @@
 
 struct Ask:
     module: bool                                 # an ES module: its top level is its own
+    guess: bool                                  # find out whether it is one
     whole: bool                                  # so is that of this script (or CommonJS module)
+    keep_top: bool                               # the top level isn't rewritten, not even a module's
+    top_names: int                               # its names: 1: made short, -1: kept, 0: short in a module
     rename: bool
     squeeze: bool                                # rewrite; without it only white space and comments go
     defs: {str: str}                             # names (a.b.c) and the JavaScript they stand for
@@ -14,41 +17,87 @@ struct Ask:
     drop_console: bool
     keep_debugger: bool
     pure: {str: bool}                            # functions (a.b.c) that do nothing but return something
-    no_legal: bool                               # drop licence comments too
+    retain: {str: bool}                          # names of the top level that stay, used or not
+    comments: int                                # which are kept: 0: none, 1: licences, 2: all
+    only: {str: bool}                            # and these, as they're written
+    list: bool                                   # say which there were (Min.comments)
     ascii: bool
 
 fn ask() Ask:                                    # what is usually wanted, for a module
-    return Ask(true, false, true, true, {}, false, false, false, {}, false, false, {}, false, false)
+    return Ask(true, false, false, false, 0, true, true, {}, false, false, false, {}, false, false, {}, {}, 1, {}, false, false)
 
 struct Min:
     code: str
     err: str
     map: str
+    comments: [str]
+
+# The tree of src; p.err says why there's none.
+fn read(src: str, module: bool, every: bool, root: mut int) P:
+    p = new_p(src, module)
+    p.every = every
+    root = program(&p)
+    return p
+
+# Has it something that only modules have?
+fn is_module(p: P) bool:
+    for n in p.n:
+        if n.k == IMPORT or n.k == EXPORT or n.k == EXPORTALL or n.k == EXPORTDEF or n.k == EXPORTDECL or (n.k == META and p.names[n.t] == "import.meta"):
+            return true
+    return false
 
 # inner: the `mappings` of src's own source map, when src was made from another source; "" when src is the source.
-fn minify(src: str, a: Ask, want_map: bool, inner: str) Min:
-    p = new_p(src, a.module)
-    root = program(&p)
+fn minify(src: str, a0: Ask, want_map: bool, inner: str) Min:
+    a = a0
+    every = a.list or a.comments == 2 or len(a.only) > 0
+    root = 0
+    p = read(src, a.module or a.guess, every, &root)
+    if a.guess:
+        a.module = p.err == "" and is_module(p)
+        if not a.module:
+            r2 = 0
+            q = read(src, false, every, &r2)
+            if q.err == "" or p.err != "":
+                p = q
+                root = r2
+            else:                                # (an await outside of functions)
+                a.module = true
     if p.err != "":
-        return Min("", p.err, "")
-    m = resolve(&p, root, a.module or a.whole, a)
+        return failed(p.err)
+    if not a.module:
+        at = -1
+        for n in p.n:
+            if at < 0 and (n.k == IMPORT or n.k == EXPORT or n.k == EXPORTALL or n.k == EXPORTDEF or n.k == EXPORTDECL):
+                at = n.p
+        if at >= 0:
+            fail(&p, "'import' and 'export' only work in a module", at)
+            return failed(p.err)
+    whole = not a.keep_top and (a.module or a.whole)
+    m = resolve(&p, root, whole, a)
     if a.squeeze:
         for _ in 0..6:
             squeeze(&p, &m, root)
             again = m.more
-            m = resolve(&p, root, a.module or a.whole, a)
+            m = resolve(&p, root, whole, a)
             if not again:
                 break
         if p.err != "":
-            return Min("", p.err, "")
+            return failed(p.err)
     names: [int] = []
     if a.rename:
+        short = a.top_names > 0 or (a.top_names == 0 and a.module)
+        if short != whole:
+            m = resolve(&p, root, short, a)
         names = new_names(&p, &m)
     else:
         for y in m.y:
             names.push(y.name)
-    if a.no_legal:
-        p.legal = []
+    said: [str] = []
+    if a.list:
+        for c in p.legal:
+            said.push(c.1)
+    if a.comments != 2:
+        p.legal = p.legal.filter(fn(c) (a.comments == 1 and is_legal(c.1)) or (c.1 in a.only))
     o = printed(p, root, names, want_map, a.ascii)
     head = ""
     if src.starts_with("#!"):
@@ -58,4 +107,7 @@ fn minify(src: str, a: Ask, want_map: bool, inner: str) Min:
     map = ""
     if want_map:
         map = map_of(code, len(head), o.marks, src, inner, p.names)
-    return Min(code, "", map)
+    return Min(code, "", map, said)
+
+fn failed(err: str) Min:
+    return Min("", err, "", [])

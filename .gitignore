@@ -12,3 +12,7 @@ node_modules/
 /js/ternts-cli.wasm
 # the test projects' package stores (pnpm-style) are fixtures, not installs
 !/tests/project/*/node_modules.fixture/**/node_modules/
+/harness/min/mc
+/harness/min/list
+/harness/min/out/
+/harness/min/t262-*/

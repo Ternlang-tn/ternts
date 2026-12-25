@@ -109,6 +109,18 @@ fn all_pure(p: P, m: Names, l: int) bool:
             return false
     return true
 
+fn is_pure_call(p: P, m: Names, n: Node) bool:   # but for its arguments
+    return n.d & C_PURE != 0 or (n.k == CALL and len(m.ask.pure) > 0 and called(p, n.a) in m.ask.pure)
+
+fn called(p: P, x: int) str:                     # a.b.c, whatever a is
+    n = p.n[x]
+    if n.k == NAME:
+        return p.names[n.t]
+    if n.k != MEMBER or n.d != 0:
+        return ""
+    s = called(p, n.a)
+    return s + "." + p.names[n.t] if s != "" else ""
+
 # Does working it out do nothing but give a value?
 fn pure(p: P, m: Names, x: int) bool:
     if x < 0:
@@ -144,7 +156,7 @@ fn pure(p: P, m: Names, x: int) bool:
                     return false
             return true
         CALL:
-            return (n.d & C_PURE != 0 or (len(m.ask.pure) > 0 and dotted_name(p, n.a) in m.ask.pure)) and all_pure(p, m, n.l)
+            return is_pure_call(p, m, n) and all_pure(p, m, n.l)
         NEW:
             if n.d & C_PURE != 0:
                 return all_pure(p, m, n.l)
@@ -200,7 +212,7 @@ fn unused(p: mut P, m: mut Names, x: int) int:
                     r = e if r < 0 else mk_seq(&p, r, e)
             return r
         CALL | NEW:
-            if n.d & C_PURE != 0:
+            if is_pure_call(p, m, n):
                 r = -1
                 kids = p.ls[n.l]
                 for y in kids:
@@ -329,8 +341,11 @@ fn defined(p: mut P, m: Names, x: int) int:
     s = dotted_name(p, x)
     if s == "" or not (s in m.ask.defs):
         return x
+    return parsed(&p, m.ask.defs[s])
+
+fn parsed(p: mut P, s: str) int:                 # an expression of JavaScript that isn't in the source
     was = p.src
-    p.src = m.ask.defs[s]
+    p.src = s
     p.size = len(p.src)
     p.i = 0
     p.b = 0
@@ -338,6 +353,8 @@ fn defined(p: mut P, m: Names, x: int) int:
     y = assign(&p)
     if p.k != T_END:
         unexpected(&p)
+    if p.err != "":
+        p.err = "1:1: can't read " + s + ", which is to be put in place of a name"
     p.src = was
     p.size = len(was)
     return y
@@ -504,6 +521,10 @@ fn ex(p: mut P, m: mut Names, x: int) int:
             p.ls[l] = xs
         UNARY:
             y = n.a
+            if n.t == W_TYPEOF and len(m.ask.defs) > 0:
+                s = "typeof " + dotted_name(p, y)
+                if s in m.ask.defs:
+                    return parsed(&p, m.ask.defs[s])
             if n.t != W_DELETE:
                 y = ex(&p, &m, n.a)
             else:
@@ -548,6 +569,8 @@ fn ex(p: mut P, m: mut Names, x: int) int:
                 return b if v == 1 else c
             return mk_cond(&p, a, b, c, x)
         CALL | NEW:
+            if m.ask.drop_console and n.k == CALL and dotted_name(p, n.a).starts_with("console.") and dotted_name(p, n.a).ends_with(".bind"):
+                return parsed(&p, "function(){}")
             if m.ask.drop_console and n.k == CALL and dotted_name(p, n.a).starts_with("console."):
                 z = atom(&p, "0")
                 y = node(&p, NUM, z, 0, 0, 0, 0, -1, n.p)
@@ -857,6 +880,8 @@ fn statement_(p: mut P, m: mut Names, x: int, out: mut [int], tail: bool):
             if e >= 0:
                 p.n[x].a = e
                 out.push(x)
+            else:
+                m.more = true
             return
         VAR:
             var_(&p, &m, x, false)

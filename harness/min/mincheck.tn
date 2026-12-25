@@ -11,6 +11,7 @@ fn main():                                       # mincheck FLAGS LIST: each lin
         o = min.ask()
         o.module = len(w) > 2
         o.whole = f.contains("w")
+        o.top_names = 1 if o.whole else 0
         o.rename = f.contains("r")
         o.squeeze = f.contains("s")
         o.keep_fns = f.contains("k")

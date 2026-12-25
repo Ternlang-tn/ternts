@@ -44,7 +44,7 @@ export function wasmState(file) {
   const p = path.join(ROOT, 'js', file);
   if (!fs.existsSync(p)) return 'missing';
   const t = fs.statSync(p).mtimeMs;
-  const srcs = [...fs.readdirSync(ROOT), ...fs.readdirSync(path.join(ROOT, 'ts')).map((f) => 'ts/' + f)].filter((f) => f.endsWith('.tn'));
+  const srcs = [...fs.readdirSync(ROOT), ...['ts', 'min'].flatMap((d) => fs.readdirSync(path.join(ROOT, d)).map((f) => d + '/' + f))].filter((f) => f.endsWith('.tn'));
   return srcs.some((f) => fs.statSync(path.join(ROOT, f)).mtimeMs > t) ? 'stale' : '';
 }
 

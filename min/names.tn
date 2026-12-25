@@ -456,6 +456,8 @@ fn resolve(p: mut P, root: int, whole: bool, ask: Ask) Names:
                 m.y[i].stay = true
             if p.names[m.y[i].name] in ask.reserved:
                 m.y[i].stay = true
+        if s == 0 and (p.names[m.y[i].name] in ask.retain):
+            m.y[i].uses += 1
     return m
 
 fn keep_names(p: P, m: mut Names, x: int):
