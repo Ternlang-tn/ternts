@@ -486,7 +486,7 @@ fn expect_op(p: mut P, op: int):
     if p.tok == T_OP and p.op == op:
         next(&p)
     else:
-        fail(&p, f"expected '{chr(op)}' but found '{tok_text(&p)}'")
+        fail(&p, f"expected '{"=>" if op == O_ARROW else chr(op)}' but found '{tok_text(&p)}'")
         next(&p)
 
 fn eat_op(p: mut P, op: int) bool:

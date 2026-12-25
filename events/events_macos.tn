@@ -1,7 +1,8 @@
 # "Something below this directory changed", from the system, so waiting for a save costs nothing.
 # It says when to look, not what changed: watcher.tn finds that by modification time, and goes
 # back to polling where events don't work. One file per system, all with the same functions.
-# macOS: FSEvents, which watches a whole tree.
+# macOS: FSEvents, which watches a whole tree, but takes some 10 ms to say so. For files whose names are known (file()) there's
+# kqueue, which says at once.
 import fs
 
 extern link "-framework CoreServices":
@@ -20,6 +21,24 @@ extern link "-framework CoreServices":
     fn CFArrayCreateMutable(alloc: ptr, n: int, callbacks: ptr) ptr
     fn CFArrayAppendValue(a: ptr, v: ptr)
     fn CFRelease(x: ptr)
+    fn CFRetain(x: ptr) ptr
+    fn CFRunLoopAddSource(loop: ptr, source: ptr, mode: ptr)
+    fn CFRunLoopRemoveSource(loop: ptr, source: ptr, mode: ptr)
+    fn CFFileDescriptorCreate(alloc: ptr, fd: int, close: bool, heard: ptr, context: ptr) ptr
+    fn CFFileDescriptorCreateRunLoopSource(alloc: ptr, f: ptr, order: int) ptr
+    fn CFFileDescriptorEnableCallBacks(f: ptr, which: int)
+    fn CFFileDescriptorInvalidate(f: ptr)
+
+extern "sys/event.h":
+    fn kqueue() int
+    fn kevent(q: int, changes: [byte], n: int, heard: mut [byte], m: int, wait: ptr) int
+    fn kevent_now(q: int, changes: [byte], n: int, heard: mut [byte], m: int, wait: [byte]) int = "kevent"
+
+extern "fcntl.h":
+    fn open_file(path: str, flags: int) int = "open"
+
+extern "unistd.h":
+    fn close_file(fd: int) int = "close"
 
 const UTF8 = 0x08000100
 const SINCE_NOW = -1
@@ -33,10 +52,16 @@ struct Events:
     stream: ptr
     loop: ptr                    # the run loop (a thread's own) the stream is scheduled on
     mode: ptr
+    q: int                       # the kqueue, or -1
+    port: ptr                    # what tells the run loop about it, and its source
+    source: ptr
+    files: {str: int}            # its files: each one is kept open
+    names: {int: str}
+    heard: [byte]
 
 # Everything below these directories.
 fn open(roots: [str]) Events:
-    e = Events(false, null, null, null)
+    e = none()
     paths = CFArrayCreateMutable(null, 0, null)
     n = 0
     for root in roots:
@@ -56,14 +81,77 @@ fn open(roots: [str]) Events:
     if e.stream.is_null():
         return e
     e.mode = CFStringCreateWithCString(null, "kCFRunLoopDefaultMode", UTF8)
-    e.loop = CFRunLoopGetCurrent()
+    e.loop = CFRetain(CFRunLoopGetCurrent())     # (its thread may be gone when the next one waits)
     FSEventStreamScheduleWithRunLoop(e.stream, e.loop, e.mode)
     e.on = FSEventStreamStart(e.stream)
     return e
 
+fn none() Events:
+    return Events(false, null, null, null, -1, null, null, {}, {}, [])
+
 # A directory below a root (one made later, too); only Linux needs to be told.
 fn add(e: mut Events, dir: str):
     pass
+
+const MOST_FILES = 2000          # (a process may have some 10,000 open, and there may be many of these)
+const OPEN_EVENTS = 0x01008000   # O_EVTONLY | O_CLOEXEC: doesn't keep its disk from being ejected
+const FILE_CHANGED = 0x27        # NOTE_DELETE | NOTE_WRITE | NOTE_EXTEND | NOTE_RENAME
+const FILE_GONE = 0x21           # NOTE_DELETE | NOTE_RENAME
+const KEVENT = 32                # the size of one, on 64 bits
+
+# A file below a root that is worth hearing of at once.
+fn file(e: mut Events, path: str):
+    if not e.on or path in e.files or len(e.files) >= MOST_FILES:
+        return
+    if e.q < 0:
+        e.q = kqueue()
+        if e.q < 0:
+            return
+        e.heard = [byte(0)] * (KEVENT * 64)
+        e.port = CFFileDescriptorCreate(null, e.q, true, dlsym(dlopen(null, 1), "getpid"), null)
+        e.source = CFFileDescriptorCreateRunLoopSource(null, e.port, 0)
+        CFRunLoopAddSource(e.loop, e.source, e.mode)
+        CFFileDescriptorEnableCallBacks(e.port, 1)
+    fd = open_file(path, OPEN_EVENTS)
+    if fd < 0:
+        return
+    k = [byte(0)] * KEVENT                       # struct kevent: ident (8), filter (2), flags (2), fflags (4), data, udata
+    for i in 0..4:
+        k[i] = byte((fd >> (8 * i)) & 255)
+    k[8] = byte(252)                             # EVFILT_VNODE: -4
+    k[9] = byte(255)
+    k[10] = byte(0x21)                           # EV_ADD | EV_CLEAR
+    k[12] = byte(FILE_CHANGED)
+    nothing: [byte] = []
+    if kevent(e.q, k, 1, &nothing, 0, null) < 0:
+        _ = close_file(fd)
+        return
+    e.files[path] = fd
+    e.names[fd] = path
+
+# Takes what the kqueue has. A file that another took the place of (many editors save that way) is watched again.
+fn drain(e: mut Events):
+    now = [byte(0)] * 16                         # struct timespec: no waiting
+    nothing: [byte] = []
+    again: [str] = []
+    while true:
+        n = kevent_now(e.q, nothing, 0, &e.heard, 64, now)
+        for i in 0..n:
+            at = i * KEVENT
+            fd = 0
+            for j in 0..4:
+                fd = fd | (int(e.heard[at + j]) << (8 * j))
+            if int(e.heard[at + 12]) & FILE_GONE != 0 and fd in e.names:
+                path = e.names[fd]
+                e.names.remove(fd)
+                e.files.remove(path)
+                _ = close_file(fd)
+                again.push(path)
+        if n < 64:
+            break
+    for path in again:
+        file(&e, path)
+    CFFileDescriptorEnableCallBacks(e.port, 1)
 
 # Waits for an event, at most `ms`: whether there was one.
 fn wait(e: mut Events, ms: int) bool:
@@ -71,10 +159,16 @@ fn wait(e: mut Events, ms: int) bool:
     if now != e.loop:            # (this task moved to another thread)
         FSEventStreamScheduleWithRunLoop(e.stream, now, e.mode)
         FSEventStreamUnscheduleFromRunLoop(e.stream, e.loop, e.mode)
-        e.loop = now
+        if e.q >= 0:
+            CFRunLoopAddSource(now, e.source, e.mode)
+            CFRunLoopRemoveSource(e.loop, e.source, e.mode)
+        CFRelease(e.loop)
+        e.loop = CFRetain(now)
     r = CFRunLoopRunInMode(e.mode, float(ms) / 1000.0, true)
     if r != HANDLED and r != TIMED_OUT:
         e.on = false             # nothing to wait for: it returned at once
+    if r == HANDLED and e.q >= 0:
+        drain(&e)
     return r == HANDLED
 
 fn close(e: mut Events):
@@ -84,4 +178,11 @@ fn close(e: mut Events):
         FSEventStreamInvalidate(e.stream)
         FSEventStreamRelease(e.stream)
         CFRelease(e.mode)
-    e = Events(false, null, null, null)
+        CFRelease(e.loop)
+    if e.q >= 0:
+        for fd in e.names.keys():
+            _ = close_file(fd)
+        CFFileDescriptorInvalidate(e.port)       # (closes the kqueue)
+        CFRelease(e.source)
+        CFRelease(e.port)
+    e = none()

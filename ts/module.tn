@@ -71,6 +71,13 @@ fn unique_suffix(base: str, n: int) str:
         return base + str(n)
     return base + "_" + str(n)
 
+# The name in quotes that has to be here.
+fn module_name(p: mut P) str:
+    if p.tok == T_STR:
+        return tok_text(&p)
+    fail(&p, "expected a module's name in quotes")
+    return "\"\""
+
 fn module_base(spec: str) str:
     inner = spec[1..len(spec) - 1]
     k = len(inner)
@@ -209,7 +216,7 @@ fn import_decl(p: mut P, exported: bool):
         fail(&p, "expected from")
         return
     next(&p)
-    spec = tok_text(&p)
+    spec = module_name(&p)
     next(&p)
     if p.file != "" and len(spec) >= 2:
         bare = spec[1..len(spec) - 1]
@@ -321,7 +328,7 @@ fn import_equals(p: mut P, start: int, exported: bool, was_module: bool):
     if at_kw(&p, K_REQUIRE):
         next(&p)
         expect_op(&p, 40)
-        spec = tok_text(&p)
+        spec = module_name(&p)
         next(&p)
         expect_op(&p, 41)
         end_stmt(&p)
@@ -815,7 +822,7 @@ fn export_star(p: mut P, start: int):
         ns = tok_text(&p)
         next(&p)
     next(&p)                                     # from
-    spec = dq(tok_text(&p))
+    spec = dq(module_name(&p))
     next(&p)
     skip_attributes(&p)
     end_stmt(&p)
@@ -865,7 +872,7 @@ fn export_list(p: mut P, start: int):
     spec = ""
     if at_kw(&p, K_FROM):
         next(&p)
-        raw = tok_text(&p)
+        raw = module_name(&p)
         spec = dq(raw)
         next(&p)
         skip_attributes(&p)
@@ -1255,7 +1262,7 @@ fn esm_export(p: mut P, start: int, decos: [str]):
             ns = tok_text(&p)
             next(&p)
             next(&p)                             # from
-            spec = tok_text(&p)
+            spec = module_name(&p)
             next(&p)
             attr_start = p.ts
             skip_attributes(&p)

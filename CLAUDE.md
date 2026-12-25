@@ -62,5 +62,11 @@ Next, in this order:
 React refresh (`transform.react.refresh`, with `development` as in SWC) is `ts/refresh.tn`. Compared with SWC in real React
 over 22 edits, as ES modules and CommonJS: the same, but unnamed default exports update here and stay old with SWC.
 
+`node harness/cuts.mjs tests/fixtures --most 10` compiles half-typed code (files cut off anywhere): run it after changes to
+the parser. A crash there used to end `ternts serve`; now only the saved file gets an error (`read_saved` in serve.tn).
+
+A save in `ternts serve` is on screen in about 7 ms (Excalidraw, macOS): events/events_macos.tn hears of known files through
+kqueue, as FSEvents takes 11 ms. On Linux it's inotify with `poll`; that is compiled but wasn't run yet.
+
 Several suites at once: build first (`tern build main.tn -o /tmp/ternts`), then `TERNTS_BIN=/tmp/ternts node tests/run.mjs X &`
 for each; otherwise every run builds its own.

@@ -351,7 +351,7 @@ fn lex_tok(p: mut P):
                 while j < n and s.byte(j) != 125:   # \u{78}: an escaped character, braces and all
                     h = ((h * 33) ^ s.byte(j)) & 0xfffffff
                     j += 1
-                j += 1
+                j = min(j + 1, n)
                 continue
             break
         p.tok = T_NAME
@@ -383,6 +383,7 @@ fn lex_tok(p: mut P):
                 while j < n and s.byte(j) != 125:
                     j += 1                       # #\u{78}
             j += 1
+        j = min(j, n)
         p.tok = T_PRIV
         p.te = j
         p.pos = j

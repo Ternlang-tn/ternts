@@ -44,6 +44,10 @@ fn open_one(e: mut Events, root: str):
 fn add(e: mut Events, dir: str):
     pass
 
+# A file that is worth hearing of at once. (the system says so at once anyway.)
+fn file(e: mut Events, path: str):
+    pass
+
 # Waits for an event, at most `ms`: whether there was one.
 fn wait(e: mut Events, ms: int) bool:
     if len(e.hs) == 1:

@@ -965,7 +965,7 @@ fn class_member(p: mut P, info: mut ClassInfo, inits: mut [str], ctor_mark: mut 
     # a property
     if is_static and not is_declare and not is_abstract:
         p.class_statics = true
-    private = p.src.byte(key_start) == 35
+    private = key_start < p.n and p.src.byte(key_start) == 35
     keep = p.use_define or native
     acc = ""
     if is_accessor and not is_abstract and not is_declare and not native:
@@ -1048,7 +1048,7 @@ fn class_member(p: mut P, info: mut ClassInfo, inits: mut [str], ctor_mark: mut 
             if acc != "":
                 return Member(key, is_static, M_ACCESSOR, decos, no_params(), pt, true)
             return Member(key, is_static, M_PROP, decos, no_params(), pt, true)
-    decorated_key = acc == "" and len(decos) > 0 and p.src.byte(key_start) == 91 and not is_abstract and not is_declare
+    decorated_key = acc == "" and len(decos) > 0 and key_start < p.n and p.src.byte(key_start) == 91 and not is_abstract and not is_declare
     if keep and decorated_key and bracket_literal(key_text):
         key = key_text.trim()[1..len(key_text.trim()) - 1].trim()  # ["d"]: as it is, and "d" to __decorate
     elif keep and decorated_key:
