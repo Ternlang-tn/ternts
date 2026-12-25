@@ -147,22 +147,7 @@ fn make_dir(d: str):
 fn relative_imports(code: str, pr: ts.Project, key: str, full: bool) str:
     if not has_alias(code, pr, key):
         return code
-    t = ts.toks(code)
-    out: [str] = []
-    at = 0
-    for i in 1..len(t.kind):
-        if t.kind[i] != ts.T_STR:
-            continue
-        call = ts.t_op(t, i - 1, 40) and ts.t_op(t, i + 1, 41) and not ts.t_op(t, i - 3, 46) and (ts.t_is(code, t, i - 2, "require") or ts.t_is(code, t, i - 2, "import"))
-        if not call and not ts.t_is(code, t, i - 1, "from") and not ts.t_is(code, t, i - 1, "import"):
-            continue
-        to = relative(ts.t_str(code, t, i), pr, key, full)
-        if to != "":
-            out.push(code[at..t.a[i] + 1])
-            out.push(to)
-            at = t.b[i] - 1
-    out.push(code[at..])
-    return "".join(out)
+    return ts.renamed_imports(code, fn(spec) relative(spec, pr, key, full))
 
 # Whether some string of the code is an alias (most files have none, and aren't tokenized).
 fn has_alias(code: str, pr: ts.Project, key: str) bool:

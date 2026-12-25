@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
-import { createRequire } from 'node:module';
+import { createRequire, SourceMap } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { ROOT, tmpdir, wasmState, Results } from './lib.mjs';
 
@@ -35,8 +35,18 @@ export async function runSwc() {
     const t = (file, more) => { fs.writeFileSync(path.join(deep, file), 'export const a = 1 ** 2'); return swc.transformFileSync(path.join(deep, file), { cwd: dir, ...more }).code; };
     return is([t('a.ts').includes('exports.a = 1 ** 2'), t('b.mjs').includes('export const a = Math.pow(1, 2)'), t('a.ts', { module: { type: 'es6' } }).includes('export const a = 1 ** 2')], [true, true, true]) || refuses('ignored by .swcrc', () => t('skip.ts'));
   });
+  await test('jsc.paths', () => {
+    const dir = tmpdir('swc-paths'), put = (f, text = 'export const v = 1;') => { fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true }); fs.writeFileSync(path.join(dir, f), text); };
+    for (const f of ['src/app/one.ts', 'src/lib/index.ts', 'src/lib/two.ts', 'src/util/three.tsx', 'src/util/dir/index.ts', 'src/app/data.json']) put(f);
+    put('.swcrc', JSON.stringify({ jsc: { target: 'es2022', parser: { syntax: 'typescript' }, baseUrl: './src', paths: { '@app/*': ['app/*'], '@lib': ['lib/index.ts'], '@lib/*': ['lib/*'], 'u/*': ['none/*', 'util/*'] } }, module: { type: 'commonjs' }, sourceMaps: true }));
+    const names = (src, more) => Array.from(swc.transformSync(src, { filename: path.join(dir, 'src/app/main.ts'), cwd: dir, ...more }).code.matchAll(/(?:require\(|import\(|from |import )["']([^"']+)["']/g), (m) => m[1]);
+    const src = "import '@app/one'; import '@lib'; import '@lib/two.js'; import 'u/three'; import 'u/dir'; import 'util/dir'; import '@app/later'; import '@app/data.json'; import 'react'; import './rel'; export const f = () => import('@app/one'), s = '@app/one';";
+    const near = ['./one', '../lib', '../lib/two.js', '../util/three', '../util/dir', '../util/dir', './later', './data.json', 'react', './rel', './one'], full = ['./one.js', '../lib/index.js', '../lib/two.js', '../util/three.js', '../util/dir/index.js', '../util/dir/index.js', './later', './data.json', 'react', './rel', './one.js'];
+    const r = swc.transformSync("import { v } from '@app/one';\nexport const s = '@app/one', t = v;\nthrowing();", { filename: path.join(dir, 'src/app/main.ts'), cwd: dir }), at = r.code.split('\n').findIndex((l) => l.startsWith('throwing')), found = new SourceMap(JSON.parse(r.map)).findEntry(at, 0);
+    return is(names(src), near) || is(names(src, { module: { type: 'es6', resolveFully: true } }), full) || is([r.code.includes("'@app/one'"), found.originalLine], [true, 2]);
+  });
   await test('mistakes', () => refuses('a.ts:2', () => go('let a = 1;\nlet b = ;')));
-  for (const [what, jsc, more] of [['es5', { target: 'es5' }], ['plugins', { experimental: { plugins: [['x', {}]] } }], ['minify', {}, { minify: true }], ['paths', { paths: { '@/*': ['./*'] } }], ['env', {}, { env: { targets: 'defaults' } }], ['umd', {}, { module: { type: 'umd' } }], ['refresh', { transform: { react: { refresh: true } } }], ['globals', { transform: { optimizer: { globals: { vars: { A: '1' } } } } }]]) await test('refuses ' + what, () => refuses(what, () => go('1', jsc, more)));
+  for (const [what, jsc, more] of [['es5', { target: 'es5' }], ['plugins', { experimental: { plugins: [['x', {}]] } }], ['minify', {}, { minify: true }], ['env', {}, { env: { targets: 'defaults' } }], ['umd', {}, { module: { type: 'umd' } }], ['refresh', { transform: { react: { refresh: true } } }], ['globals', { transform: { optimizer: { globals: { vars: { A: '1' } } } } }]]) await test('refuses ' + what, () => refuses(what, () => go('1', jsc, more)));
   await test('refuses the rest', async () => { const said = []; for (const k of ['parse', 'minify', 'bundle', 'print']) await swc[k]('a').catch((e) => said.push(e.message.includes('not supported'))); return is(said, [true, true, true, true]) || refuses('not supported', () => swc.parseSync('a')); });
   return res;
 }

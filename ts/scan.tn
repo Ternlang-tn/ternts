@@ -287,6 +287,26 @@ fn url_of_meta(src: str, t: Toks, i: int) bool:
         return false
     return t_op(t, i + 4, 44) and t.kw[i + 5] == K_IMPORT and t_is(src, t, i + 7, "meta") and t_is(src, t, i + 9, "url") and t.mate[i + 2] >= i + 10 and t.mate[i + 2] <= i + 11
 
+# JavaScript with what it imports (import, export ... from, import(), require()) under other names: to() gives a name's new
+# one, or "" to leave it.
+fn renamed_imports(code: str, to: fn(str) str) str:
+    t = toks(code)
+    out: [str] = []
+    at = 0
+    for i in 1..len(t.kind):
+        if t.kind[i] != T_STR:
+            continue
+        call = t_op(t, i - 1, 40) and t_op(t, i + 1, 41) and not t_op(t, i - 3, 46) and (t_is(code, t, i - 2, "require") or t_is(code, t, i - 2, "import"))
+        if not call and not t_is(code, t, i - 1, "from") and not t_is(code, t, i - 1, "import"):
+            continue
+        name = to(t_str(code, t, i))
+        if name != "":
+            out.push(code[at..t.a[i] + 1])
+            out.push(name)
+            at = t.b[i] - 1
+    out.push(code[at..])
+    return "".join(out)
+
 fn add_dep(r: mut Scan, spec: str, kind: int):
     for d in r.deps:
         if d.spec == spec and d.kind == kind:

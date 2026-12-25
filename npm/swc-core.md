@@ -8,4 +8,4 @@ Tools that load SWC (Jest, NestJS, unplugin-swc, swc-loader, ...) use [ternts](h
 ```
 
 The JavaScript is what `tsc` writes, not what SWC does. Not supported, and refused with an error: SWC plugins, minifying,
-`env`, `jsc.paths`, targets below ES2015, UMD, AMD and SystemJS modules, and the syntax tree (`parse`, `print`).
+`env`, targets below ES2015, UMD, AMD and SystemJS modules, and the syntax tree (`parse`, `print`).

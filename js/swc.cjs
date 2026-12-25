@@ -33,15 +33,19 @@ function read(file) {
   return config;
 }
 
+// A config whose baseUrl counts from where it was written.
+const based = (c, dir) => c.jsc && (typeof c.jsc.baseUrl === 'string' || c.jsc.paths) ? { ...c, jsc: { ...c.jsc, baseUrl: path.resolve(dir, c.jsc.baseUrl || '.') } } : c;
+
 // The options for a file, its .swcrc's below those given; null when that says to leave it alone.
 function configured(options, file) {
   const { filename, cwd = process.cwd(), root = cwd, configFile, swcrc = true, ...given } = options;
-  let rc = null;
+  let rc = null, dir = cwd;
   if (typeof configFile === 'string') {
-    rc = read(path.resolve(cwd, configFile));
+    rc = read(path.resolve(cwd, configFile)), dir = path.dirname(path.resolve(cwd, configFile));
     if (!rc) throw new Error(`failed to read config file ${configFile}`);
   } else if (swcrc && configFile !== false && filename) {
-    for (let dir = path.dirname(file), top = path.resolve(root); ; dir = path.dirname(dir)) {
+    dir = path.dirname(file);
+    for (const top = path.resolve(root); ; dir = path.dirname(dir)) {
       rc = read(path.join(dir, '.swcrc'));
       if (rc || dir === top || dir === path.dirname(dir)) break;
     }
@@ -50,8 +54,9 @@ function configured(options, file) {
     const fits = (c) => (c.test === undefined || matches(c.test, file)) && (c.exclude === undefined || !matches(c.exclude, file));
     rc = [].concat(rc).find(fits);
     if (!rc) return null;
+    rc = based(rc, dir);
   }
-  return merged(rc || {}, given);
+  return merged(rc || {}, based(given, cwd));
 }
 
 // ---- SWC's options as ternts takes them: a tsconfig's
@@ -63,7 +68,6 @@ function translated(c, file) {
   if (jsc.experimental && jsc.experimental.emitIsolatedDts) cannot('`emitIsolatedDts` is not supported');
   if (c.plugin) cannot('`plugin` is not supported');
   if (c.minify) cannot('`minify` is not supported');
-  if (names(jsc.paths)) cannot('`jsc.paths` is not supported yet');
   if (react.refresh) cannot('`transform.react.refresh` is not supported; `ternts serve` has Fast Refresh of its own');
   if (names(t.constModules && t.constModules.globals)) cannot('`transform.constModules` is not supported');
   const g = t.optimizer && t.optimizer.globals;
@@ -90,6 +94,49 @@ function translated(c, file) {
   return { compilerOptions, esm: type !== 'commonjs', importMetaCjs: type === 'commonjs' && !mod.preserveImportMeta, jestHoist: !!(t.hidden && t.hidden.jest), ext: types ? (jsx ? '.tsx' : '.ts') : jsx ? '.jsx' : '.js', sourceMaps: c.sourceMaps };
 }
 
+// ---- jsc.paths and jsc.baseUrl
+const ENDS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.json', '.node', '.d.ts'];
+const isFile = (p) => { const s = fs.statSync(p, { throwIfNoEntry: false }); return !!s && s.isFile(); };
+// What a path without its ending names: [what to import it as, and in full], or null.
+function named(p) {
+  if (isFile(p)) { const bare = p.replace(/(\.d)?\.[cm]?tsx?$/, ''); return bare === p ? [p, p] : [path.basename(bare) === 'index' ? path.dirname(bare) : bare, bare + '.js']; }
+  if (/\.[cm]?jsx?$/.test(p) && ENDS.slice(0, 4).some((e) => isFile(p.replace(/\.[cm]?jsx?$/, '') + e))) return [p, p];      // ('./a.js' for a.ts)
+  const end = ENDS.find((e) => isFile(p + e));
+  if (end) return [p, p + (/tsx?$|\.jsx$/.test(end) ? '.js' : end)];
+  return ENDS.some((e) => isFile(path.join(p, 'index' + e))) ? [p, path.join(p, 'index.js')] : null;
+}
+
+// The file an alias means, as named() gives it. The longest pattern counts, one without a * first.
+function aliased(spec, base, paths) {
+  let best = null, rest = '';
+  for (const k of Object.keys(paths)) {
+    const star = k.indexOf('*');
+    if (star < 0) { if (k === spec) { best = k; rest = ''; break; } continue; }
+    if (spec.length >= k.length - 1 && spec.startsWith(k.slice(0, star)) && spec.endsWith(k.slice(star + 1)) && (best === null || star > best.indexOf('*'))) { best = k; rest = spec.slice(star, spec.length - (k.length - star - 1)); }
+  }
+  if (best !== null) {
+    const to = [].concat(paths[best]).map((t) => path.resolve(base, t.replace('*', () => rest)));
+    for (const p of to) { const n = named(p); if (n) return n; }
+    if (to.length === 1 && best !== '*') return [to[0], to[0]];           // (as SWC: it may be made later)
+  }
+  return named(path.resolve(base, spec));
+}
+
+// [alias, relative path ...] for the strings in src that are one; ternts changes only those that are imported.
+function renames(src, file, c) {
+  const { baseUrl, paths = {} } = c.jsc || {};
+  if (baseUrl === undefined) return [];
+  const full = !!(c.module && c.module.resolveFully), out = [];
+  for (const spec of new Set(Array.from(src.matchAll(/(['"])([^'"\n\\]+)\1/g), (m) => m[2]))) {
+    if (/^(\.\.?(\/|$)|\/|node:|[a-z]+:\/\/)/.test(spec) || /\s/.test(spec)) continue;
+    const to = aliased(spec, baseUrl, paths);
+    if (!to) continue;
+    const p = path.relative(path.dirname(file), to[full ? 1 : 0]).split(path.sep).join('/');
+    out.push(spec, /^\.\.?(\/|$)/.test(p) ? p : './' + p);
+  }
+  return out;
+}
+
 // ---- the API
 function transformSync(src, options = {}) {
   if (typeof src !== 'string') { if (Buffer.isBuffer(src)) src = src.toString(); else cannot('transforming a syntax tree is not supported; pass the source'); }
@@ -98,7 +145,7 @@ function transformSync(src, options = {}) {
   if (c === null) throw new Error(`cannot process file because it's ignored by .swcrc: ${file}`);
   const o = translated(c, file), name = path.basename(file), as = name.replace(/\.[cm]?[jt]sx?$/, '') + o.ext;     // (what the parser is told, not the file's name)
   let r;
-  try { r = transpiler({ compilerOptions: o.compilerOptions, jestHoist: o.jestHoist, importMetaCjs: o.importMetaCjs }).transform(src, as, { esm: o.esm, sourceMap: !!o.sourceMaps }); }
+  try { r = transpiler({ compilerOptions: o.compilerOptions, jestHoist: o.jestHoist, importMetaCjs: o.importMetaCjs }).transform(src, as, { esm: o.esm, sourceMap: !!o.sourceMaps, rename: renames(src, file, c) }); }
   catch (e) { throw e instanceof SyntaxError && e.message.startsWith(as + ':') ? Object.assign(new SyntaxError((options.filename || name) + e.message.slice(as.length)), { code: 'GenericFailure' }) : e; }
   if (!o.sourceMaps) return { code: r.code };
   const map = { ...r.map, sources: [c.sourceFileName || (options.filename ? options.filename : '<anon>')] };

@@ -106,14 +106,14 @@ function transpiler(options = {}) {
   const json = JSON.stringify(opts);
   if (cache.has(json)) return cache.get(json);
   const t = {
-    transform(src, file, { esm = false, sourceMap = false } = {}) {
+    transform(src, file, { esm = false, sourceMap = false, rename = [] } = {}) {      // rename: [name, other name ...] of what is imported
       // strings cross into wasm NUL-terminated, so swap NULs for an unused character and back
       let stand = null;
       if (src.includes('\0')) {
         for (let k = 0xF0000; stand === null || src.includes(stand); k++) stand = String.fromCodePoint(k);
         src = src.split('\0').join(stand);
       }
-      let [err, code, map] = load().transpile(src, file, esm, sourceMap, json);
+      let [err, code, map] = load().transpile(src, file, esm, sourceMap, rename.length ? `${json.slice(0, -1)}${json === '{}' ? '' : ','}"$rename":${JSON.stringify(rename)}}` : json);
       if (stand) code = code.split(stand).join('\0');
       if (err) throw new SyntaxError(`${file}:${err}`);
       let m = null;

@@ -8,6 +8,10 @@ export fn transpile(src: str, file: str, esm: bool, want_map: bool, options: str
     o = opts_for(options, file)
     o.esm = esm
     r = ts.transpile_with(src, o, ts.empty_project(), "")
+    names = renames(options)
+    if len(names) > 0:
+        r.head = ts.renamed_imports(r.head, fn(spec) names.get(spec, ""))
+        r.code = ts.renamed_imports(r.code, fn(spec) names.get(spec, ""))
     code = r.head + r.code
     m = ""
     if want_map and r.err == "":
@@ -40,6 +44,20 @@ fn opts_for(options: str, file: str) ts.Opts:
     o.tsx = file.ends_with(".tsx") or file.ends_with(".jsx")
     o.file_name = file
     return o
+
+# "$rename": what imports are to be called instead, [from, to, from, to ...] (js/swc.cjs finds the files that aliases mean)
+fn renames(options: str) {str: str}:
+    out: {str: str} = {}
+    if not options.contains("\"$rename\":"):
+        return out
+    match json.parse(options):
+        Ok(v):
+            xs = v.field("$rename").elems()
+            for i in 0..len(xs) / 2:
+                out[xs[i * 2].str_or("")] = xs[i * 2 + 1].str_or("")
+        Err(e):
+            pass
+    return out
 
 fn base_name(p: str) str:
     k = len(p) - 1
