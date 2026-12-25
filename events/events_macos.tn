@@ -89,11 +89,13 @@ fn open(roots: [str]) Events:
 fn none() Events:
     return Events(false, null, null, null, -1, null, null, {}, {}, [])
 
-# A directory below a root (one made later, too); only Linux needs to be told.
+# A directory below a root (one made later, too): what comes and goes in it is heard of at once, and also where FSEvents
+# says nothing, in one linked from elsewhere.
 fn add(e: mut Events, dir: str):
-    pass
+    listen(&e, dir, MOST_FILES + MOST_DIRS)
 
 const MOST_FILES = 2000          # (a process may have some 10,000 open, and there may be many of these)
+const MOST_DIRS = 1000           # (more than the files get, so those can't use up all there is)
 const OPEN_EVENTS = 0x01008000   # O_EVTONLY | O_CLOEXEC: doesn't keep its disk from being ejected
 const FILE_CHANGED = 0x27        # NOTE_DELETE | NOTE_WRITE | NOTE_EXTEND | NOTE_RENAME
 const FILE_GONE = 0x21           # NOTE_DELETE | NOTE_RENAME
@@ -101,7 +103,10 @@ const KEVENT = 32                # the size of one, on 64 bits
 
 # A file below a root that is worth hearing of at once.
 fn file(e: mut Events, path: str):
-    if not e.on or path in e.files or len(e.files) >= MOST_FILES:
+    listen(&e, path, MOST_FILES)
+
+fn listen(e: mut Events, path: str, most: int):
+    if not e.on or path in e.files or len(e.files) >= most:
         return
     if e.q < 0:
         e.q = kqueue()
@@ -150,7 +155,7 @@ fn drain(e: mut Events):
         if n < 64:
             break
     for path in again:
-        file(&e, path)
+        listen(&e, path, MOST_FILES + MOST_DIRS)
     CFFileDescriptorEnableCallBacks(e.port, 1)
 
 # Waits for an event, at most `ms`: whether there was one.
