@@ -37,7 +37,7 @@ fn replaced(src: str, module: bool, defs: {str: str}, kinds: {str: str}) Min:
         v = defs[s]
         cuts.push((p.n[r].p, n.c if n.k == INDEX else n.p + len(p.names[n.t]), s + ": " + v if x in short else v))
     if len(cuts) == 0:
-        return Min(src, "", "", [])
+        return Min(src, "", "", [], {})
     cuts = cuts.sort_by(fn(c) c.0)
     out: [str] = []
     at = 0
@@ -49,4 +49,4 @@ fn replaced(src: str, module: bool, defs: {str: str}, kinds: {str: str}) Min:
         out.push(s)
         at = b
     out.push(src[at..])
-    return Min("".join(out), "", "", [])
+    return Min("".join(out), "", "", [], {})

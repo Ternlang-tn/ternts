@@ -43,8 +43,8 @@ Tools in `harness/min/` (copy `mincheck.tn` to the root and `tern build mincheck
 names, d NODE_ENV=production, m map, a ASCII.
 
 It is reached through `js/swc.cjs` (`minify`, `minifySync`, `minify: true`, `jsc.minify`, `optimizer.globals`) and
-`ternts build --minify` (class names are kept where decorators need them). What isn't done (`mangle.props`, name caches)
-throws an error that says so. The `minify` suite runs each case before and after minifying: add one for every new rule.
+`ternts build --minify` (class names are kept where decorators need them). `mangle.props` (min/props.tn) needs a `regex` and renames
+quoted uses too, which SWC leaves; a name cache holds the names of properties, for several files. The `minify` suite runs each case before and after minifying: add one for every new rule.
 
 Other options were compared with @swc/core 1.16.12 one by one (`asked()`, tests/swc.mjs); an unknown one is an error, as in SWC.
 terser-webpack-plugin's `swcMinify` works with it, licence files too. NestJS's own packages, built with `--minify`, serve the
@@ -60,7 +60,7 @@ Next, in this order:
    strict (axe-core has one). Tried
    without gain: constants on the left of `===`. A function used once is only moved to where it's used if that
    doesn't make it more often (not into a loop or another function), which SWC does.
-2. SWC's compiled plugins can't run: say so. `mangle.props`, name caches, `module.lazy`, `emitIsolatedDts` throw errors.
+2. SWC's compiled plugins can't run: say so. `emitIsolatedDts`, `mangle.ie8` and ES5 targets throw errors.
 
 Comments that tools read stay (`kept_comment`, ts/core.tn), only where those tools look: `/*#__PURE__*/` before a call, webpack's
 and Vite's in `import(...)`, `istanbul`/`c8`/`v8 ignore` before statements, licences between statements. Every other place is
@@ -76,6 +76,9 @@ modules: the same. `module.globals` works as SWC documents it (SWC 1.16.12 itsel
 
 SystemJS (`js/system.cjs`) is made of the ES module ternts wrote, by edits to its text. In SystemJS itself 365 of Test262's 454 module
 tests pass, 344 with SWC's output; the rest is what SystemJS can't do (names used before their declaration, the module object).
+
+`module.lazy` (`js/lazy.cjs`) is made of the CommonJS output in the same way (`js/edits.cjs`): `y_1` becomes a function that loads `y` when
+it's first called. `true` is for packages, not for relative paths, as in SWC; a list names what waits. What is exported again waits too.
 
 React refresh (`transform.react.refresh`, with `development` as in SWC) is `ts/refresh.tn`. Compared with SWC in real React
 over 22 edits, as ES modules and CommonJS: the same, but unnamed default exports update here and stay old with SWC.

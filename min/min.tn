@@ -22,15 +22,17 @@ struct Ask:
     only: {str: bool}                            # and these, as they're written
     list: bool                                   # say which there were (Min.comments)
     ascii: bool
+    props: {str: str}                            # properties to rename (props.tn): their new names, or "" for any
 
 fn ask() Ask:                                    # what is usually wanted, for a module
-    return Ask(true, false, false, false, 0, true, true, {}, false, false, false, {}, false, false, {}, {}, 1, {}, false, false)
+    return Ask(true, false, false, false, 0, true, true, {}, false, false, false, {}, false, false, {}, {}, 1, {}, false, false, {})
 
 struct Min:
     code: str
     err: str
     map: str
     comments: [str]
+    props: {str: str}                            # which names those got
 
 # The tree of src; p.err says why there's none.
 fn read(src: str, module: bool, every: bool, root: mut int) P:
@@ -91,6 +93,9 @@ fn minify(src: str, a0: Ask, want_map: bool, inner: str) Min:
         if p.err != "":
             return failed(p.err)
         m = resolve(&p, root, whole, a)
+    props: {str: str} = {}
+    if len(a.props) > 0:
+        props = short_props(&p, a.props)
     names: [int] = []
     if a.rename:
         short = a.top_names > 0 or (a.top_names == 0 and a.module)
@@ -115,10 +120,10 @@ fn minify(src: str, a0: Ask, want_map: bool, inner: str) Min:
     map = ""
     if want_map:
         map = map_of(code, len(head), o.marks, src, inner, p.names)
-    return Min(code, "", map, said)
+    return Min(code, "", map, said, props)
 
 fn failed(err: str) Min:
-    return Min("", err, "", [])
+    return Min("", err, "", [], {})
 
 # The same for what ts.transpile made of a file: its head and the rest.
 fn minify_made(head: str, code: str, a0: Ask, esm: bool, want_map: bool, inner: str) Min:

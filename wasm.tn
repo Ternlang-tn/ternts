@@ -70,7 +70,7 @@ export fn minify(src: str, file: str, want_map: bool, options: str) str:
         return f"{len(NO_OPTIONS)} 0 0 0\n" + NO_OPTIONS
     q = min.minify(src, a, want_map, "")
     m = ts.map_json(q.map, base_name(file), base_name(file)) if want_map and q.err == "" else ""
-    said = json.encode(q.comments) if a.list else ""
+    said = f"[{json.encode(q.comments)},{json.encode(q.props)}]" if a.list or len(a.props) > 0 else ""
     return f"{len(q.err)} {len(q.code)} {len(m)} {len(said)}\n" + q.err + q.code + m + said
 
 # options: the tsconfig's compilerOptions as JSON with `extends` merged (used when "$project"

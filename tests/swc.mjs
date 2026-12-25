@@ -114,7 +114,7 @@ export async function runSwc() {
     return is([m.sources, m.sourcesContent, e.originalLine, e.originalColumn, e.name], [['<anon>'], [src], 1, 9, 'first']) || is(['sourcesContent' in JSON.parse(swc.minifySync(src, { sourceMap: true, inlineSourcesContent: false }).map), JSON.parse(swc.minifySync({ 'a.js': src }, { sourceMap: true }).map).sources, 'map' in swc.minifySync(src)], [false, ['a.js'], false]);
   });
   await test('minify: async, Buffer, Compiler', async () => is([(await swc.minify(Buffer.from('x( 1 )'))).code, new swc.Compiler().minifySync('x( 1 )').code], ['x(1);', 'x(1);']));
-  for (const [what, o, extras] of [['mangle.props', { mangle: { props: { regex: '^_' } } }], ['compress.foo', { compress: { foo: 1 } }], ['`foo`', { foo: 1 }], ['name caches', {}, { mangleNameCache: {} }], ['sourceMap', { sourceMap: { content: '' } }]]) await test('minify refuses ' + what, () => refuses(what, () => swc.minifySync('x', o, extras)));
+  for (const [what, o, extras] of [['needs a `regex`', { mangle: { props: {} } }], ['compress.foo', { compress: { foo: 1 } }], ['`foo`', { foo: 1 }], ['mangleNameCache', {}, { mangleNameCache: {} }], ['sourceMap', { sourceMap: { content: '' } }]]) await test('minify refuses ' + what, () => refuses(what, () => swc.minifySync('x', o, extras)));
   await test('transform with minify', () => {
     const s = 'const long: number = 1; export function f(first: number) { return first + long + long } class Aa {} x(Aa, Aa)', m = (jsc, more) => go(s, jsc, { module: { type: 'es6' }, minify: true, ...more }).code, on = { minify: { compress: true, mangle: true } };
     return is([m({}), m({ minify: {} }), m({ minify: { mangle: true } }), m(on), m({ minify: { ...on.minify, keep_classnames: true } }), m(on, { minify: false })],
@@ -130,6 +130,19 @@ export async function runSwc() {
   });
   for (const [what, jsc, more] of [['es5', { target: 'es5' }], ['plugins', { experimental: { plugins: [['x', {}]] } }], ['env.mode', { target: undefined }, { env: { targets: { chrome: '100' }, mode: 'usage' } }], ['needs ES5', { target: undefined }, { env: { targets: { ie: '11' } } }], ['is not known', { target: undefined }, { env: { targets: { rhino: '1' } } }], ['together', {}, { env: { targets: { node: '18' } } }]]) await test('refuses ' + what, () => refuses(what, () => go('1', jsc, more)));
   await test('imports of a JavaScript file stay', () => is(["a.js", "a.ts"].map((filename) => /from "y"/.test(swc.transformSync('import {x} from "y"; let a = 1', { filename, swcrc: false }).code)), [true, false]));
+  await test('minify: mangle.props', () => {
+    const src = 'class A{_one=1;two=2;_get(o){return this._one+o.two+this["_one"]+(o?._opt??0)}static _s=3;get length(){return 5}}const {_one,_one:z,_d=1}=new A,_short=7,o={_one:1,"_quoted":3,_short,_opt:4,two:2};Object.defineProperty(o,"_dd",{value:8});out=[new A()._get(o),A._s,_one,z,_d,o._quoted,o._short,"_one"in o,o._dd,o.two,new A().length,o.__proto__===Object.prototype]';
+    const run = (code) => { const c = vm.createContext({}); vm.runInContext(code, c); return JSON.parse(JSON.stringify(c.out)); }, want = run(src);
+    const all = [{}, { compress: false }].map((o) => min(src, { ...o, mangle: { props: { regex: '^_' } } })), kept = min(src, { mangle: { props: { regex: /^_/, reserved: ['_dd'], keep_quoted: true } } });
+    return is([...all, kept].map(run), [want, want, want]) || is([...all.map((c) => /_(get|opt|quoted|dd)\b/.test(c)), /_one/.test(kept), /_get|_opt/.test(kept), /_dd/.test(kept)], [false, false, true, false, true]);
+  });
+  await test('minify: names of properties shared by files', () => { const mangleNameCache = swc.experimental_newMangleNameCache(), go2 = (s) => swc.minifySync(s, { mangle: { props: { regex: '^_' } } }, { mangleNameCache }).code; return is([go2('a._x = 1; a._y = a._y'), go2('b(c._new, c._y, c._x)')], ['a.t=1,a.e=a.e;', 'b(c.n,c.e,c.t);']); });
+  await test('module.lazy', () => {
+    const src = "import { one } from 'one'; import two from './two'; import * as three from 'three'; import 'side'; export { four } from 'four'; import { unused } from 'gone';\nlog('begun');\nexport function f() { return [one(), one.name, { three }.three.x, typeof two]; }\nexport { two };";
+    const ran = (lazy, more = {}) => { const order = [], m = { exports: {} }, mods = { one: { one: function one() { return this === undefined; } }, './two': { __esModule: true, default: 2 }, three: { x: 3 }, side: {}, four: { four: 4 } }; vm.runInNewContext(`"use strict";(function(exports,require){${go(src, more.jsc || {}, { module: { type: 'commonjs', lazy }, ...more.top }).code}\n})`, { log: (x) => order.push(x) })(m.exports, (x) => { order.push(x); return mods[x]; }); order.push('-'); return [JSON.parse(JSON.stringify([m.exports.f(), m.exports.f()[2], m.exports.four, m.exports.two])), order]; };
+    const values = [[true, 'one', 3, 'number'], 3, 4, 2], short = { jsc: { minify: { compress: true, mangle: true } }, top: { minify: true } };
+    return is([ran(true), ran(true, short), ran(['./two']), ran(false)], [[values, ['./two', 'side', 'begun', '-', 'one', 'three', 'four']], [values, ['./two', 'side', 'begun', '-', 'one', 'three', 'four']], [values, ['one', 'three', 'side', 'four', 'begun', '-', './two']], [values, ['one', './two', 'three', 'side', 'four', 'begun', '-']]]);
+  });
   // ---- SystemJS, with as much of a loader as that takes
   const systemjs = async (files, more = {}) => {
     const made = {}, order = [];

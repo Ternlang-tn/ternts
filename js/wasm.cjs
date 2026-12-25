@@ -109,7 +109,7 @@ function withoutNuls(src, run) {
 function minify(src, file, { sourceMap = false, ...options } = {}) {
   const [err, code, map, said] = withoutNuls(src, (text) => load().minify(text, file, sourceMap, JSON.stringify(options)));
   if (err) throw new SyntaxError(`${file}:${err}`);
-  return { code, map: map ? JSON.parse(map) : null, comments: said ? JSON.parse(said) : [] };
+  return { code, map: map ? JSON.parse(map) : null, comments: said ? JSON.parse(said)[0] : [], props: said ? JSON.parse(said)[1] : {} };
 }
 
 function transpiler(options = {}) {

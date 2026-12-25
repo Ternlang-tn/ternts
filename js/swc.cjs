@@ -138,7 +138,8 @@ function translated(c, file, src) {
   const type = mod.type || 'es6';
   if (!['commonjs', 'es6', 'nodenext', 'umd', 'amd', 'systemjs'].includes(type)) cannot(`\`module.type\` ${type} is not supported`);
   const esm = type === 'es6' || type === 'nodenext' || type === 'systemjs', script = c.isModule !== undefined && c.isModule !== true;
-  if (mod.lazy) cannot('`module.lazy` is not supported');
+  if (mod.lazy && type !== 'commonjs') cannot('`module.lazy` is for `module.type` commonjs');
+  const late = mod.lazy && !script ? Array.isArray(mod.lazy) ? (from) => mod.lazy.includes(from) : (from) => !from.startsWith('.') : null;
   const runtime = react.runtime || 'classic';
   const compilerOptions = {
     target: target === 'es2023' || target === 'es2024' ? 'es2022' : target,
@@ -155,7 +156,7 @@ function translated(c, file, src) {
   const { types, jsx } = parserOf(c, file);
   const wrap = script ? undefined : type === 'umd' ? { kind: 1, name: path.parse(file).name, globals: mod.globals || {} } : type === 'amd' ? { kind: 2, id: mod.moduleId || amdName(src) } : undefined;
   const system = type === 'systemjs' && !script ? { jsx, keepDynamic: !!mod.ignoreDynamic, keepMeta: !!mod.preserveImportMeta } : null;
-  return { compilerOptions, esm, wrap, system, keepDynamic: type === 'umd' || !!mod.ignoreDynamic, importMetaCjs: (type === 'commonjs' || type === 'amd') && !mod.preserveImportMeta, jestHoist: !!(t.hidden && t.hidden.jest), ext: types ? (jsx ? '.tsx' : '.ts') : jsx ? '.jsx' : '.js', sourceMaps: c.sourceMaps, refresh, defs: globals(t.optimizer && t.optimizer.globals) };
+  return { compilerOptions, esm, wrap, system, late, jsx, keepDynamic: type === 'umd' || !!mod.ignoreDynamic, importMetaCjs: (type === 'commonjs' || type === 'amd') && !mod.preserveImportMeta, jestHoist: !!(t.hidden && t.hidden.jest), ext: types ? (jsx ? '.tsx' : '.ts') : jsx ? '.jsx' : '.js', sourceMaps: c.sourceMaps, refresh, defs: globals(t.optimizer && t.optimizer.globals) };
 }
 
 // ---- minifying: SWC's options as min/min.tn's Ask
@@ -198,11 +199,37 @@ function fitting(src, test) {
   return only;
 }
 
+// `mangle.props`: which names in src are to go, for props.tn (with those that a cache has for them). Never those of the
+// language's own objects; so there has to be a pattern, as nothing here knows the browser's.
+let builtin = null;
+const PROPS = ['reserved', 'undeclared', 'builtins', 'keep_quoted', 'keepQuoted', 'debug', 'regex'];
+function shortened(props, src, cache) {
+  if (!props) return {};
+  if (!isObject(props)) cannot('`mangle.props` must be an object');
+  for (const k of Object.keys(props)) if (!PROPS.includes(k)) cannot(`\`mangle.props.${k}\` is not an option of \`minify\``);
+  const { regex } = props;
+  if (!regex) cannot('`mangle.props` needs a `regex`: which properties are the program\'s own cannot be told without');
+  if (props.debug) cannot('`mangle.props.debug` is not supported');
+  const test = regex instanceof RegExp ? new RegExp(regex.source, regex.flags.replace(/[gy]/g, '')) : new RegExp(typeof regex === 'string' ? regex : regex.source || cannot('`mangle.props.regex` must be a pattern'));
+  if (!builtin) {
+    builtin = new Set(['constructor', 'prototype', 'default', '__esModule']);
+    for (const k of Object.getOwnPropertyNames(globalThis)) {
+      builtin.add(k);
+      const v = /^[A-Z]/.test(k) || k === 'console' || k === 'globalThis' ? globalThis[k] : null;
+      for (const o of [v, v && v.prototype]) if (o && (typeof o === 'object' || typeof o === 'function')) for (const x of Object.getOwnPropertyNames(o)) builtin.add(x);
+    }
+  }
+  const kept = new Set(props.reserved || []), quoted = props.keep_quoted || props.keepQuoted ? new Set(Array.from(src.matchAll(/(["'])([\w$]+)\1/g), (m) => m[2])) : null, out = {};
+  for (const [k] of src.matchAll(/[\p{ID_Start}$_][\p{ID_Continue}$]*/gu)) if (!(k in out) && test.test(k) && !kept.has(k) && !(quoted && quoted.has(k)) && (props.builtins || !builtin.has(k))) out[k] = (cache && cache[k]) || '';
+  // (what the cache gave to others is taken here too)
+  if (cache) for (const k in cache) out[k] = cache[k];
+  return out;
+}
+
 // always: minify() itself, which compresses and mangles unless told not to; in `jsc.minify` both are to be asked for.
-function asked(m, src, always) {
+function asked(m, src, always, cache) {
   known(m, '');
   const compress = part(m.compress, 'compress.', always), mangle = part(m.mangle, 'mangle.', always), format = m.format || m.output || {};
-  if (mangle && mangle.props) cannot('`mangle.props` is not supported');
   if (mangle && mangle.ie8) cannot('`mangle.ie8` is not supported');
   const defs = {};
   for (const [k, v] of Object.entries(either(compress, 'global_defs') || {})) {
@@ -220,7 +247,7 @@ function asked(m, src, always) {
     reserved: setOf(either(mangle, 'reserved'), 'mangle.reserved'), pure: setOf(either(compress, 'pure_funcs'), 'compress.pure_funcs'),
     retain: setOf([].concat(either(compress, 'top_retain') || []), 'compress.top_retain'),
     comments: comments instanceof RegExp ? 0 : comments, only: comments instanceof RegExp ? fitting(src, comments) : {},
-    ascii: !!either(format, 'asciiOnly', 'ascii_only'),
+    props: shortened(mangle && mangle.props, src, cache), ascii: !!either(format, 'asciiOnly', 'ascii_only'),
   };
 }
 
@@ -247,19 +274,23 @@ function minifySync(src, options = {}, extras = {}) {
     [[name, src]] = all;
   }
   if (typeof src !== 'string') cannot('`minify` takes the source, or { name: source }');
-  if (extras && extras.mangleNameCache) cannot('name caches (`mangleNameCache`) are not supported');
-  const o = options || {}, ask = asked(o, src, true), take = which(o.extractComments, 'extractComments'), format = o.format || o.output || {};
+  const o = options || {}, cache = (extras && extras.mangleNameCache) || null;
+  if (cache && !(cache instanceof NameCache)) cannot('`mangleNameCache` must come from `experimental_newMangleNameCache()`');
+  const ask = asked(o, src, true, cache && cache.props), take = which(o.extractComments, 'extractComments'), format = o.format || o.output || {};
   if (o.sourceMap && o.sourceMap !== true) cannot('`sourceMap` must be a boolean');
   if (![undefined, null, true, false, 'unknown'].includes(o.module)) cannot("`module` must be a boolean or 'unknown'");
   let r;
   try { r = shorten(src, name, { ...ask, module: o.module === true, guess: o.module === 'unknown', list: take !== 0, sourceMap: !!o.sourceMap }); }
   catch (e) { throw e instanceof SyntaxError ? Object.assign(e, { code: 'GenericFailure' }) : e; }
+  if (cache) Object.assign(cache.props, r.props);
   const head = format.preamble ? String(format.preamble).replace(/\n?$/, '\n') : '', bang = head && /^#!.*\n?/.exec(r.code);
   const out = { code: head ? (bang ? bang[0] + head + r.code.slice(bang[0].length) : head + r.code) : r.code };
   if (o.sourceMap) out.map = JSON.stringify({ version: 3, sources: [name], ...(o.inlineSourcesContent === false ? {} : { sourcesContent: [src] }), names: r.map.names, mappings: ';'.repeat(head.split('\n').length - 1) + r.map.mappings });
   if (take !== 0) out.extractedComments = r.comments.filter((t) => take === 2 || (take === 1 ? licence(t) : take.test(inside(t))));
   return out;
 }
+// Names that several calls of minify() share: of properties. (Names of variables stay in their file.)
+class NameCache { constructor() { Object.defineProperty(this, 'props', { value: {} }); } }
 const minify = async (src, options, extras) => minifySync(src, options, extras);
 
 // ---- jsc.paths and jsc.baseUrl
@@ -359,10 +390,11 @@ function transformSync(input, options = {}) {
   const o = translated(c, file, origin ? origin.src : src), name = path.basename(file), as = name.replace(/\.[cm]?[jt]sx?$/, '') + o.ext;     // (what the parser is told, not the file's name)
   const ask = askedOf(c, src);
   let r;
-  try { r = transpiler({ compilerOptions: o.compilerOptions, jestHoist: o.jestHoist, importMetaCjs: o.importMetaCjs, wrap: o.wrap, keepDynamic: o.keepDynamic, defs: o.defs, refresh: o.refresh, minify: o.system ? null : ask }).transform(src, as, { esm: o.esm, sourceMap: !!o.sourceMaps, rename: renames(src, file, c) }); }
+  try { r = transpiler({ compilerOptions: o.compilerOptions, jestHoist: o.jestHoist, importMetaCjs: o.importMetaCjs, wrap: o.wrap, keepDynamic: o.keepDynamic, defs: o.defs, refresh: o.refresh, minify: o.system || o.late ? null : ask }).transform(src, as, { esm: o.esm, sourceMap: !!o.sourceMaps, rename: renames(src, file, c) }); }
   catch (e) { throw e instanceof SyntaxError && e.message.startsWith(as + ':') ? Object.assign(new SyntaxError((options.filename || name) + e.message.slice(as.length)), { code: 'GenericFailure' }) : e; }
-  if (o.system) {                                 // (SystemJS is made of the ES module, and only then written short)
-    const m = require('./system.cjs').system(r.code, o.sourceMaps ? r.map.mappings : null, o.system);
+  if (o.system || o.late) {                       // (made of the module ternts wrote, and only then written short)
+    const was = o.sourceMaps ? r.map.mappings : null;
+    const m = o.system ? require('./system.cjs').system(r.code, was, o.system) : require('./lazy.cjs').lazy(r.code, was, o.late, new Set(Array.from(src.matchAll(/([\w$]+)\s*=\s*require\s*\(/g), (x) => x[1])), o.jsx);
     r = { code: m.code, map: o.sourceMaps ? { ...r.map, mappings: m.mappings } : null };
     if (ask) {
       const least = shorten(r.code, as, { ...ask, whole: false, module: false, guess: false, sourceMap: !!o.sourceMaps });
@@ -411,5 +443,5 @@ exports.DEFAULT_EXTENSIONS = DEFAULT_EXTENSIONS;
 exports.version = '1.15.32';     // the version of @swc/core this follows
 exports.plugins = (list) => (program) => list.reduce((m, one) => one(m), program);
 exports.getBinaryMetadata = () => ({ target: undefined });
-exports.experimental_newMangleNameCache = () => cannot('name caches are not supported');
+exports.experimental_newMangleNameCache = () => new NameCache();
 exports.__experimental_registerGlobalTraceConfig = () => {};

@@ -1,0 +1,67 @@
+# Short names for properties (SWC's and terser's `mangle.props`): for those that Ask.props has, wherever they stand as a name:
+# a.b, keys, a["b"], "b" in a, Object.defineProperty(a, "b"). Which ones that may be done to only who asks can know.
+
+# want: property -> its short name, when it has one already (from another file), or "". Gives those that were found.
+fn short_props(p: mut P, want: {str: str}) {str: str}:
+    at: [int] = []                               # nodes to change
+    count: {str: int} = {}
+    order: [str] = []
+    taken: {str: bool} = {"constructor": true, "prototype": true, "__proto__": true}
+    for _, s in want:
+        if s != "":
+            taken[s] = true
+    for i, n in p.n:
+        k = -1
+        match n.k:
+            MEMBER:
+                k = i
+            INDEX | CALL | BINARY | PROP | METHOD | FIELD:
+                k = named_by(p, n)
+            _:
+                pass
+        if k < 0:
+            continue
+        w = p.names[p.n[k].t]
+        if not (w in want):
+            taken[w] = true
+            continue
+        at.push(k)
+        if not (w in count):
+            order.push(w)
+            count[w] = 0
+        count[w] += 1
+    order = order.sort_by(fn(w) 0 - count[w])
+    out: {str: str} = {}
+    next_name = 0
+    for w in order:
+        s = want[w]
+        while s == "":
+            s = nth_name(next_name)
+            next_name += 1
+            if s in taken:
+                s = ""
+        out[w] = s
+    for k in at:
+        p.n[k].t = atom(&p, out[p.names[p.n[k].t]])
+        if p.n[k].k == STR and p.n[k].a == 0:
+            p.n[k].a = 34
+    return out
+
+# The node with the name of a property, for those that have it in another; -1: none.
+fn named_by(p: P, n: Node) int:
+    k = -1
+    match n.k:
+        INDEX:
+            k = n.b
+        CALL:                                    # Object.defineProperty(a, "b", ...)
+            f = p.n[n.a]
+            if f.k == MEMBER and p.names[f.t] == "defineProperty" and n.l >= 0 and len(p.ls[n.l]) > 1:
+                k = p.ls[n.l][1]
+        BINARY:
+            if p.names[n.t] == "in":
+                k = n.a
+        _:
+            k = n.a
+            if p.n[k].k == KEY and n.d & P_COMPUTED == 0:
+                return k
+    return k if k >= 0 and p.n[k].k == STR else -1

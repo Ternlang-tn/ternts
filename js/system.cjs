@@ -3,7 +3,7 @@
 // comments and source maps do too: what the top level declares becomes variables of the function around it, imports are
 // assigned by the setters, and whatever assigns an exported name tells _export.
 const { parse } = require('./ast.cjs');
-const { lines, vlq } = require('./print.cjs');
+const { Edits } = require('./edits.cjs');
 
 const quote = JSON.stringify;
 const bare = (e) => { while (e.type === 'ParenthesisExpression') e = e.expression; return e; };
@@ -21,19 +21,10 @@ function targets(p, out = []) {
   return out;
 }
 
-class Module {
+class Module extends Edits {
   constructor(src, options) {
-    this.src = src;
+    super(src);
     this.options = options;
-    this.at = (n) => n - 1;                        // a span's place in src
-    if (/[^\x00-\x7f]/.test(src)) {
-      const places = new Uint32Array(Buffer.byteLength(src) + 1);
-      let b = 0, i = 0;
-      for (const c of src) { const n = c.codePointAt(0), size = n < 128 ? 1 : n < 2048 ? 2 : n < 65536 ? 3 : 4; places[b] = i; b += size; i += c.length; }
-      places[b] = i;
-      this.at = (n) => places[n - 1];
-    }
-    this.before = new Map(); this.after = new Map(); this.cuts = [];
     this.vars = new Set(); this.moved = []; this.deps = new Map();
     this.exported = new Map(); this.first = [];        // a local name's exports; what is exported from the start
     this.wait = false; this.kept = false;
@@ -41,14 +32,6 @@ class Module {
     while (['_export', '_context', '_module', '_old', '_star'].some((x) => src.includes(x + end))) end += '_';
     this.name = (s) => s + end;
   }
-  start(n) { return this.at(n.span.start); }
-  end(n) { return this.at(n.span.end); }
-  put(n, open, close) {
-    const a = this.start(n), b = this.end(n);
-    this.before.set(a, (this.before.get(a) || '') + open);
-    this.after.set(b, close + (this.after.get(b) || ''));
-  }
-  cut(a, b, text = '') { this.cuts.push([a, b, text]); }
 
   // ---- exports
   is(n) { return n.ctxt === 2 && this.exported.has(n.value) && !this.imported.has(n.value); }
@@ -96,9 +79,7 @@ class Module {
     let place = 0;
     for (const m of this.moved.sort((a, b) => a.start - b.start)) { whole.push([place, m.start]); place = m.end; }
     whole.push([place, this.src.length]);
-    this.out = ''; this.slices = [];
-    this.cuts.sort((a, b) => a[0] - b[0]);
-    this.places = [...new Set([...this.before.keys(), ...this.after.keys()])].sort((a, b) => a - b);
+    this.ready();
     const vars = [...this.vars].filter((v) => !functions.has(v));
     if (this.old) vars.push(this.name('_old'));
     this.out += `System.register([${[...this.deps.keys()].map(quote).join(', ')}], function (${out}, ${this.name('_context')}) {\n    "use strict";\n`;
@@ -125,23 +106,6 @@ class Module {
     // (what the file exports itself counts, not another module's)
     if (star) s += `\n                var ${all} = {};\n                for (var name in ${from}) if (${quote(['default', '__esModule', ...named])}.indexOf(name) < 0) ${all}[name] = ${from}[name];\n                ${out}(${all});`;
     return `function (${from}) {${s}\n            }`;
-  }
-  render(a, b) {
-    let i = a, c = this.cuts.findIndex((x) => x[0] >= a);
-    if (c < 0) c = this.cuts.length;
-    const upTo = (end) => { if (end > i) { this.slices.push([i, end, this.out.length]); this.out += this.src.slice(i, end); i = end; } };
-    let low = 0, high = this.places.length;
-    while (low < high) { const m = (low + high) >> 1; if (this.places[m] < a) low = m + 1; else high = m; }
-    for (;;) {
-      const p = low < this.places.length && this.places[low] <= b ? this.places[low] : Infinity, cut = c < this.cuts.length && this.cuts[c][0] < b ? this.cuts[c] : null;
-      if (p === Infinity && !cut) break;
-      if (cut && cut[0] < p) { upTo(cut[0]); this.out += cut[2]; i = Math.max(i, cut[1]); c++; continue; }
-      upTo(p);
-      if (p > a) this.out += this.after.get(p) || '';
-      if (p < b) this.out += this.before.get(p) || '';
-      low++;
-    }
-    upTo(b);
   }
   gone(s) { let b = this.end(s); if (this.src[b] === '\n') b++; this.cut(this.start(s), b); }
 
@@ -272,33 +236,10 @@ class Module {
 }
 const key = (x) => /^[A-Za-z_$][\w$]*$/.test(x) && x !== '__proto__' ? x : x === '__proto__' ? '["__proto__"]' : quote(x);
 
-// The mappings of the module's text, moved to where its parts are now.
-function moved(text, m, src) {
-  const starts = [0];
-  for (let i = src.indexOf('\n'); i >= 0; i = src.indexOf('\n', i + 1)) starts.push(i + 1);
-  const slices = m.slices.slice().sort((a, b) => a[0] - b[0]), found = [];
-  let s = 0;
-  lines(text).forEach((l, row) => { for (const [column, , a, b, name] of l) {
-    const p = starts[row] + column;
-    while (s < slices.length && slices[s][1] <= p) s++;
-    if (s === slices.length) return;
-    if (slices[s][0] <= p) found.push([slices[s][2] + p - slices[s][0], a, b, name]);
-  } });
-  found.sort((a, b) => a[0] - b[0]);
-  let out = '', o = 0, start = 0, before = 0, line = 0, column = 0, named = 0, fresh = true;
-  for (const [place, a, b, name] of found) {
-    for (let i = m.out.indexOf('\n', o); i >= 0 && i < place; i = m.out.indexOf('\n', o)) { out += ';'; o = start = i + 1; before = 0; fresh = true; }
-    out += `${fresh ? '' : ','}${vlq(place - start - before)}A${vlq(a - line)}${vlq(b - column)}${name === undefined ? '' : vlq(name - named)}`;
-    fresh = false; before = place - start; line = a; column = b;
-    if (name !== undefined) named = name;
-  }
-  return out;
-}
-
 // src: an ES module; mappings: from it to its source, or null. options: jsx, keepDynamic, keepMeta.
 function system(src, mappings, options = {}) {
   const m = new Module(src, options), code = m.run();
-  return { code, mappings: mappings === null ? null : moved(mappings, m, src) };
+  return { code, mappings: mappings === null ? null : m.mappings(mappings) };
 }
 
 module.exports = { system };
