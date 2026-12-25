@@ -188,6 +188,7 @@ fn for_await(p: mut P):
     expect_op(&p, 40)
     skip_ts(&p)
     head = ""
+    shut = ""
     use_body = false
     u_req_id = -1
     uname = ""
@@ -231,6 +232,9 @@ fn for_await(p: mut P):
         emit_pe(&p)
         t = end_capture(&p, saved)
         head = t.trim() + " = "
+        if head.starts_with("{"):
+            head = "(" + head
+            shut = ")"
     if not at_kw(&p, K_OF):
         fail(&p, "expected 'of' in for await")
         return
@@ -345,7 +349,7 @@ fn for_await(p: mut P):
     if flabel != "":
         lbl = flabel + ": "
     o = "try {\n    " + lbl + "for (" + init + "; " + res + " = " + nxt + ", " + done + " = " + res + ".done, !" + done + "; " + flag + " = true) {\n"
-    o += "        " + val + " = " + res + ".value;\n        " + flag + " = false;\n        " + head + val + ";\n"
+    o += "        " + val + " = " + res + ".value;\n        " + flag + " = false;\n        " + head + val + shut + ";\n"
     o += body + "\n    }\n}\ncatch (" + err + "_1) { " + err + " = { error: " + err + "_1 }; }\n"
     o += "finally {\n    try {\n        if (!" + flag + " && !" + done + " && (" + ret + " = " + iter + ".return)) " + fin + ";\n    }\n    finally { if (" + err + ") throw " + err + ".error; }\n}"
     put(&p, o)
@@ -369,7 +373,8 @@ fn drop_star(p: mut P):
     while k >= 0:
         c = p.out.byte(k)
         if c == 42:
-            p.out = p.out[..k] + p.out[k + 1..]
+            joins = k > 0 and is_id(p.out.byte(k - 1)) and k + 1 < len(p.out) and is_id(p.out.byte(k + 1))
+            p.out = p.out[..k] + (" " if joins else "") + p.out[k + 1..]      # (function*f)
             return
         if not (is_id(c) or c == 32 or c == 9 or c == 10 or c == 13 or c == 34 or c == 39 or c == 91 or c == 93 or c == 46):
             return

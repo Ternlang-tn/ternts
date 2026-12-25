@@ -485,7 +485,7 @@ fn skip_group(p: mut P):
                     rescan_tpl(&p)
                     if p.tok == T_TPL:
                         tpl.pop()
-                    next(&p)
+                    next_in_group(&p)
                     continue
                 depth -= 1
                 if depth == 0:
@@ -495,10 +495,14 @@ fn skip_group(p: mut P):
             tpl.push(depth)
         elif p.tok == T_NAME and p.kw == K_TYPEOF:
             typeof_self(&p)
-        next(&p)
-        if p.tok == T_OP and (p.op == 47 or (p.op == O_ASSIGN and p.src.byte(p.ts) == 47)) and regex_ok_prev(&p):
-            rescan_regex(&p)
+        next_in_group(&p)
     p.bad = true
+
+fn next_in_group(p: mut P):
+    word = p.tok == T_NAME and (p.kw == K_RETURN or p.kw == K_TYPEOF or p.kw == K_CASE or p.kw == K_IN or p.kw == K_VOID or p.kw == K_DELETE or p.kw == K_THROW or p.kw == K_ELSE or p.kw == K_DO)
+    next(&p)
+    if p.tok == T_OP and (p.op == 47 or (p.op == O_ASSIGN and p.src.byte(p.ts) == 47)) and (word or regex_ok_prev(&p)):
+        rescan_regex(&p)
 
 # In a skipped group (a function body in a type), could a "/" here start a regex?
 # Decided from the byte before it, like a minifier.

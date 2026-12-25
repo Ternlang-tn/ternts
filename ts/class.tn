@@ -219,6 +219,12 @@ fn parse_class(p: mut P, decos: [str], is_decl: bool, export_as: str, default_na
             emit_ts(&p)
             skip_type_args(&p)
             skip_pe(&p)
+    elif p.target < 2022 and p.mute == 0 and super_hinted(&p, class_start):
+        sfn = -1                                 # (no `extends`: tsc leaves `super` outside the class, an error)
+        if len(p.fn_stack) > 0:
+            sfn = p.fn_stack[len(p.fn_stack) - 1]
+        sup_cls = class_temp(&p, sfn)
+        sup_base = "Function.prototype"
     if at_kw(&p, K_IMPLEMENTS):
         emit_pe(&p)
         next(&p)
@@ -553,6 +559,11 @@ fn parse_class(p: mut P, decos: [str], is_decl: bool, export_as: str, default_na
     at: [int] = [body_mark]
     what: [str] = [head]
     if ctor_mark >= 0 and ins != "":
+        if derived and class_start in p.super_stray:
+            if not super_init_hinted(&p, class_start):
+                p.retry = true
+                p.new_hints.push(Hint(class_start, "", HINT_SUPER_INIT, "", -1, -1))
+            ins = " const " + file_unique(&p, "_init") + " = () => {" + ins + " };"
         at.push(ctor_mark)
         what.push(ins)
     if spl and spl_at >= 0 and pc_on:
@@ -1475,14 +1486,27 @@ fn ctor_body(p: mut P, mark: mut int):
         uid = u_open(&p)
     else:
         p.u_stack.push(-1)
+    so_calls = p.super_calls
+    so_init = p.super_init
+    p.super_calls = 0
+    p.super_init = ""
+    st = p.st_start
+    if super_init_hinted(&p, st):
+        p.super_init = file_unique(&p, "_init")
+    alone = 0
     while not at_op(&p, 125) and p.tok != T_EOF and p.err == "":
-        is_super = at_kw(&p, K_SUPER) and peek_tok(&p).tok == T_OP and peek_tok(&p).op == 40 and super_alone(&p)
+        is_super = p.super_init == "" and at_kw(&p, K_SUPER) and peek_tok(&p).tok == T_OP and peek_tok(&p).op == 40 and super_alone(&p)
         statement(&p, false)
         if is_super:
             emit_pe(&p)
             if not ends_with_semicolon(p.out):
                 put(&p, ";")                     # `super() }` (minified): the assignments follow it
             mark = len(p.out)
+            alone += 1
+    if p.super_calls > alone:
+        p.super_stray.push(p.st_start)
+    p.super_calls = so_calls
+    p.super_init = so_init
     if p.has_using:
         emit_ts(&p)
         u_close(&p, uid)

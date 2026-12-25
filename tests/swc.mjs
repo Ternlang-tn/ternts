@@ -7,6 +7,7 @@ import vm from 'node:vm';
 import { createRequire, SourceMap } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { ROOT, tmpdir, wasmState, Results } from './lib.mjs';
+import { CASES } from './es5.mjs';
 
 const FILE = path.join(ROOT, 'js/swc.cjs');
 const ts = { syntax: 'typescript', decorators: true }, cjs = { type: 'commonjs' };
@@ -128,7 +129,7 @@ export async function runSwc() {
     const src = 'interface A { b: number }\nexport function f(first: A) {\n  return first.b;\n}', r = go(src, { minify: { compress: true, mangle: true } }, { minify: true, sourceMaps: true, module: { type: 'es6' } }), e = new SourceMap(JSON.parse(r.map)).findEntry(0, r.code.indexOf('e.b'));
     return is([e.originalLine, e.originalColumn, JSON.parse(r.map).sources], [2, 9, ['a.ts']]);
   });
-  for (const [what, jsc, more] of [['es5', { target: 'es5' }], ['plugins', { experimental: { plugins: [['x', {}]] } }], ['env.mode', { target: undefined }, { env: { targets: { chrome: '100' }, mode: 'usage' } }], ['needs ES5', { target: undefined }, { env: { targets: { ie: '11' } } }], ['is not known', { target: undefined }, { env: { targets: { rhino: '1' } } }], ['together', {}, { env: { targets: { node: '18' } } }]]) await test('refuses ' + what, () => refuses(what, () => go('1', jsc, more)));
+  for (const [what, jsc, more] of [['es4', { target: 'es4' }], ['plugins', { experimental: { plugins: [['x', {}]] } }], ['env.mode', { target: undefined }, { env: { targets: { chrome: '100' }, mode: 'usage' } }], ['is not known', { target: undefined }, { env: { targets: { rhino: '1' } } }], ['together', {}, { env: { targets: { node: '18' } } }]]) await test('refuses ' + what, () => refuses(what, () => go('1', jsc, more)));
   await test('imports of a JavaScript file stay', () => is(["a.js", "a.ts"].map((filename) => /from "y"/.test(swc.transformSync('import {x} from "y"; let a = 1', { filename, swcrc: false }).code)), [true, false]));
   await test('minify: mangle.props', () => {
     const src = 'class A{_one=1;two=2;_get(o){return this._one+o.two+this["_one"]+(o?._opt??0)}static _s=3;get length(){return 5}}const {_one,_one:z,_d=1}=new A,_short=7,o={_one:1,"_quoted":3,_short,_opt:4,two:2};Object.defineProperty(o,"_dd",{value:8});out=[new A()._get(o),A._s,_one,z,_d,o._quoted,o._short,"_one"in o,o._dd,o.two,new A().length,o.__proto__===Object.prototype]';
@@ -234,6 +235,45 @@ export async function runSwc() {
     const at = (r) => { const l = r.code.split('\n').findIndex((x) => x.includes('first.there')), m = JSON.parse(r.map), e = new SourceMap(m).findEntry(l, r.code.split('\n')[l].indexOf('first.')); return [e.originalLine, e.originalColumn, m.sourcesContent[0] === src]; };
     return is([at(a), at(b), at(p), /gone/.test(a.code), /gone/.test(b.code), /: A/.test(b.code)], [[2, 9, true], [2, 9, true], [2, 9, true], false, true, false]);
   });
+  // ---- ES5
+  const acorn = createRequire(import.meta.url)('../harness/node_modules/acorn'), five = (code, sourceType = 'script') => { acorn.parse(code, { ecmaVersion: 5, sourceType, allowReturnOutsideFunction: true }); return code; };
+  const outOf = async (code) => { const c = vm.createContext({}); vm.runInContext('var out;' + code, c); await new Promise(setImmediate); return JSON.stringify(c.out); };
+  await test('ES5 does the same', async () => {
+    const bad = [];
+    for (const s of CASES) {
+      const src = `(function () {${s}\n})()`, want = await outOf(src);
+      for (const minify of [false, true]) {
+        let got;
+        try { got = await outOf(five(swc.transformSync(src, { filename: 'a.js', swcrc: false, isModule: false, minify, jsc: { target: 'es5', minify: { compress: minify, mangle: minify, keep_fnames: true } } }).code)); } catch (e) { got = String(e); }
+        if (got !== want) bad.push(`${s.slice(0, 80)}${minify ? ' (minified)' : ''}: ${got}, not ${want}`);
+      }
+    }
+    return bad.join('\n');
+  });
+  await test('ES5: when, in modules, source maps', () => {
+    const src = "import a, { b } from 'x';\nexport class C {}\nexport const f = (q = a) => {\n  return b(q);\n};", code = (more, jsc = {}) => swc.transformSync(src, { filename: 'a.js', swcrc: false, ...more, jsc }).code;
+    const plain = (c) => c.replace(/^(im|ex)port (default )?/gm, '').replace(/^(\w|\{).*from .*$/gm, '').replace(/export\s*\{.*?\};?/g, '');
+    for (const c of [code({}), code({ env: { targets: { ie: '11' } } }), code({ env: { targets: 'chrome 40' } }), code({ env: { targets: 'chrome 100', forceAllTransforms: true } }), code({}, { target: 'es3' })]) five(plain(c));
+    for (const type of ['commonjs', 'umd', 'amd', 'systemjs']) for (const minify of [false, true]) five(code({ module: { type }, minify }, minify ? { minify: { compress: true, mangle: true } } : {}));
+    const used = run(code({ module: { type: 'commonjs' } }), { x: { default: 2, b: (x) => x * 2, __esModule: true } });
+    const at = [false, true].map((minify) => { const r = swc.transformSync(src, { filename: 'a.js', swcrc: false, minify, sourceMaps: true, jsc: { minify: { compress: minify, mangle: minify } } }), i = r.code.lastIndexOf('return'), l = r.code.slice(0, i).split('\n'), e = new SourceMap(JSON.parse(r.map)).findEntry(l.length - 1, l[l.length - 1].length); return [e.originalLine, e.originalColumn]; });
+    return is([used.f(), used.f(3), used.C.name, ...at, /=>/.test(code({ env: { targets: 'chrome 100' } }))], [4, 6, 'C', [3, 2], [3, 2], true]);
+  });
+  await test('tightly written source, where what stands there gets another beginning', () => {
+    const bad = [], all = ['{...z}', '[a]**b', '(a)**b', '"x"**2', '<any>x', '{...z}.c', '+a**1', '(a as any)?.b', '(<any>a)?.b', '<b/>', '<></>'], after = { return: (e) => `function f(){${e}}`, typeof: (e) => e, throw: (e) => e, case: (e) => `switch(q){${e}:}`, in: (e) => `q=y ${e}`, of: (e) => `for(k ${e});`, yield: (e) => `function*f(){${e}}`, await: (e) => `async function f(){${e}}`, default: (e) => `export ${e}` };
+    const pairs = all.flatMap((x) => Object.entries(after).map(([w, f]) => [f(w + x), f(`${w} ${x}`), x]));
+    pairs.push(...[['let{a,...b}=c;', 'let {a,...b}=c;'], ['const{...b}=c,{...d}=b;', 'const {...b}=c,{...d}=b;'], ['for(let{...a}of b)a;', 'for(let {...a} of b)a;'], ['for({...a}of b)a;', 'for({...a} of b)a;'], ['async function*f(){}', 'async function* f(){}'], ['let y=x!in z', 'let y=x! in z'], ['export@dec class A{}', 'export @dec class A{}'], ['export const{a,...b}=c', 'export const {a,...b}=c']]);
+    for (const target of ['es2015', 'es2017', 'es2022']) for (const [tight, loose, x] of pairs) {
+      const [a, b] = [tight, loose].map((s) => { const c = go(s, { target, parser: { ...ts, tsx: x === '<b/>' || x === '<></>' }, transform: { legacyDecorator: true } }, { module: { type: 'es6' }, filename: x === '<b/>' || x === '<></>' ? 'a.tsx' : 'a.ts' }).code; return JSON.stringify(swc.parseSync(c), (k, v) => k === 'raw' || typeof v === 'number' && /^(start|end|ctxt)$/.test(k) ? undefined : v); });
+      if (a !== b) bad.push(`${tight} (${target})`);
+    }
+    return bad.join(', ');
+  });
+  await test('fields and static super below ES2022', () => {
+    const src = 'class B { constructor(x) { this.x = x; } } class C extends B { y = this.x + 1; #z = 2; constructor(a) { if (a) super(a); else super(5); } z() { return this.#z; } } class D extends B { z = this.x; constructor(public q = 3) { super(1), this.w = this.z; } } const E = class { static f = () => super.toString === Function.prototype.toString; }; export const out = [new C(2).y, new C(0).y, new C(1).z(), new D().w, new D().q, E.f()];';
+    return is(['es2015', 'es2020', 'es2021', 'es2022'].map((target) => vm.runInNewContext(`var exports = {}; ${go(src, { target }).code}; Array.from(exports.out)`)).map((x) => [...x]), Array(4).fill([3, 6, 2, 1, 3, true]));
+  });
+  await test('print: a backslash before u00e9, and characters past U+FFFF', () => { const s = String.raw`x = '\u{1F600}\\u00e9\\\\u00e9\\\u00e9'`, c = swc.printSync(swc.parseSync(s)).code, t = swc.transformSync(s, { swcrc: false, isModule: false, jsc: { target: 'es5' } }).code; const v = (k) => vm.runInNewContext(k); return is([v(c), v(t)], [v(s), v(s)]); });
   await test('refuses the rest', async () => { const said = []; for (const k of ['bundle', 'experimental_analyze']) await swc[k]('a').catch((e) => said.push(e.message.includes('not supported'))); return is(said, [true, true]); });
   return res;
 }

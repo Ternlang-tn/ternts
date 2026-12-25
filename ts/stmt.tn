@@ -416,6 +416,7 @@ fn var_decls(p: mut P, hoist: bool, no_in: bool):
 # A declarator with an object pattern, below ES2018: object rest goes through __rest.
 fn rest_decl(p: mut P, hoist: bool, no_in: bool):
     emit_ts(&p)
+    at = p.ts
     saved = begin_capture(&p)
     binding(&p, hoist)
     emit_pe(&p)
@@ -438,13 +439,15 @@ fn rest_decl(p: mut P, hoist: bool, no_in: bool):
     emit_pe(&p)
     init0 = end_capture(&p, saved2)
     init = init0.trim()
-    put(&p, rest_parts(&p, pat, init, simple_copy(p.src[a..p.pe].trim()), true))   # (`o as T` isn't simple: tsc sees the assertion)
+    t = rest_parts(&p, pat, init, simple_copy(p.src[a..p.pe].trim()), true)
+    put(&p, apart(p, at, t))   # (`o as T` isn't simple: tsc sees the assertion)
 
 # `for (const { a, ...r } of xs)` below ES2018: `for (let _a of xs)`, and the body starts with
 # `const { a } = _a, r = __rest(_a, ["a"]);`. Returns that declaration ("" if not lowered).
 fn for_rest_head(p: mut P, hoist: bool, kind: str) str:
     a = p.pe
     emit_ts(&p)
+    at = p.ts
     saved = begin_capture(&p)
     binding(&p, hoist)
     emit_pe(&p)
@@ -462,7 +465,7 @@ fn for_rest_head(p: mut P, hoist: bool, kind: str) str:
         k -= 1
     if p.out[..k + 1].ends_with(kind):
         p.out = p.out[..k + 1 - len(kind)] + "let" + p.out[k + 1..]
-    put(&p, tmp)
+    put(&p, apart(p, at, tmp) + (" " if p.ts == p.pe else ""))      # (let{...a}of b)
     return " " + kind + " " + rest_parts(&p, pat, tmp, true, true) + ";"
 
 # At a pattern in a for head: is it for (pattern of ...)? (Else var_decls lowers object rest in each declarator.)
@@ -496,7 +499,7 @@ fn for_rest_expr_head(p: mut P) str:
         put(&p, pat)
         return ""
     tmp = name_temp(&p)
-    put(&p, "let " + tmp)
+    put(&p, "let " + tmp + (" " if p.ts == p.pe else ""))
     parts = rest_parts(&p, pat, tmp, true, false)
     if parts.starts_with("{"):
         parts = "(" + parts + ")"                # (a statement can't start with "{")

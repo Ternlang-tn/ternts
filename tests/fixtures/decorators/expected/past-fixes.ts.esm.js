@@ -61,14 +61,3 @@ export function factory() {
     ], Inner.prototype, "t", void 0);
     return Inner;
 }
-class Base {
-    constructor(..._) { }
-}
-export class Minified extends Base {
-    constructor(y) {
-        this.y = y;
-        this.x = 1;
-        super(), this.extra();
-    }
-    extra() { }
-}

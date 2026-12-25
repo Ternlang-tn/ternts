@@ -280,7 +280,7 @@ fn priv_method_out(p: mut P, mark: int, name: str, kind: int, is_async: bool, ge
     c = p.privs[p.priv_cur]
     v = ""
     for m in c.members:
-        if m.name == name and m.kind == kind:
+        if m.name == ident_value(name) and m.kind == kind:
             v = m.var
     head = "function"
     if is_async and p.target >= 2017:

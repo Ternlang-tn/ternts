@@ -42,7 +42,7 @@ const calls = (e) => e.type === 'CallExpression' || e.type === 'OptionalChaining
 
 const quoted = (s) => {                            // (what ast.cjs gives for half of a pair is its escape already)
   const q = s.includes('"') && !s.includes("'") ? "'" : '"';
-  return q + s.replace(/\\{1,2}u[\dA-F]{4}|\\|[\ud800-\udfff]|[\x7f-\xff\ufeff]|[\n\r\u2028\u2029\0\b\f\v\t]|["']/g, (c) => c.length > 1 ? c : c === q ? '\\' + c : c === '"' || c === "'" ? c : { '\\': '\\\\', '\n': '\\n', '\r': '\\r', '\0': '\\0', '\b': '\\b', '\f': '\\f', '\v': '\\v', '\t': '\t' }[c] ?? (c < '\u0100' ? '\\x' + c.charCodeAt(0).toString(16) : '\\u' + c.charCodeAt(0).toString(16).toUpperCase())) + q;
+  return q + s.replace(/\\(?=\\{2}u[\da-fA-F]{4})|\\{1,2}u[\da-fA-F]{4}|\\|[\ud800-\udfff]|[\x7f-\xff\ufeff]|[\n\r\u2028\u2029\0\b\f\v\t]|["']/g, (c) => c.length > 1 ? c : c === q ? '\\' + c : c === '"' || c === "'" ? c : { '\\': '\\\\', '\n': '\\n', '\r': '\\r', '\0': '\\0', '\b': '\\b', '\f': '\\f', '\v': '\\v', '\t': '\t' }[c] ?? (c < '\u0100' ? '\\x' + c.charCodeAt(0).toString(16) : '\\u' + c.charCodeAt(0).toString(16).toUpperCase())) + q;
 };
 const old = (raw) => /\\u\{/.test(raw);
 

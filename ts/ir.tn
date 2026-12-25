@@ -472,6 +472,7 @@ fn ir_unary(p: mut P) int:
             return ir_node(&p, X_UNARY, a, -1, -1, 0, sa, sb)
         if o == 60 and not p.tsx:                    # <T>expr: the type goes
             emit_ts(&p)
+            at = p.ts
             next(&p)
             p.bad = false
             parse_type(&p)
@@ -479,6 +480,8 @@ fn ir_unary(p: mut P) int:
                 fail(&p, "bad type assertion")
             next(&p)
             skip_pe(&p)
+            if at > 0 and is_word(p.src.byte(at - 1)) and p.ts == p.pe:
+                put(&p, " ")                    # (return<T>x)
             x = ir_unary(&p)
             p.assert_end = p.pe
             p.assert_lhs = ir_is_lhs(&p, x)
@@ -531,6 +534,7 @@ fn ir_primary(p: mut P) int:
     if p.tok == T_OP and p.op == 40:             # (e) (arrow functions were taken by ir_assign)
         emit_ts(&p)
         opos = len(p.out)
+        tight = 1 if p.ts > 0 and is_word(p.src.byte(p.ts - 1)) else 0
         next(&p)
         p.ir_asserted = -1
         nw = p.no_wrap
@@ -545,8 +549,8 @@ fn ir_primary(p: mut P) int:
                 j = opos + 1
                 while j < len(p.out) and (p.out.byte(j) == 32 or p.out.byte(j) == 9 or p.out.byte(j) == 10 or p.out.byte(j) == 13):
                     j += 1
-                ir_shift(&p, opos, j - opos)     # (the leaves after it move back)
-                p.out = p.out[..opos] + p.out[j..]
+                ir_shift(&p, opos, j - opos - tight)     # (the leaves after it move back)
+                p.out = p.out[..opos] + (" " if tight > 0 else "") + p.out[j..]
                 emit_ts(&p)
                 skip_te(&p)
         expect_op(&p, 41)
@@ -580,6 +584,8 @@ fn ir_primary(p: mut P) int:
         kind = X_THIS
     elif p.tok == T_NAME and p.kw == K_SUPER and not p.st_on and not (len(p.aw) > 0 and async_top(&p) >= 0):
         kind = X_SUPER
+        if p.super_init != "" and peek_tok(&p).tok == T_OP and peek_tok(&p).op == 40:
+            kind = X_RAW                         # (super_call writes the whole call)
     primary(&p)
     n = ir_span_end(&p, kind, oa, XP_PRIMARY)
     if kind == X_NAME and not simple_copy(p.out[oa..len(p.out)].trim()):
@@ -716,6 +722,8 @@ fn ir_tail(p: mut P, n0: int) int:
                 emit_ts(&p)
                 skip_te(&p)
                 next(&p)
+                if p.ts == p.pe and is_word(p.src.byte(p.ts)):
+                    put(&p, " ")                 # (x!in y)
                 p.assert_end = p.pe
                 p.assert_lhs = true
                 p.ir_asserted = n
@@ -786,7 +794,7 @@ fn ir_root_at(p: mut P, no_in: bool, lhs_only: bool):
         t = ir_print(&p, n, XP_ASSIGN)
         if p.src.byte(start) == 40 and not t.starts_with("(") and (t.starts_with("{") or t.starts_with("function") or t.starts_with("class") or t.starts_with("async function")):
             t = "(" + t + ")"                    # (({ } satisfies T)): what it starts with needs them
-        p.out = p.out[..ostart] + t
+        p.out = p.out[..ostart] + apart(p, start, t)
     while len(p.ir) > base:
         p.ir.pop()
     while len(p.ir_kids) > kbase:

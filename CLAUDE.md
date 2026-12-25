@@ -59,7 +59,7 @@ Next, in this order:
    strict (axe-core has one). Tried
    without gain: constants on the left of `===`. A function used once is only moved to where it's used if that
    doesn't make it more often (not into a loop or another function), which SWC does.
-2. SWC's compiled plugins can't run: say so. `mangle.ie8` and ES5 targets throw errors.
+2. SWC's compiled plugins can't run: say so. `mangle.ie8` and `bundle` throw errors.
 
 Comments that tools read stay (`kept_comment`, ts/core.tn), only where those tools look: `/*#__PURE__*/` before a call, webpack's
 and Vite's in `import(...)`, `istanbul`/`c8`/`v8 ignore` before statements, licences between statements. Every other place is
@@ -85,6 +85,14 @@ are often lost or misplaced; here each `/** */` stays before what it was before.
 
 `transform.constModules` and `env.mode` (`js/early.cjs`) are edits to the source before the rest. Which modules of core-js a name needs comes from the
 project's own `core-js-compat` package (SWC has a list built in); it takes in a few more than SWC, never fewer in 31 cases tried.
+
+ES5 (`js/es5.cjs`, then `js/generator.cjs` for generators) is made of the ES2015 output, a tree to a tree; it's also what comes out without a
+`target` or `env`, as in SWC, and what `env.targets` with IE or old browsers gets. es3 is the same. The minifier then adds nothing newer (`Ask.old`). Of
+1,751 of Test262's language tests 89 fail as ES5 (SWC, over a larger part: 15%); most of the rest is what ES5 can't do (names used before their `let`,
+direct eval, arrays whose iterator was changed). TypeScript, acorn and Prettier turned to ES5 give the same results. It takes 2.5 times SWC's time.
+
+Where a rule writes something else in the place of `{...a}`, `[a] ** b`, `<b/>`, use `apart` (ts/core.tn): in minified code no space may stand before it. When
+`super()` is inside an expression or a block, class fields are set by `_init()` after each call; tsc sets them before, which throws.
 
 React refresh (`transform.react.refresh`, with `development` as in SWC) is `ts/refresh.tn`. Compared with SWC in real React
 over 22 edits, as ES modules and CommonJS: the same, but unnamed default exports update here and stay old with SWC.

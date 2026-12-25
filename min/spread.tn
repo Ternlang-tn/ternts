@@ -242,7 +242,7 @@ fn spread_call(p: mut P, m: mut Names, s: mut Spot, x: int, c: int, out: mut [in
         scan.funs = scan.funs or p.n[body[i]].k == FUNC
         if not scan.ok:
             return false
-    if (scan.vars and s.loops > 0) or (scan.funs and not s.strict and not s.own):
+    if ((scan.vars or (not p.modern and len(params) > 0)) and s.loops > 0) or (scan.funs and not s.strict and not s.own):
         return false
     last = p.n[body[len(body) - 1]] if len(body) > first else p.n[x]
     ends = len(body) > first and last.k == RETURN
@@ -257,12 +257,12 @@ fn spread_call(p: mut P, m: mut Names, s: mut Spot, x: int, c: int, out: mut [in
     ds: [int] = []
     for i, y in params:
         z = p.n[y].p
-        m.y[p.n[y].a].kind = S_LEX
+        m.y[p.n[y].a].kind = S_LEX if p.modern else S_VAR
         ds.push(node(&p, DECL, 0, y, args[i] if i < len(args) else -1, 0, 0, -1, z))
     if len(ds) > 0:
         l = list(&p, ds)
         z = p.n[x].p
-        out.push(node(&p, VAR, 0, 0, 0, 0, V_LET, l, z))
+        out.push(node(&p, VAR, 0, 0, 0, 0, V_LET if p.modern else V_VAR, l, z))
     stop = len(body) - 1 if ends else len(body)
     for i in first..stop:
         out.push(body[i])

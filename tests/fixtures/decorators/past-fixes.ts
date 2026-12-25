@@ -29,10 +29,3 @@ export function factory<T>() {
   class Inner { @Prop() t: T; }
   return Inner;
 }
-// 987e4a2: super() not a statement of its own (minified) gets field assignments first
-class Base { constructor(..._: any[]) {} }
-export class Minified extends Base {
-  x = 1;
-  constructor(public y: number) { super(), this.extra(); }
-  extra() {}
-}

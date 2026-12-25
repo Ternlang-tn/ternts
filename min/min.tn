@@ -23,9 +23,10 @@ struct Ask:
     list: bool                                   # say which there were (Min.comments)
     ascii: bool
     props: {str: str}                            # properties to rename (props.tn): their new names, or "" for any
+    old: bool                                    # ES5, whatever is imported or exported: so it stays
 
 fn ask() Ask:                                    # what is usually wanted, for a module
-    return Ask(true, false, false, false, 0, true, true, {}, false, false, false, {}, false, false, {}, {}, 1, {}, false, false, {})
+    return Ask(true, false, false, false, 0, true, true, {}, false, false, false, {}, false, false, {}, {}, 1, {}, false, false, {}, false)
 
 struct Min:
     code: str
@@ -74,6 +75,7 @@ fn minify(src: str, a0: Ask, want_map: bool, inner: str) Min:
         if at >= 0:
             fail(&p, "'import' and 'export' only work in a module", at)
             return failed(p.err)
+    p.modern = p.modern and not a.old
     whole = not a.keep_top and (a.module or a.whole)
     m = resolve(&p, root, whole, a)
     if a.squeeze:

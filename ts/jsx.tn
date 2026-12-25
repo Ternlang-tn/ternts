@@ -30,7 +30,7 @@ fn jsx_expr(p: mut P):
         t = jsx_node(&p, a, loc)
         end = p.jsx_end
         skip_to(&p, end)
-        put(&p, t)
+        put(&p, apart(p, a, t))
     e = p.jsx_end
     jsx_resume(&p, e)
 

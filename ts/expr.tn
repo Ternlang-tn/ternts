@@ -400,6 +400,7 @@ fn unary(p: mut P):
             return
         if o == 60 and not p.tsx:                    # <T>expr
             emit_ts(&p)
+            at = p.ts
             next(&p)
             p.bad = false
             parse_type(&p)
@@ -407,6 +408,8 @@ fn unary(p: mut P):
                 fail(&p, "bad type assertion")
             next(&p)
             skip_pe(&p)
+            if at > 0 and is_word(p.src.byte(at - 1)) and p.ts == p.pe:
+                put(&p, " ")                    # (return<T>x)
             unary(&p)
             p.assert_end = p.pe
             p.assert_lhs = p.plain
@@ -491,6 +494,8 @@ fn call_tail(p: mut P):
                 emit_ts(&p)
                 skip_te(&p)
                 next(&p)
+                if p.ts == p.pe and is_word(p.src.byte(p.ts)):
+                    put(&p, " ")                 # (x!in y)
                 p.assert_end = p.pe
                 p.assert_lhs = true
                 continue
@@ -648,6 +653,9 @@ fn primary(p: mut P):
             next(&p)
             skip_to(&p, a + 4)
             return
+        if k == K_SUPER and peek_tok(&p).tok == T_OP and peek_tok(&p).op == 40:
+            super_call(&p)
+            return
         next(&p)                                     # this super null true false ...
         return
     if t == T_NUM and p.target < 2021 and p.mute == 0 and p.src[p.ts..p.te].contains("_"):
@@ -669,6 +677,7 @@ fn primary(p: mut P):
         if o == 40:
             emit_ts(&p)
             opos = len(p.out)
+            tight = p.ts > 0 and is_word(p.src.byte(p.ts - 1))
             next(&p)
             parse_expr(&p)
             if at_op(&p, 41) and p.assert_end == p.pe and p.assert_lhs and p.mute == 0:
@@ -679,7 +688,7 @@ fn primary(p: mut P):
                     j = opos + 1
                     while j < len(p.out) and (p.out.byte(j) == 32 or p.out.byte(j) == 9 or p.out.byte(j) == 10 or p.out.byte(j) == 13):
                         j += 1
-                    p.out = p.out[..opos] + p.out[j..]
+                    p.out = p.out[..opos] + (" " if tight else "") + p.out[j..]
                     emit_ts(&p)
                     skip_te(&p)
             expect_op(&p, 41)
@@ -735,6 +744,7 @@ fn object_lit(p: mut P):
 # object_lit below ES2018: spreads become Object.assign calls (lower.tn); patterns are left to the assignment.
 fn object_lit_lowered(p: mut P):
     emit_ts(&p)
+    at = p.ts
     saved = begin_capture(&p)
     next(&p)
     starts: [int] = []
@@ -767,7 +777,7 @@ fn object_lit_lowered(p: mut P):
         if spread[i]:
             part = part[3..].trim()
         parts.push(part)
-    put(&p, object_assign(parts, spread))
+    put(&p, apart(p, at, object_assign(parts, spread)))
 
 fn object_member(p: mut P):
     is_async = false

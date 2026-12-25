@@ -446,6 +446,9 @@ fn export_decl(p: mut P, top: bool, decos: [str]):
         export_decl_rest(&p, start, decos)
         return
     if at_op(&p, 64):
+        if p.ts == p.pe:
+            emit_ts(&p)
+            put(&p, " ")                         # (export@dec class C)
         more = decorators(&p)
         all = decos
         for d in more:

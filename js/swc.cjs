@@ -8,7 +8,7 @@ const { transpiler, minify: shorten } = require('./wasm.cjs');
 const { stripJsonc } = require('./tsconfig.cjs');
 
 const DEFAULT_EXTENSIONS = Object.freeze(['.js', '.jsx', '.es6', '.es', '.mjs', '.ts', '.tsx', '.cts', '.mts']);
-const TARGETS = ['es2015', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'es2024', 'esnext'];
+const TARGETS = ['es3', 'es5', 'es2015', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'es2024', 'esnext'];
 const isObject = (x) => typeof x === 'object' && x !== null && !Array.isArray(x);
 const cannot = (what) => { throw new Error(`ternts in place of @swc/core: ${what}`); };
 
@@ -107,15 +107,17 @@ function cores(env, cwd) {
   return { mode, entries: compat.entries, needed: compat.list({ ...(list.length ? { targets } : {}), version }).list, level: shippedProposals ? 'actual' : 'stable', include: include.filter((x) => OF_CORE.test(x)), exclude: [...exclude.filter((x) => typeof x !== 'string' || OF_CORE.test(x)), ...skip] };
 }
 function foundYear(env, cwd) {
-  for (const k of ['include', 'exclude', 'forceAllTransforms']) if (env[k] === true || (env[k] && env[k].length && !(env.mode && env[k].every((x) => OF_CORE.test(x))))) cannot(`\`env.${k}\` is not supported`);
+  for (const k of ['include', 'exclude']) if (env[k] === true || (env[k] && env[k].length && !(env.mode && env[k].every((x) => OF_CORE.test(x))))) cannot(`\`env.${k}\` is not supported`);
+  if (env.forceAllTransforms) return 'es5';
   const list = browsers(env, cwd);
   let year = 2022;
   for (const [who, of] of list) {
     const name = who.toLowerCase(), v = name === 'node' && (of === 'current' || of === true) ? process.versions.node : String(of).split('-')[0];
     if (PASSED_OVER.includes(name) || /^(TP|all)$/i.test(v)) continue;
-    if (!SINCE[name] || !/^\d/.test(v)) { if (name === 'ie' || name === 'ie_mob') cannot(`\`env.targets\`: ${who} ${of} needs ES5, which is not supported`); cannot(`\`env.targets\`: ${who} ${of} is not known`); }
+    if (name === 'ie' || name === 'ie_mob') return 'es5';
+    if (!SINCE[name] || !/^\d/.test(v)) cannot(`\`env.targets\`: ${who} ${of} is not known`);
     const has = SINCE[name].findIndex((from) => older(v, from));
-    if (has === 0) cannot(`\`env.targets\`: ${who} ${of} needs ES5, which is not supported`);
+    if (has === 0) return 'es5';
     if (has > 0) year = Math.min(year, 2014 + has);
   }
   return 'es' + year;
@@ -151,8 +153,8 @@ function translated(c, file, src) {
   if (jsc.experimental && (jsc.experimental.plugins || []).length) cannot('SWC plugins (`jsc.experimental.plugins`) are not supported');
   if (c.plugin) cannot('`plugin` is not supported');
   const refresh = react.refresh && react.development ? { reg: react.refresh.refreshReg, sig: react.refresh.refreshSig } : undefined;   // (as SWC: in development only)
-  const target = String(jsc.target || (c.env ? yearOf(c.env, c.cwd) : 'es2015')).toLowerCase();           // (SWC's own default is ES5)
-  if (!TARGETS.includes(target)) cannot(`target ${target} is not supported; the oldest is es2015`);
+  const target = String(jsc.target || (c.env ? yearOf(c.env, c.cwd) : 'es5')).toLowerCase(), five = target === 'es5' || target === 'es3';
+  if (!TARGETS.includes(target)) cannot(`target ${target} is not supported`);
   const type = mod.type || 'es6';
   if (!['commonjs', 'es6', 'nodenext', 'umd', 'amd', 'systemjs'].includes(type)) cannot(`\`module.type\` ${type} is not supported`);
   const esm = type === 'es6' || type === 'nodenext' || type === 'systemjs', script = c.isModule !== undefined && c.isModule !== true;
@@ -160,7 +162,7 @@ function translated(c, file, src) {
   const late = mod.lazy && !script ? Array.isArray(mod.lazy) ? (from) => mod.lazy.includes(from) : (from) => !from.startsWith('.') : null;
   const runtime = react.runtime || 'classic';
   const compilerOptions = {
-    target: target === 'es2023' || target === 'es2024' ? 'es2022' : target,
+    target: five ? 'es2015' : target === 'es2023' || target === 'es2024' ? 'es2022' : target,
     module: esm ? 'esnext' : 'commonjs',
     esModuleInterop: !mod.noInterop && mod.importInterop !== 'none',
     useDefineForClassFields: t.useDefineForClassFields !== false && !jsc.loose && !(jsc.assumptions && jsc.assumptions.setPublicClassFields),
@@ -174,7 +176,7 @@ function translated(c, file, src) {
   const { types, jsx } = parserOf(c, file);
   const wrap = script ? undefined : type === 'umd' ? { kind: 1, name: path.parse(file).name, globals: mod.globals || {} } : type === 'amd' ? { kind: 2, id: mod.moduleId || amdName(src) } : undefined;
   const system = type === 'systemjs' && !script ? { jsx, keepDynamic: !!mod.ignoreDynamic, keepMeta: !!mod.preserveImportMeta } : null;
-  return { compilerOptions, esm, wrap, system, late, jsx, keepDynamic: type === 'umd' || !!mod.ignoreDynamic, importMetaCjs: (type === 'commonjs' || type === 'amd') && !mod.preserveImportMeta, jestHoist: !!(t.hidden && t.hidden.jest), ext: types ? (jsx ? '.tsx' : '.ts') : jsx ? '.jsx' : '.js', sourceMaps: c.sourceMaps, refresh, defs: globals(t.optimizer && t.optimizer.globals) };
+  return { compilerOptions, esm, wrap, system, late, five, jsx, keepDynamic: type === 'umd' || !!mod.ignoreDynamic, importMetaCjs: (type === 'commonjs' || type === 'amd') && !mod.preserveImportMeta, jestHoist: !!(t.hidden && t.hidden.jest), ext: types ? (jsx ? '.tsx' : '.ts') : jsx ? '.jsx' : '.js', sourceMaps: c.sourceMaps, refresh, defs: globals(t.optimizer && t.optimizer.globals) };
 }
 
 // ---- minifying: SWC's options as min/min.tn's Ask
@@ -420,14 +422,16 @@ function transformSync(input, options = {}) {
     if (m) { origin = origin || { src }; steps = steps === null ? m.mappings : m.mappings === null ? null : through(m.mappings, steps); src = m.code; }
   }
   let r;
-  try { r = transpiler({ compilerOptions: o.compilerOptions, jestHoist: o.jestHoist, importMetaCjs: o.importMetaCjs, wrap: o.wrap, keepDynamic: o.keepDynamic, defs: o.defs, refresh: o.refresh, minify: o.system || o.late ? null : ask }).transform(src, as, { esm: o.esm, sourceMap: !!o.sourceMaps, rename: renames(src, file, c) }); }
+  try { r = transpiler({ compilerOptions: o.compilerOptions, jestHoist: o.jestHoist, importMetaCjs: o.importMetaCjs, wrap: o.wrap, keepDynamic: o.keepDynamic, defs: o.defs, refresh: o.refresh, minify: o.system || o.late || o.five ? null : ask }).transform(src, as, { esm: o.esm, sourceMap: !!o.sourceMaps, rename: renames(src, file, c) }); }
   catch (e) { throw e instanceof SyntaxError && e.message.startsWith(as + ':') ? Object.assign(new SyntaxError((options.filename || name) + e.message.slice(as.length)), { code: 'GenericFailure' }) : e; }
-  if (o.system || o.late) {                       // (made of the module ternts wrote, and only then written short)
-    const was = o.sourceMaps ? r.map.mappings : null;
-    const m = o.system ? require('./system.cjs').system(r.code, was, o.system) : require('./lazy.cjs').lazy(r.code, was, o.late, new Set(Array.from(src.matchAll(/([\w$]+)\s*=\s*require\s*\(/g), (x) => x[1])), o.jsx);
-    r = { code: m.code, map: o.sourceMaps ? { ...r.map, mappings: m.mappings } : null };
+  if (o.system || o.late || o.five) {             // (made of what ternts wrote, and only then written short)
+    const become = (m) => { r = { code: m.code, map: o.sourceMaps ? { ...r.map, mappings: m.mappings } : null }; }, was = () => o.sourceMaps ? r.map.mappings : null;
+    if (o.system) become(require('./system.cjs').system(r.code, was(), o.system));
+    else if (o.late) become(require('./lazy.cjs').lazy(r.code, was(), o.late, new Set(Array.from(src.matchAll(/([\w$]+)\s*=\s*require\s*\(/g), (x) => x[1])), o.jsx));
+    const module = o.esm && !o.system && c.isModule !== false && c.isModule !== 'commonjs';
+    if (o.five) become(require('./es5.cjs').es5(r.code, was(), { jsx: o.jsx, module: module && c.isModule === 'unknown' ? 'unknown' : module }));
     if (ask) {
-      const least = shorten(r.code, as, { ...ask, whole: false, module: false, guess: false, sourceMap: !!o.sourceMaps });
+      const least = shorten(r.code, as, { ...ask, ...(o.system || o.late ? { whole: false, guess: false } : { guess: !module || c.isModule === 'unknown' }), module, old: o.five, ...(o.five && ask.keep_classes ? { keep_fns: true } : {}), sourceMap: !!o.sourceMaps });
       r = { code: least.code, map: o.sourceMaps ? { ...r.map, names: least.map.names, mappings: require('./print.cjs').through(least.map.mappings, r.map.mappings) } : null };
     }
   }

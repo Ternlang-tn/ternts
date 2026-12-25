@@ -32,6 +32,30 @@ fn super_hinted(p: mut P, at: int) bool:
             return true
     return false
 
+const HINT_SUPER_INIT = 31      # a class whose constructor calls super() inside an expression or a block, with fields to set
+
+fn super_init_hinted(p: mut P, at: int) bool:
+    for h in p.hints:
+        if h.kind == HINT_SUPER_INIT and h.pos == at:
+            return true
+    return false
+
+# At `super(` in a constructor. When its fields can't be set after a statement `super();`, each call sets them:
+# (super(a), _init(), this). (tsc sets them before the call, where there's no `this` yet.)
+fn super_call(p: mut P):
+    if p.mute == 0:
+        p.super_calls += 1
+    f = p.super_init
+    if f == "" or p.mute > 0:
+        next(&p)
+        return
+    emit_ts(&p)
+    put(&p, ";(" if p.expr_stmt == p.ts and p.nlb else "(")
+    next(&p)
+    args(&p)
+    emit_pe(&p)
+    put(&p, ", " + f + "(), this)")
+
 # `super.x` / `super[k]` in a static below ES2022 (moved out of the class) goes through the class's temps.
 # The class learns it needs them on a second pass: parse again with a hint at its start.
 fn static_super_hint(p: mut P):

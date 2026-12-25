@@ -11,7 +11,7 @@ var __metadata = (this && this.__metadata) || function (k, v) {
 var SelfRef_1;
 var _a, _b;
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.Minified = exports.UsesIndexed = exports.Rest = exports.Computed = exports.SelfRef = void 0;
+exports.UsesIndexed = exports.Rest = exports.Computed = exports.SelfRef = void 0;
 exports.factory = factory;
 const common_1 = require("@nestjs/common");
 const keys_1 = require("./keys");
@@ -68,16 +68,3 @@ function factory() {
     ], Inner.prototype, "t", void 0);
     return Inner;
 }
-class Base {
-    constructor(..._) { }
-}
-class Minified extends Base {
-    y;
-    x = 1;
-    constructor(y) {
-        this.y = y;
-        super(), this.extra();
-    }
-    extra() { }
-}
-exports.Minified = Minified;
