@@ -32,8 +32,10 @@ function is left), settle.tn (`var`s that nothing can see before they have their
 
 Checked: 5,995 package files parse after it; Test262's language tests give the same results but for functions' names and
 reading a `let` before its declaration; react-hook-form's 2,388 tests pass with all 10,625 files of its dependencies
-minified (names kept); a minified TypeScript compiles the same. Over 1,077 package files it takes 1.2 s of CPU to SWC's
-3.7, and the output is still slightly larger: +0.59%, after gzip +0.26%, brotli +0.30%. On single files it goes either
+minified (names kept); a minified TypeScript compiles the same. Over 1,077 package files it takes 1.3 s of CPU to SWC's
+3.8, and the output is as small but for +0.54%, after gzip +0.16%, brotli +0.20%; smaller on 487 files, larger on 497. Two thirds of
+the gzip difference is one file (vitest's index chunk: a library in it twice, 40 kB apart here and 30 there, and gzip looks back 32);
+without it +0.06%. So size is done: a new rule has to be worth its risk. On single files it goes either
 way: typescript.js 959 kB to 974 after gzip, react-dom 52.7 to 52.5. Judge a rule
 by all the files together, never by those two.
 
@@ -50,12 +52,13 @@ A rule that changes what a global means (`Infinity`, `undefined`, `Error`) must 
 
 Next, in this order:
 
-1. The rest of the gap to SWC. Our names compress as well as SWC's (tried by swapping them), so it's rewriting: functions called once in the middle of an expression. Not all of SWC's lead is
-   right: a 'use strict' after other statements means nothing, but SWC moves it to the front and the function turns
-   strict (axe-core has one). Tried
-   without gain: constants on the left of `===`. A function used once is only moved to where it's used if that
-   doesn't make it more often (not into a loop or another function), which SWC does.
+1. Linux and Windows: run what's new in events/ there (hot updates), and have it name what was saved (`told`), as on macOS.
 2. `parse`/`print`, SystemJS. SWC's compiled plugins can't run: say so.
+
+About size: our names compress as well as SWC's (tried by swapping them). Not all of SWC's lead is right: a 'use strict' after other
+statements means nothing, but SWC moves it to the front and the function turns strict (axe-core has one). Tried without gain:
+constants on the left of `===`. A function used once is only moved to where it's used if that doesn't make it more often (not into a
+loop or another function), which SWC does.
 
 AMD and UMD (`module.type`) are the CommonJS output in a wrapper: ts/wrap.tn, as is `module.lazy` (with it SWC's `export * as x`
 gives out a function instead of the module; ours loads that one at once). ts/cjs.tn renames a module's own `exports`, `require`
