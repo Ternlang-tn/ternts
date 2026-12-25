@@ -2,6 +2,7 @@
 # `ternts build`. Shared by main.tn (native) and wasi.tn (WebAssembly).
 import fs
 import json
+import min
 import nest
 import swagger
 import os
@@ -23,6 +24,7 @@ fn parse(args: [str]) Args:
     esm = false
     interop = false
     strict = false
+    minify = false
     jsx = ts.JSX_AUTO
     jsx_source = "react"
     jsx_factory = "React.createElement"
@@ -67,6 +69,8 @@ fn parse(args: [str]) Args:
             esm = true
         elif args[k] == "--interop":
             interop = true
+        elif args[k] == "--minify":
+            minify = true
         elif args[k] == "--strict":
             strict = true
         elif args[k].starts_with("--jsx="):
@@ -92,6 +96,7 @@ fn parse(args: [str]) Args:
             rest.push(args[k])
     o = mk_opts(use_define, esm, interop, strict, jsx, jsx_source, jsx_factory, jsx_frag)
     o.target = target
+    o.minify = minify
     return Args(args, o, jsx_given, project, rest)
 
 # Whether the command needs tasks or processes: dev, build --watch, --serve.
@@ -153,7 +158,13 @@ fn project(a: Args) Project:
         skipped = nst.plugins
         if len(skipped) > 0:
             os.eprint("ternts: nest-cli.json: compiler plugins aren't run (" + ", ".join(skipped) + "): what they add, such as undecorated DTO fields in the API docs, is missing from this build")
+    no_jsx_left(o)
     return Project(src, out, o)
+
+fn no_jsx_left(o: ts.Opts):
+    if o.minify and o.jsx == ts.JSX_PRESERVE:
+        os.eprint("ternts: --minify can't be used with jsx: preserve, which leaves the JSX in the output")
+        os.exit(1)
 
 # Every command but the async ones (is_async).
 fn run(a: Args):
@@ -191,6 +202,7 @@ fn run(a: Args):
         p = project(a)
         build(p.src, p.out, p.o, has(rest, "--no-spec"), has(rest, "--force"))
         return
+    no_jsx_left(a.o)
     if len(rest) >= 2 and rest[0] == "--outdir":
         dir = rest[1]
         files: [str] = []
@@ -202,7 +214,7 @@ fn run(a: Args):
             if text == "" and fs.error() != "":
                 errs[k] = "ternts: " + fs.error()
             else:
-                o = ts.transpile_with(text, for_file(a.o, files[k]), ts.empty_project(), "")
+                o = minified(ts.transpile_with(text, for_file(a.o, files[k]), ts.empty_project(), ""), for_file(a.o, files[k]))
                 if o.err != "":
                     errs[k] = files[k] + ":" + o.err
                 else:
@@ -218,7 +230,7 @@ fn run(a: Args):
     if len(rest) < 1:
         os.eprint("usage: ternts IN.ts [OUT.js] | --outdir DIR FILE... | --bench N FILE...")
         os.exit(1)
-    o = ts.transpile_with(read_or_exit(rest[0]), for_file(a.o, rest[0]), ts.empty_project(), "")
+    o = minified(ts.transpile_with(read_or_exit(rest[0]), for_file(a.o, rest[0]), ts.empty_project(), ""), for_file(a.o, rest[0]))
     if o.err != "":
         os.eprint(rest[0] + ":" + o.err)
         os.exit(1)
@@ -226,6 +238,27 @@ fn run(a: Args):
         write_out(rest[1], o)
     else:
         print(o.head + o.code)
+
+# One file's output, minified when that's asked for. A module's top level is its own; a script's may be used by others.
+# Class names stay where decorators are on: what uses these (injection, tables' names) goes by them.
+fn shorter(head: str, code: str, o: ts.Opts, maps: bool, inner: str) min.Min:
+    a = min.ask()
+    a.guess = true
+    a.keep_classes = o.decorators or o.metadata
+    r = min.minify_made(head, code, a, o.esm, maps, inner)
+    if r.err != "":
+        r.err += " (minifying what was made of it)"
+    return r
+
+fn minified(r: ts.Output, o: ts.Opts) ts.Output:
+    if not o.minify or r.err != "":
+        return r
+    q = shorter(r.head, r.code, o, false, "")
+    out = r
+    out.head = ""
+    out.code = q.code
+    out.err = q.err
+    return out
 
 fn write_parts(path: str, head: str, code: str):
     f = fs.create(path)
@@ -471,10 +504,22 @@ fn compile(j: Job, opt: ts.Opts, pr: ts.Project, maps: bool, nst: nest.Nest) Mad
     if maps:
         link = "\n//# sourceMappingURL=" + base_name(out) + ".map"
     code = r.head + r.code
+    small = ""                               # its map
+    if fo.minify:
+        if len(text) != len(src):
+            plain = swagger.blanked(plain)
+        q = shorter(r.head, r.code, fo, maps, ts.mappings_from(src, r.head + plain, len(r.head)) if maps else "")
+        if q.err != "":
+            none.err = file + ":" + q.err
+            return none
+        code = q.code
+        small = q.map
     if j.only_new and fs.read(out) == code + link:
         return none
     m = ""
-    if maps:
+    if maps and fo.minify:
+        m = ts.map_json(small, base_name(out), rel_path(dir_of(out), file))
+    elif maps:
         if len(text) != len(src):
             plain = swagger.blanked(plain)
         m = ts.source_map_from(src, r.head + plain, len(r.head), base_name(out), rel_path(dir_of(out), file))

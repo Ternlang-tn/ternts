@@ -2,7 +2,7 @@
 # Adds dev, --watch and --serve to the commands in cli.tn.
 #
 #   ternts IN.ts [OUT.js] | --outdir DIR FILE... | --bench N FILE...
-#   ternts build [SRC OUT] [-p tsconfig.json] [--no-spec] [--force] [--watch]
+#   ternts build [SRC OUT] [-p tsconfig.json] [--no-spec] [--force] [--watch] [--minify]
 #   ternts dev [SRC OUT] [--warm] [-- CMD...]
 #   ternts serve [DIR] [--port N] [--host H]      a development server for browser apps (serve/)
 #   ternts run FILE|NAME [ARGS...]               a program on the engine in engine/ (run/)
@@ -25,7 +25,7 @@ import tsconfig
 import watcher
 
 # (js/cli.cjs says the same for the npm command)
-const HELP = "ternts VERSION: TypeScript to JavaScript, as tsc emits it\n\n  ternts build [-p tsconfig.json] [--watch]   the project in tsconfig.json\n  ternts build SRC OUT [--esm]                a directory, without a tsconfig\n  ternts dev [--warm] [-- CMD...]             build, run, and rebuild + restart on save\n  ternts serve [DIR] [--port N] [--host H]    a dev server for React and TypeScript apps\n  ternts run FILE|SCRIPT [ARGS]               on ternts' own JavaScript engine, without Node (experimental)\n  ternts install                              the lockfile's packages, shared between checkouts\n  ternts IN.ts [OUT.js]                       one file\n\nhttps://ternlang.dev/ts/"
+const HELP = "ternts VERSION: TypeScript to JavaScript, as tsc emits it\n\n  ternts build [-p tsconfig.json] [--watch]   the project in tsconfig.json\n  ternts build --minify                       ... in as few bytes as it can be written (one file too)\n  ternts build SRC OUT [--esm]                a directory, without a tsconfig\n  ternts dev [--warm] [-- CMD...]             build, run, and rebuild + restart on save\n  ternts serve [DIR] [--port N] [--host H]    a dev server for React and TypeScript apps\n  ternts run FILE|SCRIPT [ARGS]               on ternts' own JavaScript engine, without Node (experimental)\n  ternts install                              the lockfile's packages, shared between checkouts\n  ternts IN.ts [OUT.js]                       one file\n\nhttps://ternlang.dev/ts/"
 
 fn main():
     argv = os.args()

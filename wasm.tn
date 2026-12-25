@@ -24,11 +24,7 @@ export fn transpile(src: str, file: str, esm: bool, want_map: bool, options: str
                 _ = json.decode(json.dump(v.field("$minify")), &a)
             Err(e):
                 pass
-        a.module = o.esm
-        if r.head.contains("__esModule"):        # (what was its top level is in a function of its own)
-            a.whole = true
-            a.top_names = 1
-        q = min.minify(code, a, want_map, ts.mappings_from(src, code, len(r.head)) if want_map else "")
+        q = min.minify_made(r.head, r.code, a, o.esm, want_map, ts.mappings_from(src, code, len(r.head)) if want_map else "")
         r.err = q.err
         code = q.code
         if want_map:

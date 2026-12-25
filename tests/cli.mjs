@@ -147,6 +147,21 @@ export async function runCli({ bin }) {
     const r4 = tn(['build', 'nope', 'dist'], { cwd: d });
     res.check('build of a missing SRC directory: nonzero exit and a message', r4.status !== 0 && r4.stderr.length > 0, () => show(r4));
   }
+  // --minify: one file and a build; what may be used from elsewhere keeps its name
+  {
+    const d = fresh('minify', { 'src/lib.ts': 'export function twice(first: number) {\n  const result = first * 2;\n  return result;\n}\n', 'src/main.ts': 'import { twice } from "./lib";\nconst long: number = twice(4);\nexport const answer = () => {\n  if (long > 1) throw new Error("here");\n  return long;\n};\n', 'src/script.ts': 'function forOthers(first: number) { return first; }\nvar unused = 1;\n', 'src/dec.ts': 'const D = (c: any) => c;\n@D class Named { static n = Named.name; }\nexport const name = Named.n;\n', 'src/m.mts': 'export const long: number = 1;\n' });
+    const text = (f) => fs.readFileSync(path.join(d, f), 'utf8'), node = (code) => run(process.execPath, ['--enable-source-maps', '-e', code], { cwd: d });
+    const one = tn(['src/script.ts', '--minify'], { cwd: d }), esm = tn(['src/lib.ts', '--minify', '--esm'], { cwd: d });
+    res.check('one file --minify', one.stdout.trim() === 'function forOthers(e){return e}var unused=1;' && esm.stdout.trim() === 'export function twice(e){return e*2}', () => show(one) + '\n' + show(esm));
+    const plain = tn(['build', 'src', 'dist'], { cwd: d }), before = text('dist/main.js'), r = tn(['build', 'src', 'dist', '--minify', '--sourcemap'], { cwd: d }), after = text('dist/main.js');
+    const ran = node('const m = require("./dist/main.js"); console.log(require("./dist/dec.js").name); m.answer()');
+    res.check('build --minify after a build without', plain.status === 0 && r.status === 0 && after.length < before.length && !after.includes('long') && text('dist/script.js').startsWith('function forOthers(e){return e}var unused=1;') && /^export const long=1;/.test(text('dist/m.mjs')), () => show(r) + '\n' + after);
+    res.check('build --minify: it runs, class names stay with decorators, errors are shown in the source', /^Named\n/.test(ran.stdout) && /src\/main\.ts:4:\d+/.test(ran.stderr), () => show(ran));
+    const t = mtime(path.join(d, 'dist/main.js')), again = tn(['build', 'src', 'dist', '--minify', '--sourcemap'], { cwd: d }), same = mtime(path.join(d, 'dist/main.js')) === t, back = tn(['build', 'src', 'dist'], { cwd: d });
+    res.check('build --minify: again writes nothing, without it all', again.status === 0 && same && back.status === 0 && text('dist/main.js') === before, () => show(again) + '\n' + show(back));
+    const no = tn(['src/lib.ts', '--minify', '--jsx=preserve'], { cwd: d });
+    res.check('--minify with jsx: preserve is refused', no.status === 1 && /jsx: preserve/.test(no.stderr), () => show(no));
+  }
   // the npm command's WebAssembly fallback: the same files, byte for byte
   {
     const state = wasmState('ternts-cli.wasm');

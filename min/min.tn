@@ -111,3 +111,19 @@ fn minify(src: str, a0: Ask, want_map: bool, inner: str) Min:
 
 fn failed(err: str) Min:
     return Min("", err, "", [])
+
+# The same for what ts.transpile made of a file: its head and the rest.
+fn minify_made(head: str, code: str, a0: Ask, esm: bool, want_map: bool, inner: str) Min:
+    a = a0
+    a.module = esm
+    if head.contains("__esModule"):              # (what was its top level is in a function of its own)
+        a.whole = true
+        a.top_names = 1
+        a.guess = false
+    r = minify(head + code, a, want_map, inner)
+    if r.err != "" and not a.guess:              # (.mts stays a module; an await outside of functions)
+        a.guess = true
+        q = minify(head + code, a, want_map, inner)
+        if q.err == "":
+            return q
+    return r

@@ -39,14 +39,17 @@ Tools in `harness/min/` (copy `mincheck.tn` to the root and `tern build mincheck
 `inplace.cjs` (minify a project's node_modules, then run its tests). Flags: w whole file, r rename, s rewrite, k keep
 names, d NODE_ENV=production, m map, a ASCII.
 
+Connected: `minify()`, `minify: true` and `jsc.minify` in `js/swc.cjs` (`asked()` turns SWC's options into an `Ask`; each was
+compared with @swc/core 1.16.12), and `ternts build --minify`, `ternts IN OUT --minify` (cli.tn's `shorter()`; a file without
+import or export keeps its top level, class names stay where decorators are on). terser-webpack-plugin's `swcMinify` works with
+it; NestJS's own packages, built with `--minify`, serve the same answers. Not done, and refused with an error: `mangle.props`,
+`mangle.ie8`, name caches, `sourceMap` as an object. After gzip lodash and react-dom's development build are 2-3% larger than
+SWC's, which puts functions used once where they're called.
+
 Next, in this order:
 
-1. `js/swc.cjs`: `minify`/`minifySync`, `minify: true` (alone: white space only), `jsc.minify` {compress, mangle}. As SWC:
-   on by default in `minify()`, top level renamed only for modules or with `toplevel`, comments dropped unless
-   `format.comments: 'some'`; keep_classnames, keep_fnames, reserved, global_defs, drop_console, pure_funcs. What isn't
-   done (mangle.props, name caches) throws an error that says so.
-2. `jsc.transform.optimizer.globals` (vars, envs, typeofs) with `replaced()` of min/defs.tn, through `wasm.tn`.
-3. `ternts build --minify` and `ternts IN OUT --minify` (cli.tn's compile(); part of state.tn's shape; keep class names
-   where decorators are on).
-4. A `minify` suite in tests/ (t1.js and t2.js are a start); the README.
-5. Then React refresh outside `serve`, UMD, `parse`/`print`. SWC's compiled plugins can't run: say so.
+1. `jsc.transform.optimizer.globals` (vars, envs, typeofs) with `replaced()` of min/defs.tn, through `wasm.tn`.
+2. `transform()` drops all comments, SWC keeps them (licences with `minify: true`; webpack's `/* webpackChunkName */`).
+3. A `minify` suite in tests/ that runs what comes out (t1.js and t2.js are a start; the options are in swc.mjs and cli.mjs);
+   the README.
+4. Then React refresh outside `serve`, UMD, `parse`/`print`. SWC's compiled plugins can't run: say so.
