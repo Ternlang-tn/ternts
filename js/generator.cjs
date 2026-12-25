@@ -307,7 +307,11 @@ class Machine {
 // tree, its generator functions made functions
 function generators(tree, fresh, use) {
   const go = (n) => {
-    if (Array.isArray(n)) return n.map((x) => x && typeof x === 'object' ? go(x) : x);
+    if (Array.isArray(n)) {
+      let all = n;
+      for (let i = 0; i < n.length; i++) { const x = n[i], w = x && typeof x === 'object' ? go(x) : x; if (w !== x) { if (all === n) all = n.slice(); all[i] = w; } }
+      return all;
+    }
     let out = n;
     for (const k in n) { const v = n[k]; if (k === 'span' || v === null || typeof v !== 'object') continue; const w = go(v); if (w !== v) { if (out === n) out = { ...n }; out[k] = w; } }
     if (!out.generator || !out.body || !out.body.stmts) return out;

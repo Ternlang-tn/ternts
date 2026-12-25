@@ -167,7 +167,7 @@ class Context {
 class Lower {
   constructor(tree) {
     this.taken = new Set(); this.names = new Map(); this.consts = new Set(); this.helpers = new Set(); this.templates = [];
-    nodes(tree, function see(n) { if (n.type === 'Identifier' && n.ctxt) this.taken.add(n.value); nodes(n, see.bind(this)); }.bind(this));
+    nodes(tree, function see(n) { if (n.type === 'Identifier') { if (n.ctxt) this.taken.add(n.value); return; } if (n.generator) this.generators = true; nodes(n, see.bind(this)); }.bind(this));
     this.analyse(tree);
     this.c = new Context('top', null, {});
     this.strict = tree.type === 'Module' || directives(tree.body).includes('use strict');
@@ -721,7 +721,7 @@ function directives(body) { const all = []; for (const s of body) { if (s.type !
 
 // src: the ES2015 of a module or a script; mappings: from there to its source, or null
 function es5(src, mappings, { jsx, module }) {
-  const lower = new Lower(parse(src, { syntax: 'ecmascript', jsx, decorators: true }, module)), tree = generators(lower.tree, (s) => lower.fresh(s), (name) => lower.help(name));
+  const lower = new Lower(parse(src, { syntax: 'ecmascript', jsx, decorators: true }, module)), tree = lower.generators ? generators(lower.tree, (s) => lower.fresh(s), (name) => lower.help(name)) : lower.tree;
   const wanted = new Set(), want = (h) => { for (const x of NEEDS[h] || []) want(x); wanted.add(h); };
   for (const h of lower.helpers) want(h);
   const said = directives(tree.body).length, first = tree.body.slice(0, said).map((s) => JSON.stringify(s.expression.value) + ';\n').join(''), bang = tree.interpreter ? `#!${tree.interpreter}\n` : '';

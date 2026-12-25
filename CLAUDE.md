@@ -89,7 +89,7 @@ project's own `core-js-compat` package (SWC has a list built in); it takes in a 
 ES5 (`js/es5.cjs`, then `js/generator.cjs` for generators) is made of the ES2015 output, a tree to a tree; it's also what comes out without a
 `target` or `env`, as in SWC, and what `env.targets` with IE or old browsers gets. es3 is the same. The minifier then adds nothing newer (`Ask.old`). Of
 1,751 of Test262's language tests 89 fail as ES5, 257 with SWC; most of the 89 are what ES5 can't do (names used before their `let`,
-direct eval, arrays whose iterator was changed). TypeScript, acorn and Prettier turned to ES5 give the same results. It takes 2.5 times SWC's time.
+direct eval, arrays whose iterator was changed). TypeScript, acorn and Prettier turned to ES5 give the same results. It takes 2.5 times SWC's time (the other targets: the same).
 
 Where a rule writes something else in the place of `{...a}`, `[a] ** b`, `<b/>`, use `apart` (ts/core.tn): in minified code no space may stand before it. When
 `super()` is inside an expression or a block, class fields are set by `_init()` after each call; tsc sets them before, which throws.
