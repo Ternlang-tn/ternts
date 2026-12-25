@@ -4,6 +4,8 @@
 // scopes.cjs.
 // It takes what a well-formed file may hold: of the mistakes only an engine or tsc would find, few are found here.
 
+const { number } = require('./scopes.cjs');
+
 const END = 0, NAME = 1, NUM = 2, BIG = 3, STR = 4, TPL = 5, PRIV = 6, OP = 7;
 const ID_START = /[\p{ID_Start}$_]/u, ID_PART = /[\p{ID_Continue}$\u200c\u200d]/u;
 const words = (s) => new Set(s.split(' '));
@@ -1672,10 +1674,10 @@ function parse(src, { syntax = 'ecmascript', tsx = false, jsx = false, decorator
   };
   try {
     if (kind === 'unknown') {
-      try { const [tree, esm] = run(true); if (esm) return tree; } catch (e) { if (!(e instanceof Fail)) throw e; }
-      return run(false)[0];
+      try { const [tree, esm] = run(true); if (esm) return number(tree); } catch (e) { if (!(e instanceof Fail)) throw e; }
+      return number(run(false)[0]);
     }
-    return run(kind === true)[0];
+    return number(run(kind === true)[0]);
   } catch (e) {
     if (!(e instanceof Fail)) throw e;
     const before = src.slice(0, e.at), line = before.split('\n').length, column = e.at - before.lastIndexOf('\n');

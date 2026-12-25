@@ -61,8 +61,8 @@ Comments that tools read stay (`kept_comment`, ts/core.tn), only where those too
 and Vite's in `import(...)`, `istanbul`/`c8`/`v8 ignore` before statements, licences between statements. Every other place is
 unsafe: much of `ts/` looks at the text of parameters and keys.
 
-`parse` and `print` are JavaScript (`js/ast.cjs`, `js/print.cjs`): SWC's tree and SWC's layout. Compared with SWC 1.16.12 over
-12,000 files (Nest, fixtures, packages, half of Test262): 2 trees differ (SWC reads an escaped `get` wrongly), 99% print
+`parse` and `print` are JavaScript (`js/ast.cjs`, `js/scopes.cjs` for `ctxt`, `js/print.cjs`): SWC's tree and SWC's layout. Compared with SWC 1.16.12 over
+12,000 files (Nest, fixtures, packages, half of Test262): 19 trees differ (scope numbers mostly), 99% print
 the same text; the short form reads back as the same tree. A tree given to `transform`, or changed by the `plugin` option, is printed and then
 transformed; source maps go through both steps. A JavaScript file's imports all stay, used or not (as tsc and SWC).
 
