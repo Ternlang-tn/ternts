@@ -1,0 +1,146 @@
+# AMD and UMD (js/swc.cjs: `module.type`): the CommonJS output in a function whose parameters are the modules it
+# imports. The transpiler writes WRAP_DEP("x") for an import instead of require("x"), so the two can be told apart:
+# a require() in the source is the source's own business.
+import json
+
+const WRAP_UMD = 1
+const WRAP_AMD = 2
+const WRAP_OUT = "__ternts_out"                   # what `export = x` sets
+const WRAP_DEP = "__ternts_in"
+
+struct Wrapping:
+    specs: [str]
+    params: {str: str}      # spec -> its parameter
+    taken: {str: bool}
+    exports: bool           # what's inside mentions `exports`
+    uri: bool               # ... and AMD's module.uri
+    returns: bool           # it had `export =`: the function returns the module
+
+# `globals`: the global variables that modules are in a browser without a loader, by module. `id`: AMD's name for the module.
+fn wrapped(r: Output, kind: int, file: str, globals: {str: str}, id: str) Output:
+    w = Wrapping([], {}, {}, false, false, false)
+    all = r.head + r.code
+    first = ""                                   # (#!/usr/bin/env node stays the first line)
+    head = r.head
+    code = r.code
+    if all.starts_with("#!"):
+        end = all.find("\n") + 1
+        first = all[..end] if end > 0 else all + "\n"
+        if len(first) <= len(head):
+            head = head[len(first)..]
+        elif head == "":
+            code = code[min(len(first), len(code))..]
+    head = unwrapped(&w, head, all)
+    code = unwrapped(&w, code, all)
+    names: [str] = ["exports"] if w.exports else []
+    params = names
+    for s in w.specs:
+        names.push(s)
+        params.push(w.params[s])
+    top = first
+    if kind == WRAP_AMD:
+        names = ["require"]
+        ps = ["require"]
+        if w.exports:
+            names.push("exports")
+            ps.push("exports")
+        if w.uri:
+            names.push("module")
+            ps.push("module")
+        for s in w.specs:
+            names.push(s)
+            ps.push(w.params[s])
+        top += "define(" + (json.encode(id) + ", " if id != "" else "") + json.encode(names) + ", function (" + ", ".join(ps) + ") {\n"
+    else:
+        cjs: [str] = ["exports"] if w.exports else []
+        page: [str] = []
+        own = "global" + member(global_name(without_ending(file)))
+        if w.exports:
+            page.push(own + " = {}")
+        for s in w.specs:
+            cjs.push("require(" + json.encode(s) + ")")
+            page.push("global" + member(globals.get(s, global_name(s))))
+        a = "module.exports = " if w.returns else ""
+        b = own + " = " if w.returns else ""
+        top += "(function (global, factory) {\n"
+        top += "    if (typeof module === \"object\" && typeof module.exports === \"object\") " + a + "factory(" + ", ".join(cjs) + ");\n"
+        top += "    else if (typeof define === \"function\" && define.amd) define(" + json.encode(names) + ", factory);\n"
+        top += "    else if (global = typeof globalThis !== \"undefined\" ? globalThis : global || self) " + b + "factory(" + ", ".join(page) + ");\n"
+        top += "})(this, function (" + ", ".join(params) + ") {\n"
+    return Output(top + head, code + ("" if code.ends_with("\n") or code == "" else "\n") + "});\n", r.err)
+
+# Some of the output with parameters for its imports.
+fn unwrapped(w: mut Wrapping, code: str, all: str) str:
+    t = toks(code)
+    n = len(t.kind)
+    out: [str] = []
+    at = 0
+    for i in 0..n:
+        if t.kind[i] != T_NAME or t_op(t, i - 1, 46):
+            continue
+        if t_is(code, t, i, "exports"):
+            w.exports = true
+        elif t_is(code, t, i, "module") and t_op(t, i + 1, 46) and i + 2 < n and t_is(code, t, i + 2, "uri"):
+            w.uri = true
+        elif t_is(code, t, i, WRAP_OUT) and t_op(t, i + 1, 61):
+            out.push(code[at..t.a[i]])
+            out.push("return")
+            at = t.b[i + 1]
+            w.returns = true
+        elif t_is(code, t, i, WRAP_DEP) and t_op(t, i + 1, 40) and i + 3 < n:
+            s = t_str(code, t, i + 2)
+            if not (s in w.params):
+                name = "_" + module_base(js_string(s))
+                while name in w.taken or all.contains(name):
+                    name += "_"
+                w.taken[name] = true
+                w.params[s] = name
+                w.specs.push(s)
+            out.push(code[at..t.a[i]])
+            if t_op(t, i - 1, 61) or t_op(t, i - 1, 40):          # (else it's imported for what it does)
+                out.push(w.params[s])
+            at = t.b[i + 3]
+    out.push(code[at..])
+    return "".join(out)
+
+fn without_ending(file: str) str:
+    k = len(file)
+    while k > 0 and file.byte(k - 1) != 47 and file.byte(k - 1) != 92:
+        k -= 1
+    dot = len(file)
+    for i in k + 1..len(file):
+        if file.byte(i) == 46:
+            dot = i
+    return file[k..dot]
+
+# "@scope/some-lib" -> someLib, as SWC has it.
+fn global_name(spec: str) str:
+    e = len(spec)
+    while e > 0 and spec.byte(e - 1) == 47:
+        e -= 1
+    k = e
+    while k > 0 and spec.byte(k - 1) != 47:
+        k -= 1
+    out = ""
+    up = false                                   # the next letter starts a word
+    first = true
+    for i in k..e:
+        c = spec.byte(i)
+        x = spec[i..i + 1]
+        if c >= 48 and c <= 57:
+            out += x
+            up = true
+        elif c >= 97 and c <= 122 or c >= 65 and c <= 90:
+            out += x.upper() if up else x.lower() if first else x
+            up = false
+        elif out != "":
+            up = true
+            first = false
+    return out
+
+# How a property is got at: .name, .My.Lib (as given in `globals`), or ["2d"].
+fn member(name: str) str:
+    ok = name != "" and not (name.byte(0) >= 48 and name.byte(0) <= 57)
+    for i in 0..len(name):
+        ok = ok and (is_id(name.byte(i)) or name.byte(i) == 46)
+    return "." + name if ok else "[" + json.encode(name) + "]"

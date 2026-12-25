@@ -1311,7 +1311,7 @@ fn import_expr(p: mut P):
         p.is_module = true                       # import.meta makes the file a module (tsc)
     if n.tok == T_OP and n.op == 46 and not p.esm and p.import_meta_cjs and import_meta_cjs(&p):
         return
-    if n.tok == T_OP and n.op == 40 and (p.esm or p.node_module):
+    if n.tok == T_OP and n.op == 40 and (p.esm or p.node_module or p.keep_dynamic):
         next(&p)
         args(&p)
         return
@@ -1320,6 +1320,13 @@ fn import_expr(p: mut P):
         next(&p)
         emit_to(&p, a)
         skip_ts(&p)
+        if p.wrap == WRAP_AMD:
+            put(&p, "new Promise((resolve, reject) => require([")
+            assign(&p, false)
+            if p.interop:
+                need_star(&p, a)
+            close_import_call(&p, "], (m) => resolve(__importStar(m)), reject))" if p.interop else "], resolve, reject))")
+            return
         if p.tok == T_STR:
             n2 = peek_tok(&p)
             if n2.tok == T_OP and (n2.op == 41 or n2.op == 44):
@@ -1362,11 +1369,11 @@ fn import_meta_cjs(p: mut P) bool:
     prop = tok_text(&p)
     text = ""
     if prop == "url":
-        text = "require(\"url\").pathToFileURL(__filename).toString()"
+        text = "require(\"url\").pathToFileURL(__filename).toString()" if p.wrap == 0 else "new URL(module.uri, document.baseURI).href"
     elif prop == "dirname":
-        text = "__dirname"
+        text = "__dirname" if p.wrap == 0 else "module.uri.split(\"/\").slice(0, -1).join(\"/\")"
     elif prop == "filename":
-        text = "__filename"
+        text = "__filename" if p.wrap == 0 else "module.uri.split(\"/\").pop()"
     else:
         restore(&p, s)
         return false

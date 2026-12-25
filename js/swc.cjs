@@ -169,23 +169,24 @@ function translated(c, file) {
   const target = String(jsc.target || (c.env ? yearOf(c.env, c.cwd) : 'es2015')).toLowerCase();           // (SWC's own default is ES5)
   if (!TARGETS.includes(target)) cannot(`target ${target} is not supported; the oldest is es2015`);
   const type = mod.type || 'es6';
-  if (type !== 'commonjs' && type !== 'es6' && type !== 'nodenext') cannot(`\`module.type\` ${type} is not supported`);
+  const wrap = type === 'umd' || type === 'amd' ? { kind: type, globals: mod.globals || {}, id: mod.moduleId || '' } : undefined, es = type === 'es6' || type === 'nodenext';
+  if (type !== 'commonjs' && !es && !wrap) cannot(`\`module.type\` ${type} is not supported`);
   if (mod.lazy) cannot('`module.lazy` is not supported');
   const runtime = react.runtime || 'classic';
   const compilerOptions = {
     target: target === 'es2023' || target === 'es2024' ? 'es2022' : target,
-    module: type === 'commonjs' ? 'commonjs' : 'esnext',
+    module: es ? 'esnext' : 'commonjs',
     esModuleInterop: !mod.noInterop && mod.importInterop !== 'none',
     useDefineForClassFields: t.useDefineForClassFields !== false,
     experimentalDecorators: !!t.legacyDecorator, emitDecoratorMetadata: !!t.decoratorMetadata,
     verbatimModuleSyntax: !!t.verbatimModuleSyntax, strictNullChecks: true,
-    alwaysStrict: type === 'commonjs' && mod.strictMode !== false,
+    alwaysStrict: !es && mod.strictMode !== false,
     jsx: runtime === 'preserve' ? 'preserve' : runtime === 'classic' ? 'react' : react.development ? 'react-jsxdev' : 'react-jsx',
     jsxImportSource: react.importSource || 'react',
     jsxFactory: react.pragma || 'React.createElement', jsxFragmentFactory: react.pragmaFrag || 'React.Fragment',
   };
   const types = parser.syntax === 'typescript', jsx = (types ? parser.tsx : parser.jsx) || /\.[jt]sx$/.test(file);
-  return { compilerOptions, esm: type !== 'commonjs', importMetaCjs: type === 'commonjs' && !mod.preserveImportMeta, jestHoist: !!(t.hidden && t.hidden.jest), ext: types ? (jsx ? '.tsx' : '.ts') : jsx ? '.jsx' : '.js', sourceMaps: c.sourceMaps, refresh, defs: globals(t.optimizer && t.optimizer.globals), minify: inTransform(c, jsc.minify) };
+  return { compilerOptions, esm: es, wrap, keepDynamic: !!mod.ignoreDynamic, unmarked: !es && !!mod.strict, importMetaCjs: (type === 'commonjs' || type === 'amd') && !mod.preserveImportMeta, jestHoist: !!(t.hidden && t.hidden.jest), ext: types ? (jsx ? '.tsx' : '.ts') : jsx ? '.jsx' : '.js', sourceMaps: c.sourceMaps, refresh, defs: globals(t.optimizer && t.optimizer.globals), minify: inTransform(c, jsc.minify) };
 }
 
 // ---- jsc.paths and jsc.baseUrl
@@ -239,7 +240,7 @@ function transformSync(src, options = {}) {
   if (c === null) throw new Error(`cannot process file because it's ignored by .swcrc: ${file}`);
   const o = translated(c, file), name = path.basename(file), as = name.replace(/\.[cm]?[jt]sx?$/, '') + o.ext;     // (what the parser is told, not the file's name)
   let r;
-  try { r = transpiler({ compilerOptions: o.compilerOptions, jestHoist: o.jestHoist, importMetaCjs: o.importMetaCjs, defs: o.defs, refresh: o.refresh, minify: o.minify }).transform(src, as, { esm: o.esm, sourceMap: !!o.sourceMaps, rename: renames(src, file, c) }); }
+  try { r = transpiler({ compilerOptions: o.compilerOptions, jestHoist: o.jestHoist, importMetaCjs: o.importMetaCjs, wrap: o.wrap, keepDynamic: o.keepDynamic, unmarked: o.unmarked, defs: o.defs, refresh: o.refresh, minify: o.minify }).transform(src, as, { esm: o.esm, sourceMap: !!o.sourceMaps, rename: renames(src, file, c) }); }
   catch (e) { throw e instanceof SyntaxError && e.message.startsWith(as + ':') ? Object.assign(new SyntaxError((options.filename || name) + e.message.slice(as.length)), { code: 'GenericFailure' }) : e; }
   if (!o.sourceMaps) return { code: r.code };
   const map = { ...r.map, sources: [c.sourceFileName || (options.filename ? options.filename : '<anon>')] };

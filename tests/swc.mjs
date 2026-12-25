@@ -28,6 +28,37 @@ export async function runSwc() {
   await test('decorators', () => { run.meta = []; run(go('const D: any = () => () => {}; class K {} class S { @D() a: string | null; @D() b: K; @D() c: number; }', { transform: { legacyDecorator: true, decoratorMetadata: true } }).code); return is(run.meta.map(([, v]) => v.name), ['Object', 'K', 'Number']); });
   await test('jsx', () => { const x = (react, parser = {}) => go('export const a = <b/>', { parser: { syntax: 'typescript', ...parser }, transform: { react } }, { filename: 'a.tsx' }).code; return is([/React\.createElement\("b"/.test(x()), /h\("b"/.test(x({ pragma: 'h' })), /preact\/jsx-runtime/.test(x({ runtime: 'automatic', importSource: 'preact' })), /jsx-dev-runtime/.test(x({ runtime: 'automatic', development: true })), /<b\/>/.test(x({ runtime: 'preserve' }))], [true, true, true, true, true]); });
   await test('jest and import.meta', () => { const c = go("import x from './x'; jest.mock('./x'); x(import.meta.url);", { transform: { hidden: { jest: true } } }).code; return is([c.indexOf('jest.mock') < c.indexOf('require("./x")'), c.includes('import.meta')], [true, false]); });
+  await test('AMD and UMD', async () => {
+    // The same module in Node, with an AMD loader and on a page without either; then minified, and `export =`.
+    const src = "import d, { a as b } from './dep';\nimport * as ns from '@s/other-lib';\nimport 'side';\nimport type { T } from 't';\nexport let n: number = b + d + ns.q;\nexport function up() { n++ }\nexport default class K {}\nexport { a as z } from './dep';\nexport * from 'all';\nexport const later = () => import('lazy');\nexport const where = () => { throwing() };\n";
+    const mods = { './dep': { __esModule: true, a: 1, default: 10 }, '@s/other-lib': { q: 100 }, side: {}, all: { x: 5, default: 6 }, lazy: { l: 7 } }, ran = [];
+    const load = (code, how) => {
+      const box = { Reflect, console }, m = { exports: {} }; let names, out;
+      if (how === 'node') { vm.runInNewContext(`(function (exports, require, module) {${code}\n})`, box)(m.exports, (k) => (ran.push(k), mods[k]), m); return m.exports; }
+      if (how === 'page') { Object.assign(box, { dep: mods['./dep'], OTHER: { Lib: mods['@s/other-lib'] }, side: {}, all: mods.all }); vm.runInNewContext(code, box); return box.myFile; }
+      const need = (list, ok) => ok(...list.map((k) => mods[k]));
+      box.define = (...a) => { if (typeof a[0] === 'string') ran.push('id ' + a.shift()); names = a[0]; const e = {}; out = a[1](...names.map((k) => k === 'exports' ? e : k === 'require' ? need : (ran.push(k), mods[k]))) || e; }; box.define.amd = {};
+      vm.runInNewContext(code, box); return out;
+    };
+    const seen = (e) => { const was = e.n; e.up(); return [was, e.n, typeof e.default, e.z, e.x, Object.keys(e).sort().join(), e.__esModule]; }, want = [111, 112, 'function', 1, 5, 'default,later,n,up,where,x,z', true];
+    const make = (type, more = {}, jsc = {}) => go(src, jsc, { filename: 'my-file.ts', module: { type, globals: { '@s/other-lib': 'OTHER.Lib' }, ...more }, sourceMaps: true });
+    for (const small of [{}, { minify: { compress: true, mangle: true } }]) for (const [type, how] of [['umd', 'node'], ['umd', 'amd'], ['umd', 'page'], ['amd', 'amd']]) {
+      const o = make(type, {}, small), bad = is(seen(load(o.code, how)), want); if (bad) return `${type} in ${how} ${JSON.stringify(small)}: ${bad}\n${o.code}`;
+      const at = o.code.indexOf('throwing()'), up = o.code.slice(0, at), line = up.split('\n').length - 1, found = new SourceMap(JSON.parse(o.map)).findEntry(line, at - up.lastIndexOf('\n') - 1); if (found.originalLine !== 10) return `${type}: throwing() is mapped to line ${found.originalLine + 1}\n${o.code}`;
+    }
+    const lazy = await load(make('amd', { moduleId: 'the/id' }).code, 'amd').later(), eq = (type, how) => load(go('class A { x = 1 }\nexport = A;', {}, { filename: 'my-file.ts', module: { type } }).code, how).name;
+    return is([lazy.l, lazy.default.l, ran.includes('id the/id'), ran.includes('side')], [7, 7, true, true]) || is([eq('umd', 'node'), eq('umd', 'amd'), eq('umd', 'page'), eq('amd', 'amd')], ['A', 'A', 'A', 'A'])
+      || is([make('umd', { strict: true }).code.includes('__esModule", {'), make('commonjs', { ignoreDynamic: true }).code.includes("import('lazy')"), go("require('own'); import a from 'a'; a()", {}, { module: { type: 'umd' } }).code.includes("require('own')")], [false, true, true]);
+  });
+  await test('names that CommonJS has', () => {
+    const at = (src, more) => run(go(src, {}, more).code, { e: { x: 9, exports: 8 } }), out = [];
+    for (const n of ['exports', 'require']) out.push(at(`var ${n} = 5; const o = { ${n}, a: { ${n}: 2 } }, { ${n}: z } = o; class C { ${n} = 3; m() { return this.${n} + ${n} } } export { ${n} }; export const b = ${n} + z + o.a.${n} + new C().m(), r = /["'${n}]/.test('"');`),
+      at(`export const ${n} = 1, c = ${n} + 1;`), at(`export function ${n}() { return 4 }\nexport const d = ${n}();`).d, at(`export const f = ({ ${n} }, q = ${n}) => { let k = { ${n} }; return k.${n} + q }; const ${n} = 6;`).f({ [n]: 1 }), at(`import { x as ${n} } from 'e'; export const g = ${n}`).g);
+    out.push(at("import t from 'e'; const { __importDefault, x: exports } = { x: 3, __importDefault: 4 }; export { __importDefault, exports }; export const s = t.x + exports"));
+    out.push(at("import { exports } from 'e'; export const h = exports; export * as require from 'e'"));
+    const sorted = (x) => x && typeof x === 'object' ? Object.fromEntries(Object.keys(x).sort().map((k) => [k, sorted(x[k])])) : x;
+    return is(out.map(sorted), [{ exports: 5, b: 20, r: true }, { exports: 1, c: 2, exports1: 1 }, 4, 2, 9, { require: 5, b: 20, r: true }, { require: 1, c: 2, require1: 1 }, 4, 2, 9, { __importDefault: 4, exports: 3, s: 12 }, { h: 8, require: { x: 9, exports: 8, default: { x: 9, exports: 8 } } }].map(sorted));
+  });
   await test('source maps', () => { const a = go('let a: number = 1', {}, { sourceMaps: true }), b = go('let a = 1', {}, { sourceMaps: 'inline' }), m = JSON.parse(a.map); return is([m.sources, m.sourcesContent, 'map' in b, /sourceMappingURL=data:application\/json;base64,/.test(b.code), 'map' in go('1')], [['a.ts'], ['let a: number = 1'], false, true, false]); });
   await test('where an import that fails is', () => {
     const src = "import type { T } from './t';\nimport {\n  a,\n  b,\n} from './two';\nimport c from \"./three\";\nimport './four';\nexport * from './five';\njest.mock('./three');\nconst makesNoSense = [a, b, c];\nthrowing(makesNoSense);\n";
@@ -68,7 +99,7 @@ export async function runSwc() {
       || is([make(src, 'es6', { development: false }).includes('$Refresh'), make('export const a = 1', 'es6').includes('$Refresh'), make(src, 'es6', { refresh: { refreshReg: 'my.reg', refreshSig: 'my.sig' } }).includes('=my.sig();')], [false, false, true]);
   });
   await test('mistakes', () => refuses('a.ts:2', () => go('let a = 1;\nlet b = ;')));
-  for (const [what, jsc, more] of [['es5', { target: 'es5' }], ['plugins', { experimental: { plugins: [['x', {}]] } }], ['env.mode', { target: undefined }, { env: { targets: { chrome: '100' }, mode: 'usage' } }], ['needs ES5', { target: undefined }, { env: { targets: { ie: '11' } } }], ['is not known', { target: undefined }, { env: { targets: { rhino: '1' } } }], ['together', {}, { env: { targets: { node: '18' } } }], ['umd', {}, { module: { type: 'umd' } }]]) await test('refuses ' + what, () => refuses(what, () => go('1', jsc, more)));
+  for (const [what, jsc, more] of [['es5', { target: 'es5' }], ['plugins', { experimental: { plugins: [['x', {}]] } }], ['env.mode', { target: undefined }, { env: { targets: { chrome: '100' }, mode: 'usage' } }], ['needs ES5', { target: undefined }, { env: { targets: { ie: '11' } } }], ['is not known', { target: undefined }, { env: { targets: { rhino: '1' } } }], ['together', {}, { env: { targets: { node: '18' } } }], ['systemjs', {}, { module: { type: 'systemjs' } }]]) await test('refuses ' + what, () => refuses(what, () => go('1', jsc, more)));
   await test('refuses the rest', async () => { const said = []; for (const k of ['parse', 'bundle', 'print']) await swc[k]('a').catch((e) => said.push(e.message.includes('not supported'))); return is(said, [true, true, true]) || refuses('not supported', () => swc.parseSync('a')); });
   return res;
 }

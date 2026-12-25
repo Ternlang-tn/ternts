@@ -33,6 +33,17 @@ export fn transpile(src: str, file: str, esm: bool, want_map: bool, options: str
                 r.code = ts.refreshed(r.code, esm, f.field("reg").str_or("$RefreshReg$"), f.field("sig").str_or("$RefreshSig$"))
             Err(e):
                 pass
+    is_module = r.head.contains("__esModule")
+    if is_module and options.contains("\"$unmarked\":true"):
+        r.head = r.head.replace("Object.defineProperty(exports, \"__esModule\", { value: true });\n", "")
+    if r.err == "" and o.wrap != 0 and not o.esm:
+        match json.parse(options):
+            Ok(v):
+                globals: {str: str} = {}
+                _ = json.decode(json.dump(v.field("$wrap").field("globals")), &globals)
+                r = ts.wrapped(r, o.wrap, file, globals, v.field("$wrap").field("id").str_or(""))
+            Err(e):
+                pass
     code = r.head + r.code
     m = ""
     if r.err == "" and options.contains("\"$minify\":"):
@@ -43,7 +54,7 @@ export fn transpile(src: str, file: str, esm: bool, want_map: bool, options: str
             Err(e):
                 pass
         a.module = o.esm
-        a.whole = a.whole or r.head.contains("__esModule")
+        a.whole = a.whole or is_module
         q = min.minify(code, a, want_map, ts.mappings_from(src, code, len(r.head)) if want_map else "")
         r.err = q.err
         code = q.code
@@ -68,6 +79,8 @@ export fn minify(src: str, file: str, want_map: bool, options: str) str:
 fn opts_for(options: str, file: str) ts.Opts:
     flags = ts.opts()
     project = false
+    wrap = 0
+    keep_dynamic = false
     match json.parse(options):
         Ok(v):
             flags.use_define = v.field("$define").bool_or(false)
@@ -79,6 +92,9 @@ fn opts_for(options: str, file: str) ts.Opts:
             if t != "":
                 flags.target = tsconfig.target_year(t.lower())
             project = v.field("$project").bool_or(false)
+            keep_dynamic = v.field("$keepDynamic").bool_or(false)
+            kind = v.field("$wrap").field("kind").str_or("")
+            wrap = ts.WRAP_UMD if kind == "umd" else ts.WRAP_AMD if kind == "amd" else 0
         Err(e):
             pass
     # no tsconfig: ternts' defaults, as the CLI has
@@ -87,6 +103,8 @@ fn opts_for(options: str, file: str) ts.Opts:
         o = tsconfig.options(tsconfig.from_options(options), flags, false)
     o.tsx = file.ends_with(".tsx") or file.ends_with(".jsx")
     o.file_name = file
+    o.wrap = wrap
+    o.keep_dynamic = keep_dynamic
     return o
 
 # "$rename": what imports are to be called instead, [from, to, from, to ...] (js/swc.cjs finds the files that aliases mean)

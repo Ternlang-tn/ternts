@@ -1,60 +1,130 @@
-# Renames an ES module's own top-level `require` to `require1` for CommonJS output (as swc does),
-# since Node's CommonJS wrapper already declares one. Only with import_meta_cjs; tsc keeps them.
+# An ES module may have a `require` or an `exports` of its own; in CommonJS output those would be Node's. They get
+# another name, as with SWC (`require1`), and are exported under the one they had. Not for tsc's own output: it keeps them.
 
-# The source with its own `require` renamed, or unchanged when it doesn't declare one.
-fn rename_own_require(src: str) str:
-    if src.find("require") < 0:
-        return src
-    p = new_p(src, false)
-    next(&p)
-    depth = 0
-    declares = false
-    prev_kw = 0
-    prev_op = -1
-    spots: [int] = []
-    classy: [bool] = []          # per open brace: is it a class body?
-    class_next = false           # `class` seen: its body is the next brace
-    while p.tok != T_EOF:
-        if p.tok == T_TPL_HEAD:
-            p.mute += 1
-            template(&p)
-            p.mute -= 1
-            prev_kw = 0
-            prev_op = -1
+fn rename_own(src: str) str:
+    out = src
+    for name in ["require", "exports", "__importDefault", "__importStar", "__exportStar", "__createBinding"]:      # (Node's, and our helpers)
+        if out.contains(name):
+            out = rename_one(out, name)
+    return out
+
+fn rename_one(src: str, name: str) str:
+    t = toks(src)
+    n = len(t.kind)
+    module = false                               # (a script's `exports` is Node's, declared again or not)
+    declared = false
+    again = false                                # it was exported where it's declared
+    hidden: [int] = []                           # the `export`s of `export const require = ...`
+    open: [int] = []                             # the brackets around a token
+    names: [(int, int)] = []                     # where it is, and in which bracket (-1: none)
+    for i in 0..n:
+        if t.kind[i] == T_OP:
+            if t.mate[i] > i:
+                open.push(i)
+            elif t.mate[i] >= 0 and t.mate[i] < i and len(open) > 0:
+                open.pop()
             continue
-        if p.tok == T_OP:
-            if p.op == 123:
-                depth += 1
-                classy.push(class_next)
-                class_next = false
-            elif p.op == 125:
-                depth -= 1
-                if len(classy) > 0:
-                    classy.pop()
-            prev_op = p.op
-            prev_kw = 0
-            next(&p)
+        if t.kind[i] != T_NAME:
             continue
-        if p.tok == T_NAME and p.kw == K_REQUIRE:
-            at = p.ts
-            if depth == 0 and (prev_kw == K_CONST or prev_kw == K_LET or prev_kw == K_VAR or prev_kw == K_FUNCTION or prev_kw == K_CLASS or prev_kw == K_AS or prev_kw == K_IMPORT):
-                declares = true
-            n = peek_tok(&p)
-            key = n.tok == T_OP and n.op == 58 and (prev_op == 123 or prev_op == 44)
-            # directly in a class body, a name is a member's unless an operator (`=`) comes before it
-            member = len(classy) > 0 and classy[len(classy) - 1] and (prev_op == -1 or prev_op == 123 or prev_op == 59 or prev_op == 125)
-            if prev_op != 46 and prev_op != O_QDOT and not key and not member:
-                spots.push(at)
-        if p.tok == T_NAME and p.kw == K_CLASS:
-            class_next = true
-        prev_kw = p.kw
-        prev_op = -1
-        next(&p)
-    if not declares or len(spots) == 0:
+        if t.depth[i] == 0 and (t.kw[i] == K_EXPORT or t.kw[i] == K_IMPORT and not t_op(t, i + 1, 40) and not t_op(t, i + 1, 46)):
+            module = true
+        if not t_is(src, t, i, name) or t_op(t, i - 1, 46) or t_op(t, i - 1, O_QDOT):
+            continue
+        around = open[len(open) - 1] if len(open) > 0 else -1
+        names.push((i, around))
+        w = i - 1
+        if w >= 0 and t.depth[i] == 0 and t.kind[w] == T_NAME:
+            k = t.kw[w]
+            if k == K_CONST or k == K_LET or k == K_VAR or k == K_FUNCTION or k == K_CLASS or k == K_AS or k == K_IMPORT:
+                declared = true
+                if w > 0 and t.kw[w - 1] == K_EXPORT and k != K_AS and k != K_IMPORT:
+                    again = true
+                    if k == K_FUNCTION or k == K_CLASS or not has_comma(t, i):
+                        hidden.push(w - 1)       # (else its new name is exported too: the others' `export` is needed)
+        elif around > 0 and t.depth[around] == 0 and in_import(t, around):
+            declared = declared or not (t.kind[i + 1] == T_NAME and t.kw[i + 1] == K_AS)
+        elif around > 0 and t.depth[around] == 0 and t.kind[around - 1] == T_NAME and (t.kw[around - 1] == K_CONST or t.kw[around - 1] == K_LET or t.kw[around - 1] == K_VAR) and not t_op(t, i + 1, 58):
+            declared = true                      # const { require } = x
+            again = again or around > 1 and t.kw[around - 2] == K_EXPORT
+    if not module or not declared:
         return src
-    out = ""
-    last = 0
-    for s in spots:
-        out += src[last..s] + "require1"
-        last = s + 7
-    return out + src[last..]
+    new = name + "1"
+    while src.contains(new):
+        new += "1"
+    out: [str] = []
+    at = 0
+    h = 0
+    for x in names:
+        i, around = x
+        while h < len(hidden) and hidden[h] < i:
+            out.push(src[at..t.a[hidden[h]]])
+            at = t.b[hidden[h]]
+            h += 1
+        text = new
+        after_as = i > 0 and t.kind[i - 1] == T_NAME and t.kw[i - 1] == K_AS
+        before_as = i + 1 < n and t.kind[i + 1] == T_NAME and t.kw[i + 1] == K_AS
+        if around >= 0 and t_op(t, around, 123) and t.depth[around] == 0 and in_import(t, around):
+            if before_as:
+                continue                         # import { require as x }
+            if not after_as:
+                text = name + " as " + new
+        elif around > 0 and t.kw[around - 1] == K_EXPORT and t.kind[around - 1] == T_NAME:
+            if after_as or t.mate[around] + 1 < n and t_is(src, t, t.mate[around] + 1, "from"):
+                continue                         # export { x as require }, export { require } from "x"
+            if not before_as:
+                text = new + " as " + name
+        elif after_as and i > 1 and t_op(t, i - 2, 42) and i > 2 and t.kw[i - 3] == K_EXPORT:
+            continue                             # export * as require from "x"
+        elif around >= 0 and t_op(t, around, 123):
+            starts = t_op(t, i - 1, 123) or t_op(t, i - 1, 44)
+            if starts and t_op(t, i + 1, 58):
+                continue                         # { require: x }
+            if starts and is_literal(t, around) and (t_op(t, i + 1, 44) or t_op(t, i + 1, 125) or t_op(t, i + 1, 61)):
+                text = name + ": " + new         # { require }
+            elif is_member(t, around, i):
+                continue
+        out.push(src[at..t.a[i]])
+        out.push(text)
+        at = t.b[i]
+    out.push(src[at..])
+    if again:
+        out.push("\nexport { " + new + " as " + name + " };\n")
+    return "".join(out)
+
+# const a = 1, b = 2: is there more than one?
+fn has_comma(t: Toks, i: int) bool:
+    k = i + 1
+    while k < len(t.kind) and not (t.depth[k] == t.depth[i] and (t_op(t, k, 59) or t.kind[k] == T_NAME and (t.kw[k] == K_EXPORT or t.kw[k] == K_IMPORT or t.kw[k] == K_CONST or t.kw[k] == K_LET or t.kw[k] == K_VAR))):
+        if t.depth[k] == t.depth[i] and t_op(t, k, 44):
+            return true
+        k += 1
+    return false
+
+# import { ... } from, import x, { ... } from
+fn in_import(t: Toks, open: int) bool:
+    k = open - 1
+    if k > 1 and t_op(t, k, 44) and t.kind[k - 1] == T_NAME:
+        k -= 2
+    if k > 0 and t.kind[k] == T_NAME and t.kw[k] != K_IMPORT:
+        k -= 1                                   # (import type { ... })
+    return k >= 0 and t.kind[k] == T_NAME and t.kw[k] == K_IMPORT
+
+# Does this { start an object (or a pattern), and not a block?
+fn is_literal(t: Toks, open: int) bool:
+    k = open - 1
+    if k < 0:
+        return false
+    if t.kind[k] == T_NAME:
+        w = t.kw[k]
+        return w == K_CONST or w == K_LET or w == K_VAR or w == K_RETURN or w == K_DEFAULT
+    return t.kind[k] == T_OP and not (t_op(t, k, 41) or t_op(t, k, 59) or t_op(t, k, 123) or t_op(t, k, 125) or t_op(t, k, O_ARROW))
+
+# A method or a field of a class or an object: require() { ... }, require = 1
+fn is_member(t: Toks, open: int, i: int) bool:
+    if t_op(t, i + 1, 40) and t.mate[i + 1] > i and t_op(t, t.mate[i + 1] + 1, 123):
+        return not (t.kind[i - 1] == T_NAME and t.kw[i - 1] == K_FUNCTION)
+    k = open - 1                                 # a class: class A extends B {
+    while k >= 0 and (t.kind[k] == T_NAME or t_op(t, k, 46)) and t.kw[k] != K_CLASS:
+        k -= 1
+    in_class = k >= 0 and t.kind[k] == T_NAME and t.kw[k] == K_CLASS
+    return in_class and (t_op(t, i - 1, 123) or t_op(t, i - 1, 59) or t_op(t, i - 1, 125) or t.kind[i - 1] == T_NAME)

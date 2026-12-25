@@ -951,7 +951,7 @@ fn jsx_import_line(p: mut P, names: [str], src: str) str:
         for n in names:
             specs.push(n + " as " + jsx_local(&p, n))
         return "import { " + ", ".join(specs) + " } from " + js_string(src) + ";\n"
-    return "const " + module_base(js_string(src)) + "_1 = require(" + js_string(src) + ");\n"
+    return "const " + module_base(js_string(src)) + "_1 = " + p.req + "(" + js_string(src) + ");\n"
 
 # Pragmas in the file's comments: @jsx, @jsxFrag, @jsxImportSource, @jsxRuntime.
 fn jsx_pragmas(p: mut P):
