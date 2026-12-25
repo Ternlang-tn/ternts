@@ -169,9 +169,8 @@ function translated(c, file) {
   const target = String(jsc.target || (c.env ? yearOf(c.env, c.cwd) : 'es2015')).toLowerCase();           // (SWC's own default is ES5)
   if (!TARGETS.includes(target)) cannot(`target ${target} is not supported; the oldest is es2015`);
   const type = mod.type || 'es6';
-  const wrap = type === 'umd' || type === 'amd' ? { kind: type, globals: mod.globals || {}, id: mod.moduleId || '' } : undefined, es = type === 'es6' || type === 'nodenext';
+  const wrap = type === 'umd' || type === 'amd' ? { kind: type, globals: mod.globals || {}, id: mod.moduleId || '' } : type === 'commonjs' && mod.lazy ? { kind: 'lazy', every: mod.lazy === true, some: Array.isArray(mod.lazy) ? mod.lazy : [] } : undefined, es = type === 'es6' || type === 'nodenext';
   if (type !== 'commonjs' && !es && !wrap) cannot(`\`module.type\` ${type} is not supported`);
-  if (mod.lazy) cannot('`module.lazy` is not supported');
   const runtime = react.runtime || 'classic';
   const compilerOptions = {
     target: target === 'es2023' || target === 'es2024' ? 'es2022' : target,

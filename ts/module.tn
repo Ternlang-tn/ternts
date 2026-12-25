@@ -579,7 +579,7 @@ fn export_decl_rest(p: mut P, start: int, decos: [str]):
         saved = begin_capture(&p)
         next(&p)
         skip_ts(&p)
-        put(&p, "module.exports = " if p.wrap == 0 else WRAP_OUT + " = ")
+        put(&p, "module.exports = " if p.wrap == 0 or p.wrap == WRAP_LAZY else WRAP_OUT + " = ")
         p.export_equals = true
         assign(&p, false)
         end_stmt(&p)

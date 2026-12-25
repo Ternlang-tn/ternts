@@ -1369,11 +1369,11 @@ fn import_meta_cjs(p: mut P) bool:
     prop = tok_text(&p)
     text = ""
     if prop == "url":
-        text = "require(\"url\").pathToFileURL(__filename).toString()" if p.wrap == 0 else "new URL(module.uri, document.baseURI).href"
+        text = "require(\"url\").pathToFileURL(__filename).toString()" if p.wrap != WRAP_AMD else "new URL(module.uri, document.baseURI).href"
     elif prop == "dirname":
-        text = "__dirname" if p.wrap == 0 else "module.uri.split(\"/\").slice(0, -1).join(\"/\")"
+        text = "__dirname" if p.wrap != WRAP_AMD else "module.uri.split(\"/\").slice(0, -1).join(\"/\")"
     elif prop == "filename":
-        text = "__filename" if p.wrap == 0 else "module.uri.split(\"/\").pop()"
+        text = "__filename" if p.wrap != WRAP_AMD else "module.uri.split(\"/\").pop()"
     else:
         restore(&p, s)
         return false

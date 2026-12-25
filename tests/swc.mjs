@@ -50,6 +50,14 @@ export async function runSwc() {
     return is([lazy.l, lazy.default.l, ran.includes('id the/id'), ran.includes('side')], [7, 7, true, true]) || is([eq('umd', 'node'), eq('umd', 'amd'), eq('umd', 'page'), eq('amd', 'amd')], ['A', 'A', 'A', 'A'])
       || is([make('umd', { strict: true }).code.includes('__esModule", {'), make('commonjs', { ignoreDynamic: true }).code.includes("import('lazy')"), go("require('own'); import a from 'a'; a()", {}, { module: { type: 'umd' } }).code.includes("require('own')")], [false, true, true]);
   });
+  await test('module.lazy', () => {
+    const src = "import a, { x } from 'a'; import * as ns from 'ns'; import 'side'; import { r } from './rel'; import both, * as all from 'both'; import 'a'; export { z } from 'zz'; export * from 'star'; export const s = 1\nexport const f = (k = ns) => {\n  const o = { ns, x: ns.v }\n  ns.go()\n  return [a, x, o.ns.v, o.x, new ns.K().q, new k.K().q, typeof ns, all.b, both, ((ns) => ns)(3)]\n}; export const other = () => { const ns_1 = 1; return r + ns_1 };";
+    const mods = { a: { __esModule: true, default: 1, x: 2 }, ns: { __esModule: true, v: 3, go() {}, K: class { q = 4 } }, side: {}, './rel': { r: 5 }, both: { __esModule: true, default: 6, b: 7 }, zz: { z: 8 }, star: { t: 9 } };
+    const loads = (lazy, more = {}) => { const code = go(src, more, { module: { type: 'commonjs', lazy } }).code, m = { exports: {} }, seen = []; vm.runInNewContext(`(function (exports, require, module) {${code}\n})`, { console })(m.exports, (k) => (seen.push(k), mods[k]), m);
+      const first = seen.join(), f = JSON.stringify(m.exports.f()); return [first, f, m.exports.other(), m.exports.z, m.exports.t, m.exports.s, seen.length === new Set(seen).size]; };
+    const all = '[1,2,3,3,4,4,"object",7,6,3]', rest = [all, 6, 8, 9, 1];
+    return is(loads(true), ['side,./rel,a,star', ...rest, false]) || is(loads(['ns', './rel']), ['a,side,both,a,zz,star', ...rest, false]) || is(loads(true, { minify: { compress: true, mangle: true } }), ['side,./rel,a,star', ...rest, false]);
+  });
   await test('names that CommonJS has', () => {
     const at = (src, more) => run(go(src, {}, more).code, { e: { x: 9, exports: 8 } }), out = [];
     for (const n of ['exports', 'require']) out.push(at(`var ${n} = 5; const o = { ${n}, a: { ${n}: 2 } }, { ${n}: z } = o; class C { ${n} = 3; m() { return this.${n} + ${n} } } export { ${n} }; export const b = ${n} + z + o.a.${n} + new C().m(), r = /["'${n}]/.test('"');`),

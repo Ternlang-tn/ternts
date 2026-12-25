@@ -9,7 +9,13 @@ fn replaced(src: str, module: bool, defs: {str: str}, kinds: {str: str}) Min:
     _ = resolve(&p, root, false, ask())
     no: {int: bool} = {}                         # what is assigned to, or part of something longer
     short: {int: bool} = {}
+    made: {int: bool} = {}                       # new a.b(): the a
     for n in p.n:
+        if n.k == NEW:
+            r = n.a
+            while p.n[r].k == MEMBER or p.n[r].k == INDEX:
+                r = p.n[r].a
+            made[r] = true
         if n.k == ASSIGN or n.k == UPDATE or (n.k == UNARY and n.t == W_DELETE):
             no[n.a] = true
         elif n.k == PROP and n.d & P_SHORT != 0:
@@ -35,6 +41,8 @@ fn replaced(src: str, module: bool, defs: {str: str}, kinds: {str: str}) Min:
             r = p.n[r].a
             no[r] = true
         v = defs[s]
+        if r in made and v.ends_with(")") and not v.starts_with("("):
+            v = "(" + v + ")"                  # new (f()).b(), not new f().b()
         cuts.push((p.n[r].p, n.c if n.k == INDEX else n.p + len(p.names[n.t]), s + ": " + v if x in short else v))
     if len(cuts) == 0:
         return Min(src, "", "")

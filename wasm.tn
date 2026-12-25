@@ -16,6 +16,21 @@ export fn transpile(src: str, file: str, esm: bool, want_map: bool, options: str
     if len(names) > 0:
         r.head = ts.renamed_imports(r.head, fn(spec) names.get(spec, ""))
         r.code = ts.renamed_imports(r.code, fn(spec) names.get(spec, ""))
+    if r.err == "" and o.wrap == ts.WRAP_LAZY and not o.esm:
+        match json.parse(options):
+            Ok(v):
+                some: [str] = []
+                for x in v.field("$wrap").field("some").elems():
+                    some.push(x.str_or(""))
+                now: {str: str} = {}
+                every = v.field("$wrap").field("every").bool_or(false)
+                r.head = ts.lazied(r.head, every, some, &now)
+                r.code = ts.lazied(r.code, every, some, &now)
+                q = min.replaced(r.code, r.head.contains("__esModule"), now, {})
+                r.err = q.err
+                r.code = q.code
+            Err(e):
+                pass
     if r.err == "" and options.contains("\"$defs\":"):
         g = Globals({}, {})
         match json.parse(options):
@@ -36,7 +51,7 @@ export fn transpile(src: str, file: str, esm: bool, want_map: bool, options: str
     is_module = r.head.contains("__esModule")
     if is_module and options.contains("\"$unmarked\":true"):
         r.head = r.head.replace("Object.defineProperty(exports, \"__esModule\", { value: true });\n", "")
-    if r.err == "" and o.wrap != 0 and not o.esm:
+    if r.err == "" and o.wrap != 0 and o.wrap != ts.WRAP_LAZY and not o.esm:
         match json.parse(options):
             Ok(v):
                 globals: {str: str} = {}
@@ -94,7 +109,7 @@ fn opts_for(options: str, file: str) ts.Opts:
             project = v.field("$project").bool_or(false)
             keep_dynamic = v.field("$keepDynamic").bool_or(false)
             kind = v.field("$wrap").field("kind").str_or("")
-            wrap = ts.WRAP_UMD if kind == "umd" else ts.WRAP_AMD if kind == "amd" else 0
+            wrap = ts.WRAP_UMD if kind == "umd" else ts.WRAP_AMD if kind == "amd" else ts.WRAP_LAZY if kind == "lazy" else 0
         Err(e):
             pass
     # no tsconfig: ternts' defaults, as the CLI has

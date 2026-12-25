@@ -1,10 +1,11 @@
-# AMD and UMD (js/swc.cjs: `module.type`): the CommonJS output in a function whose parameters are the modules it
+# AMD, UMD and imports that wait (js/swc.cjs: `module.type`, `module.lazy`): the CommonJS output in a function whose parameters are the modules it
 # imports. The transpiler writes WRAP_DEP("x") for an import instead of require("x"), so the two can be told apart:
 # a require() in the source is the source's own business.
 import json
 
 const WRAP_UMD = 1
 const WRAP_AMD = 2
+const WRAP_LAZY = 3        # no wrapper: imports that wait (lazied)
 const WRAP_OUT = "__ternts_out"                   # what `export = x` sets
 const WRAP_DEP = "__ternts_in"
 
@@ -100,6 +101,43 @@ fn unwrapped(w: mut Wrapping, code: str, all: str) str:
             if t_op(t, i - 1, 61) or t_op(t, i - 1, 40):          # (else it's imported for what it does)
                 out.push(w.params[s])
             at = t.b[i + 3]
+    out.push(code[at..])
+    return "".join(out)
+
+# module.lazy: what's imported from these is loaded where it's first used. Gives the code, in which the variables for
+# such modules are gone, and what each of them is now: a call. (`import "x"` and `export * from "x"` can't wait.)
+fn lazied(code: str, every: bool, some: [str], now: mut {str: str}) str:
+    t = toks(code)
+    n = len(t.kind)
+    out: [str] = []
+    at = 0
+    for i in 0..n:
+        if not t_is(code, t, i, WRAP_DEP) or t_op(t, i - 1, 46) or not t_op(t, i + 1, 40) or i + 3 >= n:
+            continue
+        spec = t_str(code, t, i + 2)
+        v = i - 1                                # const x_1 = __importStar(require("x")), ns = x_1;
+        e = i + 3
+        while v > 0 and t_op(t, v, 40) and t.kind[v - 1] == T_NAME:
+            e = t.mate[v]
+            v -= 2
+        waits = spec in some or every and not spec.starts_with(".")
+        if not waits or v < 2 or not t_op(t, v, 61) or t.depth[v] != 0 or t.kind[v - 1] != T_NAME or not (t.kw[v - 2] == K_CONST or t.kw[v - 2] == K_VAR):
+            out.push(code[at..t.a[i]])
+            out.push("require")
+            at = t.b[i]
+            continue
+        name = code[t.a[v - 1]..t.b[v - 1]]
+        load = name + "_lazy"
+        while code.contains(load):
+            load += "_"
+        now[name] = load + "()"
+        end = e + 1
+        if t_op(t, end, 44) and t_op(t, end + 2, 61):
+            now[code[t.a[end + 1]..t.b[end + 1]]] = load + "()"
+            end += 4
+        out.push(code[at..t.a[v - 2]])
+        out.push(f"function {load}() {{ const data = " + code[t.b[v]..t.a[i]].trim() + "require" + code[t.b[i]..t.b[e]] + f"; {load} = () => data; return data; }}")
+        at = t.b[end] if t_op(t, end, 59) else t.b[end - 1]
     out.push(code[at..])
     return "".join(out)
 

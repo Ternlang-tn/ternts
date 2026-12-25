@@ -55,9 +55,10 @@ Next, in this order:
    strict (axe-core has one). Tried
    without gain: constants on the left of `===`. A function used once is only moved to where it's used if that
    doesn't make it more often (not into a loop or another function), which SWC does.
-2. `parse`/`print`, `module.lazy`, SystemJS. SWC's compiled plugins can't run: say so.
+2. `parse`/`print`, SystemJS. SWC's compiled plugins can't run: say so.
 
-AMD and UMD (`module.type`) are the CommonJS output in a wrapper: ts/wrap.tn. ts/cjs.tn renames a module's own `exports`, `require`
+AMD and UMD (`module.type`) are the CommonJS output in a wrapper: ts/wrap.tn, as is `module.lazy` (with it SWC's `export * as x`
+gives out a function instead of the module; ours loads that one at once). ts/cjs.tn renames a module's own `exports`, `require`
 and names like our helpers'. Compared with SWC by loading 2,751 files of real packages both ways: what differs is code SWC gets wrong
 (a `globals` option it ignores, `global.7Hgffdpc`, `export =` on a page), or the test's doing. Loading packages runs them: sandboxed only.
 
