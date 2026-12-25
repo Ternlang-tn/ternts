@@ -713,7 +713,7 @@ fn ex(p: mut P, m: mut Names, x: int) int:
                 y = defined(&p, m, x)
                 if y != x:
                     return y
-            return constant(&p, &m, x)
+            return function_here(&p, &m, constant(&p, &m, x))
         META:
             return defined(&p, m, x) if len(m.ask.defs) > 0 else x
         ARRAY | TPL:
@@ -780,7 +780,7 @@ fn ex(p: mut P, m: mut Names, x: int) int:
                 r = rank(q.t)
                 if r >= 9 or (r >= 4 and r <= 6):
                     s = p.names[q.t] + "="
-                    t = p.at[s]
+                    t = atom(&p, s)
                 if t != 0:
                     p.n[x].t = t
                     p.n[x].b = q.b
@@ -905,6 +905,8 @@ fn squeeze_function(p: mut P, m: mut Names, x: int):
     m.finally_ = 0
     tries = m.tries
     m.tries = 0
+    loops = m.loops
+    m.loops = 0
     waits = m.waits
     m.waits = n.d & F_ASYNC != 0 and n.d & F_GEN != 0
     xs = statements(&p, &m, was, true, T_RETURNS)
@@ -912,6 +914,7 @@ fn squeeze_function(p: mut P, m: mut Names, x: int):
     m.strict = strict
     m.finally_ = around
     m.tries = tries
+    m.loops = loops
     p.ls[l] = xs
     if n.d & F_ARROW != 0 and len(xs) == 1 and p.n[xs[0]].k == RETURN and p.n[xs[0]].a >= 0:
         p.n[x].c = p.n[xs[0]].a
@@ -1134,6 +1137,15 @@ fn declared(p: P, x: int, out: mut [int]):       # the symbols a pattern declare
             pass
 
 fn statement_(p: mut P, m: mut Names, x: int, out: mut [int], tail: int):
+    k = p.n[x].k
+    if k == FOR or k == FORIN or k == FOROF or k == WHILE or k == DO:
+        m.loops += 1
+        statement_in(&p, &m, x, &out, tail)
+        m.loops -= 1
+    else:
+        statement_in(&p, &m, x, &out, tail)
+
+fn statement_in(p: mut P, m: mut Names, x: int, out: mut [int], tail: int):
     n = p.n[x]
     match n.k:
         EXPR:
@@ -1734,6 +1746,8 @@ fn statements(p: mut P, m: mut Names, xs: [int], own: bool, tail: int) [int]:
     n = len(r)
     for x in done:
         k = p.n[x].k
+        if k == EMPTY:                           # (function_here took it)
+            continue
         if not own or (k != DIRECTIVE and k != IMPORT and k != FUNC):
             push(&p, &m, &r, x)
     if tail != 0:

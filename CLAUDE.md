@@ -25,8 +25,8 @@ For wasm builds on Linux: `export WASI_SDK_PATH=/opt/wasi-sdk`.
 
 One product: ternts itself, no package of its own for SWC's name. `js/swc.cjs` has the API of `@swc/core`.
 
-The minifier is `min/`: parse.tn (a tree), names.tn (scopes, short names), squeeze.tn (rewriting), print.tn, map.tn
-(source maps), defs.tn (names replaced by values), min.tn (`Ask`: the options). `wasm.tn` exports it, `js/wasm.cjs` has
+The minifier is `min/`: parse.tn (a tree), names.tn (scopes, short names), squeeze.tn (rewriting), inline.tn
+(small functions written where they're called), recount.tn (uses, counted again between rounds), print.tn, map.tn (source maps), defs.tn (names replaced by values), min.tn (`Ask`: the options). `wasm.tn` exports it, `js/wasm.cjs` has
 `minify()` and `transpiler({ minify })`.
 
 Checked: 5,995 package files parse after it; Test262's language tests give the same results but for functions' names and
@@ -47,8 +47,9 @@ A rule that changes what a global means (`Infinity`, `undefined`, `Error`) must 
 
 Next, in this order:
 
-1. Shorter output before gzip (react-dom +0.5% to SWC, typescript.js +1.4%): functions called once written where they
-   are called, `var`s that are assigned once and never change. After gzip we're already level or ahead.
+1. Shorter output before gzip (typescript.js +0.7% to SWC, react-dom +0.4%): `var`s that are assigned once and never
+   change. After gzip we're ahead of SWC (964 kB to 974). A function used once is only moved to where it's used if that
+   doesn't make it more often (not into a loop or another function), which SWC does.
 2. UMD, `parse`/`print`. SWC's compiled plugins can't run: say so.
 3. `ternts serve`: `export default memo(() => ...)` whose hooks change keeps its state (React then complains); through
    `js/swc.cjs` it's right (`ts/refresh.tn`), serve/graph.tn needs the same for exports without a name.

@@ -14,10 +14,11 @@ const S_SELF = 7                                 # the name a function or class 
 struct Scope:
     up: int
     fun: int                                     # the function's scope it is in (or itself)
-    at: {int: int}                               # atom -> symbol
+    height: int                                  # of Names.undo when it began
+    body: bool                                   # of a function whose parameters have a scope of their own
     own: [int]                                   # the symbols whose names are to be found here
     seen: bool                                   # by eval or with
-    from_: {int: bool}                           # symbols of scopes around it that are used in here
+    from_: [int]                                 # symbols of scopes around it that are used in here
     catch_: bool                                 # it is for the parameter of a catch
     args: bool                                   # a function that has `arguments`
     argued: bool                                 # and looks at them
@@ -29,10 +30,13 @@ struct Sym:
     keep: bool                                   # its name, and it itself: something else may look for it
     stay: bool                                   # its name only
     def: int                                     # the DECL, FUNC or CLASS that makes it (one only), -1
+    last: int                                    # the scope it was last used in
     caught: bool                                 # used in another function than its own
     short: int                                   # its new name: which of nth_name's
 
 struct Names:
+    now: [int]                                   # atom -> the symbol it means where walk() is, or -1
+    undo: [(int, int)]                           # what `now` was before, for the ends of scopes
     s: [Scope]
     y: [Sym]
     free: {int: bool}                            # atoms of globals
@@ -41,6 +45,7 @@ struct Names:
     sloppy: {int: bool}                          # names of functions in blocks of sloppy code: left alone
     finally_: int                                # how many `finally`s are around, in this function
     tries: int                                   # and `try`s
+    loops: int                                   # and loops, in this function
     withs: int                                   # and `with`s, where any name may be an object's own
     waits: bool                                  # in an async generator, where `return undefined` takes longer than `return`
     apart: bool                                  # every thing has an atom of its own (inline.tn)
@@ -50,20 +55,39 @@ struct Names:
 
 fn new_scope(m: mut Names, up: int, is_fun: bool) int:
     id = len(m.s)
-    m.s.push(Scope(up, id if is_fun else m.s[up].fun, {}, [], false, {}, false, false, false, false))
+    m.s.push(Scope(up, id if is_fun else m.s[up].fun, len(m.undo), false, [], false, [], false, false, false, false))
     return id
+
+fn leave(m: mut Names, scope: int):              # its names mean again what they did
+    h = m.s[scope].height
+    while len(m.undo) > h:
+        t, y = m.undo.pop()
+        m.now[t] = y
+
+fn means(m: mut Names, t: int, y: int):
+    m.undo.push((t, m.now[t]))
+    m.now[t] = y
 
 fn declare(p: mut P, m: mut Names, x: int, scope: int, kind: int, def: int) int:
     t = p.n[x].t
-    y = m.s[scope].at.get(t, -1)
+    y = m.now[t]
+    if y >= 0 and m.y[y].scope != scope and not (m.s[scope].body and m.y[y].scope == m.s[scope].up):
+        y = -1
     if y < 0 and kind == S_CATCH:                # (catch (e) { var e }: the var's value goes to the parameter)
-        y = m.s[m.s[scope].fun].at.get(t, -1)
+        for z in m.s[m.s[scope].fun].own:
+            if m.y[z].name == t:
+                y = z
+        up = m.s[m.s[scope].fun].up
+        if y < 0 and m.s[m.s[scope].fun].body:
+            for z in m.s[up].own:
+                if m.y[z].name == t:
+                    y = z
         if y >= 0:
-            m.s[scope].at[t] = y
+            means(&m, t, y)
     if y < 0:
         y = len(m.y)
-        m.y.push(Sym(t, scope, kind, 0, 0, 0, false, false, def, false, -1))
-        m.s[scope].at[t] = y
+        m.y.push(Sym(t, scope, kind, 0, 0, 0, false, false, def, -1, false, -1))
+        means(&m, t, y)
         m.s[scope].own.push(y)
     m.y[y].decls += 1
     if m.y[y].decls > 1:
@@ -158,31 +182,37 @@ fn declare_in(p: mut P, m: mut Names, xs: [int], scope: int):
 
 fn look(p: mut P, m: mut Names, x: int, scope: int, writes: bool):
     t = p.n[x].t
-    s = scope
-    while s >= 0:
-        y = m.s[s].at.get(t, -1)
-        if y >= 0:
-            p.n[x].a = y
-            m.y[y].uses += 1
-            used_from(&m, y, scope)
-            if writes:
-                m.y[y].writes += 1
-            return
-        if m.s[s].args and t == W_ARGUMENTS:
-            m.s[s].argued = true
-            break
-        s = m.s[s].up
+    y = m.now[t]
+    if t == W_ARGUMENTS:                         # (a function has its own)
+        s = scope
+        while s >= 0 and (y < 0 or m.y[y].scope != s):
+            if m.s[s].args:
+                m.s[s].argued = true
+                y = -1
+                break
+            s = m.s[s].up
+    if y >= 0:
+        p.n[x].a = y
+        m.y[y].uses += 1
+        used_from(&m, y, scope)
+        if writes:
+            m.y[y].writes += 1
+        return
     p.n[x].a = -1
     m.free[t] = true
 
 fn used_from(m: mut Names, y: int, scope: int):  # a symbol is used in a scope
     s = scope
     d = m.y[y].scope
+    last = m.y[y].last
+    if last == scope:
+        return
     if m.s[scope].fun != m.s[d].fun:
         m.y[y].caught = true
-    while s >= 0 and s != d and not (y in m.s[s].from_):
-        m.s[s].from_[y] = true
+    while s > last and s != d:                   # (scopes are numbered as they begin: what is after s is inside it)
+        m.s[s].from_.push(y)
         s = m.s[s].up
+    m.y[y].last = max(last, scope)
 
 fn seen_from(m: mut Names, scope: int):
     s = scope
@@ -293,9 +323,7 @@ fn walk_function(p: mut P, m: mut Names, x: int, scope0: int):
         if n.d & F_EXPR == 0:
             b = new_scope(&m, f, true)
             m.s[b].close = true
-            params = m.s[f].at
-            for t, y in params:               # (but a var of a parameter's name starts as that)
-                m.s[b].at[t] = y
+            m.s[b].body = true                   # (a var of a parameter's name starts as that)
     p.n[x].b = b
     if n.d & F_EXPR != 0:
         walk(&p, &m, n.c, b)
@@ -307,6 +335,7 @@ fn walk_function(p: mut P, m: mut Names, x: int, scope0: int):
         inner = p.ls[l]
         declare_in(&p, &m, inner, b)
         walk_all(&p, &m, l, b)
+    leave(&m, scope if scope != scope0 else f)
     m.strict = was
 
 fn walk(p: mut P, m: mut Names, x: int, scope: int):
@@ -324,6 +353,7 @@ fn walk(p: mut P, m: mut Names, x: int, scope: int):
             if n.k == FIELD and n.b >= 0:
                 s = new_scope(&m, scope, true)
                 walk(&p, &m, n.b, s)
+                leave(&m, s)
             else:
                 walk(&p, &m, n.b, scope)
         FUNC:
@@ -337,6 +367,8 @@ fn walk(p: mut P, m: mut Names, x: int, scope: int):
                 _ = declare(&p, &m, n.a, s, S_SELF, x)
             walk(&p, &m, n.b, s)
             walk_all(&p, &m, n.l, s)
+            if s != scope:
+                leave(&m, s)
             m.strict = was
         STATIC:
             s = new_scope(&m, scope, true)
@@ -347,6 +379,7 @@ fn walk(p: mut P, m: mut Names, x: int, scope: int):
             inner = p.ls[l]
             declare_in(&p, &m, inner, s)
             walk_all(&p, &m, l, s)
+            leave(&m, s)
         UPDATE:
             target(&p, &m, n.a, scope)
             read_too(p, &m, n.a)
@@ -373,6 +406,7 @@ fn walk(p: mut P, m: mut Names, x: int, scope: int):
             inner = p.ls[n.l]
             declare_in(&p, &m, inner, s)
             walk_all(&p, &m, n.l, s)
+            leave(&m, s)
         IF | COND:
             walk(&p, &m, n.a, scope)
             walk(&p, &m, n.b, scope)
@@ -395,6 +429,7 @@ fn walk(p: mut P, m: mut Names, x: int, scope: int):
                 else:
                     target(&p, &m, n.a, s)
             walk(&p, &m, n.d, s)
+            leave(&m, s)
         WHILE | DO:
             walk(&p, &m, n.a, scope)
             walk(&p, &m, n.d, scope)
@@ -406,6 +441,7 @@ fn walk(p: mut P, m: mut Names, x: int, scope: int):
                 inner = p.ls[p.n[y].l]
                 declare_in(&p, &m, inner, s)
             walk_all(&p, &m, n.l, s)
+            leave(&m, s)
         CASE:
             walk(&p, &m, n.a, scope)
             walk_all(&p, &m, n.l, scope)
@@ -417,12 +453,14 @@ fn walk(p: mut P, m: mut Names, x: int, scope: int):
                 declare_all(&p, &m, n.b, s, S_CATCH, -1)
                 pattern(&p, &m, n.b, s)
                 walk(&p, &m, n.c, s)
+                leave(&m, s)
             walk(&p, &m, n.d, scope)
         WITH:
             walk(&p, &m, n.a, scope)
             s = new_scope(&m, scope, false)
             seen_from(&m, s)
             walk(&p, &m, n.d, s)
+            leave(&m, s)
         IMPORT | EXPORTALL | DIRECTIVE | BREAK | CONTINUE:
             pass
         EXPORT:
@@ -440,8 +478,11 @@ fn walk(p: mut P, m: mut Names, x: int, scope: int):
             pass
 
 fn resolve(p: mut P, root: int, whole: bool, ask: Ask) Names:
-    m = Names([], [], {}, p.module or strict_body(p, p.n[root].l), whole, {}, 0, 0, 0, false, false, {}, false, ask)
-    m.s.push(Scope(-1, 0, {}, [], false, {}, false, false, false, false))
+    now: [int] = []
+    for i in 0..len(p.names):
+        now.push(-1)
+    m = Names(now, [], [], [], {}, p.module or strict_body(p, p.n[root].l), whole, {}, 0, 0, 0, 0, false, false, {}, false, ask)
+    m.s.push(Scope(-1, 0, 0, false, [], false, [], false, false, false, false))
     l = p.n[root].l
     tops = p.ls[l]
     for x in tops:
@@ -521,19 +562,25 @@ fn new_names(p: mut P, m: mut Names) [int]:
             taken[p.names[y.name]] = true
     atoms: [int] = []                            # of the first, second ... name that may be given
     next_name = 0
+    avoid: [int] = []                            # by which scope, last
+    for i in 0..len(m.y) + 1:
+        avoid.push(-1)
     for i in 0..len(m.s):
-        avoid: {int: bool} = {}
-        for y, u in m.s[i].from_:
-            avoid[m.y[y].short] = true
+        for y in m.s[i].from_:
+            k = m.y[y].short
+            if k >= 0:
+                avoid[k] = i
         if m.s[i].close:
             for y in m.s[m.s[i].up].own:
-                avoid[m.y[y].short] = true
+                k = m.y[y].short
+                if k >= 0:
+                    avoid[k] = i
         k = 0
         own = m.s[i].own
         for y in own:                            # (as they come: by use it is a bit shorter, but longer when compressed)
             if m.y[y].keep or m.y[y].stay:
                 continue
-            while k in avoid:
+            while avoid[k] == i:
                 k += 1
             while k >= len(atoms):
                 w = nth_name(next_name)
