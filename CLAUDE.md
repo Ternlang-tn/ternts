@@ -56,8 +56,9 @@ Next, in this order:
    without gain: constants on the left of `===`. A function used once is only moved to where it's used if that
    doesn't make it more often (not into a loop or another function), which SWC does.
 2. UMD, `parse`/`print`. SWC's compiled plugins can't run: say so.
-3. `ternts serve`: `export default memo(() => ...)` whose hooks change keeps its state (React then complains); through
-   `js/swc.cjs` it's right (`ts/refresh.tn`), serve/graph.tn needs the same for exports without a name.
+
+Hot updates in `ternts serve`: `node harness/hot.mjs BIN NODE_MODULES [package.json beside playwright-core]` tries 10 ways to
+write a component in Chrome. Unnamed ones keep their state too: ts/scan.tn marks them `bare`.
 
 React refresh (`transform.react.refresh`, with `development` as in SWC) is `ts/refresh.tn`. Compared with SWC in real React
 over 22 edits, as ES modules and CommonJS: the same, but unnamed default exports update here and stay old with SWC.

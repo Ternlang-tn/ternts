@@ -382,6 +382,8 @@ fn fail(p: mut P, msg: str):
             if p.src.byte(k) == 10:
                 line += 1
         p.err = f"{line}: {msg}"
+        p.jsx_end = p.n                          # (never back to where an element before this one ended)
+        p.jsx_brace_end = p.n
 
 # ---------------------------------------------------------------- output
 

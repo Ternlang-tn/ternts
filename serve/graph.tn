@@ -185,7 +185,7 @@ fn compile_js(c: Config, path: str, src: str, more: [str]) Text:
         code = code.replace(ts.globs_mark(k), glob_object(c, s.globs[k], path, &s.deps, &dirs))
     for m in s.comps:
         hooks = ",".join(m.hooks)
-        code += f"\n__refresh({json.encode(m.name)},{m.name},{json.encode(m.key)},()=>[{hooks}]);"
+        code += f"\n__refresh({json.encode("*" if m.bare else m.name)},{m.name},{json.encode(m.key)},()=>[{hooks}]);"
     if not user and node_esm(c.res, path):       # (as in Vite, not for the app's own files)
         node = 2
     if s.await_at >= 0:

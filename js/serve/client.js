@@ -11,6 +11,9 @@
   const stars = new WeakMap();
   const has = Object.prototype.hasOwnProperty;
 
+  const bare = new WeakSet();    // components without a name (export default () => <p/>), which React's own test takes for something else
+  const likely = (x) => RT.isLikelyComponentType(x) || bare.has(x);
+
   if (RT && !worker) RT.injectIntoGlobalHook(self);
   if (!self.global) self.global = self;
 
@@ -126,7 +129,8 @@
     const meta = { env, url: new URL('/' + d.name, self.location.href).href, hot: hot(m) };
     const refresh = (n, type, key, hooks) => {
       if (!RT || !type || (typeof type !== 'function' && typeof type !== 'object')) return;
-      if (/^[A-Z]/.test(n) && RT.isLikelyComponentType(type)) RT.register(type, `${id} ${n}`);
+      if (n === '*') bare.add(type);
+      if (/^[A-Z]/.test(n) && likely(type)) RT.register(type, `${id} ${n}`);
       if (key && (typeof type === 'function' || type.$$typeof)) RT.setSignature(type, key, false, hooks);
     };
     const end = () => {
@@ -226,11 +230,11 @@
   function registerExports(m) {
     let list;
     try { list = exportsOf(m); } catch { return; }
-    for (const [k, v] of list) if (v && RT.isLikelyComponentType(v)) RT.register(v, `${m.id} export ${k}`);
+    for (const [k, v] of list) if (v && likely(v)) RT.register(v, `${m.id} export ${k}`);
   }
   const isBoundary = (m) => {
     const list = RT ? exportsOf(m) : [];
-    return list.length > 0 && list.every(([, v]) => RT.isLikelyComponentType(v));
+    return list.length > 0 && list.every(([, v]) => likely(v));
   };
   const accepts = (m) => m.hot.self || /\.(css|scss|sass)$/.test(defs.get(m.id).name) && !/\.module\./.test(defs.get(m.id).name) || isBoundary(m);
 

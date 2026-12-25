@@ -36,8 +36,9 @@ fn jsx_expr(p: mut P):
 
 # Continue lexing after the JSX that ends at `end`.
 fn jsx_resume(p: mut P, end: int):
-    p.pos = min(end, p.n)
-    p.te = min(end, p.n)
+    to = p.n if p.err != "" else min(end, p.n)   # (nothing is read twice after an error)
+    p.pos = to
+    p.te = to
     next(&p)
 
 fn jsx_at(p: mut P, i: int) int:
@@ -852,7 +853,11 @@ fn jsx_copy(p: mut P, a: int):
             j = jsx_ws(&p, j + 1)
             q = jsx_at(&p, j)
             if q == 34 or q == 39:
-                j = p.src.find_from(chr(q), j + 1) + 1
+                close = p.src.find_from(chr(q), j + 1)
+                if close < 0:
+                    jsx_fail(&p, j, "unterminated attribute string")
+                    return
+                j = close + 1
             elif q == 123:
                 jsx_copy_brace(&p, j)
                 j = p.jsx_brace_end

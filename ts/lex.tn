@@ -572,6 +572,7 @@ fn rescan_regex(p: mut P):
                 j += 1
             break
         j += 1
+    j = min(j, n)                                # (the file ends in \)
     p.tok = T_REGEX
     p.te = j
     p.pos = j

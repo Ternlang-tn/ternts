@@ -165,5 +165,14 @@ export async function runCli({ bin }) {
     }
   }
   fs.rmSync(tmp, { recursive: true, force: true });
+  // Code that breaks off (a file saved half-typed) is an error, at once: no crash, and nothing read again and again.
+  {
+    const deep = 'const a = (\n' + '<div><i>{t}</i>{a.length > 0 && (<p><b>{u}</b>{a.map((x) => (<Item '.repeat(12) + 'key={x.y + x.in';
+    const cuts = ['class A { #yz = 0; m() { return this.#yz + this.#\\u{79', 'let \\u{79', 'const a = /^(?:x)\\', 'const a = "x\\', 'const a = `x\\', 'const a = <div className="x"><', 'const a = <A b="', 'const a = <', 'class A { private', deep];
+    const config = '{"compilerOptions":{"target":"esnext","module":"esnext","jsx":"preserve","outDir":"out"},"include":["*"]}';
+    const bad = cuts.map((c, i) => [c, tn(['build', '-p', 'tsconfig.json'], { cwd: fresh(`cut${i}`, { 'tsconfig.json': config, 'a.tsx': c }), timeout: 5000 })])
+      .filter(([, r]) => (r.status !== 0 && r.status !== 1) || /runtime error/.test(r.stderr) || (r.status === 1 && !r.stderr.includes('a.tsx:')));
+    res.check('code that breaks off', bad.length === 0, () => bad.map(([c, r]) => `  ${JSON.stringify(c.slice(-60))}\n${show(r)}`).join('\n'));
+  }
   return res;
 }

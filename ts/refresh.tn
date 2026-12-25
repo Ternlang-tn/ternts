@@ -56,7 +56,7 @@ fn refreshed(src: str, esm: bool, reg: str, sig: str) str:
         if named and not is_component_name(name) and not is_hook_name(name):
             i += 1
             continue
-        c = Comp(name, "", [])
+        c = Comp(name, "", [], false)
         first = hooks_in(src, t, from_, end, &c)
         if not named and (first < 0 or not may_be_component(src, t, from_, end)):
             i = max(end, i + 1)
