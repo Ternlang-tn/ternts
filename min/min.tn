@@ -37,7 +37,11 @@ fn minify(src: str, a: Ask, want_map: bool, inner: str) Min:
             set_apart(&p, &m)
             m.apart = true
             m.shared = shared_names(m)
+            if spread_out(&p, &m, root):
+                recount(p, &m, root)
         for _ in 0..6:
+            if m.apart:
+                same_things(&p, &m)
             squeeze(&p, &m, root)
             if not m.more:
                 break

@@ -26,14 +26,15 @@ For wasm builds on Linux: `export WASI_SDK_PATH=/opt/wasi-sdk`.
 One product: ternts itself, no package of its own for SWC's name. `js/swc.cjs` has the API of `@swc/core`.
 
 The minifier is `min/`: parse.tn (a tree), names.tn (scopes, short names), squeeze.tn (rewriting), inline.tn
-(small functions written where they're called), recount.tn (uses, counted again between rounds), print.tn, map.tn (source maps), defs.tn (names replaced by values), min.tn (`Ask`: the options). `wasm.tn` exports it, `js/wasm.cjs` has
+(small functions written where they're called), spread.tn (functions called once, by a statement: written out there, so no
+function is left), recount.tn (uses, counted again between rounds), print.tn, map.tn (source maps), defs.tn (names replaced by values), min.tn (`Ask`: the options). `wasm.tn` exports it, `js/wasm.cjs` has
 `minify()` and `transpiler({ minify })`.
 
 Checked: 5,995 package files parse after it; Test262's language tests give the same results but for functions' names and
 reading a `let` before its declaration; react-hook-form's 2,388 tests pass with all 10,625 files of its dependencies
-minified (names kept); a minified TypeScript compiles the same. Over 1,077 package files it takes 1.1 s of CPU to SWC's
-3.8, and the output is still slightly larger: +0.78%, after gzip +0.31% (+0.58% before functions stayed where they're
-written). On single files it goes either way: typescript.js 962 kB to 974 after gzip, react-dom 52.6 to 52.5. Judge a rule
+minified (names kept); a minified TypeScript compiles the same. Over 1,077 package files it takes 1.2 s of CPU to SWC's
+3.7, and the output is still slightly larger: +0.59%, after gzip +0.26%, brotli +0.30%. On single files it goes either
+way: typescript.js 959 kB to 974 after gzip, react-dom 52.7 to 52.5. Judge a rule
 by all the files together, never by those two.
 
 Tools in `harness/min/` (copy `mincheck.tn` to the root and `tern build mincheck.tn -o harness/min/mc`; remove the copy):
@@ -49,8 +50,10 @@ A rule that changes what a global means (`Infinity`, `undefined`, `Error`) must 
 
 Next, in this order:
 
-1. The rest of the gap to SWC. Our names compress as well as SWC's (tried by swapping them), so it's rewriting: `use strict`
-   inside a strict function and other directives without meaning, `var`s that are assigned once and never change. Tried
+1. The rest of the gap to SWC. Our names compress as well as SWC's (tried by swapping them), so it's rewriting: `var`s
+   that are assigned once and never change, functions called once in the middle of an expression. Not all of SWC's lead is
+   right: a 'use strict' after other statements means nothing, but SWC moves it to the front and the function turns
+   strict (axe-core has one). Tried
    without gain: constants on the left of `===`. A function used once is only moved to where it's used if that
    doesn't make it more often (not into a loop or another function), which SWC does.
 2. UMD, `parse`/`print`. SWC's compiled plugins can't run: say so.

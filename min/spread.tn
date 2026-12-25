@@ -1,0 +1,489 @@
+# A function that is only called once, by a statement of its own (`f(a);`, `x = f(a)`, `return f(a)`, `if (f(a))`): its
+# statements are written there, and there is no function any more. Done once, before squeeze.tn, when everything has an atom
+# of its own. A function's work isn't moved into a loop when it has `var`s: they'd keep what they were the time before.
+
+const SPREAD_MOST = 2000                         # nodes: so that this takes no longer than reading, and functions stay of a size engines like
+
+struct Spot:                                     # where the walk is
+    loops: int
+    strict: bool
+    own: bool                                    # in a function's own statements, not in a block's
+    top: bool                                    # in no function
+    funs: {int: bool}                            # the functions around
+    done: {int: bool}                            # functions already walked
+    how: {int: bool}                             # and whether they are in strict code
+    seen: {int: bool}                            # statements of theirs
+    is_: {int: int}                              # symbols that are now another
+    fun: int                                     # the scope of the function it is in
+    any: bool
+
+struct Scan:
+    nodes, returns, from_: int                   # from_: the function's scope
+    vars, funs, ok: bool
+
+fn spread_out(p: mut P, m: mut Names, root: int) bool:           # did anything change?
+    if m.ask.keep_unused:
+        return false
+    s = Spot(0, m.strict, true, true, {}, {}, {}, {}, {}, 0, false)
+    l = p.n[root].l
+    strict_in(p, &s, p.ls[l])
+    spread_list(&p, &m, &s, l)
+    renamed(&p, m, s.is_)
+    if s.any:                                    # scopes are of another function now
+        for i in 0..len(m.s):
+            f = m.s[i].fun
+            while m.s[f].fun != f:
+                f = m.s[f].fun
+            m.s[i].fun = f
+    return s.any
+
+# Notes which functions are declared in strict code, before anything calls them.
+fn strict_in(p: P, s: mut Spot, xs: [int]):
+    for x0 in xs:
+        x = x0
+        if p.n[x].k == EXPORTDECL or p.n[x].k == EXPORTDEF:
+            x = p.n[x].a
+        if p.n[x].k == FUNC:
+            s.how[x] = s.strict
+
+fn spread_all(p: mut P, m: mut Names, s: mut Spot, l: int):
+    if l >= 0:
+        xs = p.ls[l]
+        for x in xs:
+            spread_in(&p, &m, &s, x)
+
+fn spread_block(p: mut P, m: mut Names, s: mut Spot, x: int):            # a statement that is another's body
+    if x < 0:
+        return
+    if p.n[x].k != BLOCK:
+        if called_by(p, m, x) < 0:
+            spread_in(&p, &m, &s, x)
+            return
+        at = p.n[x].p
+        q = p.n[x]
+        p.n.push(q)                              # f(a)  is  { f(a) }
+        l = list(&p, [len(p.n) - 1])
+        b = node(&p, BLOCK, 0, 0, 0, 0, 0, l, at)
+        o = p.n[b]
+        p.n[x] = o
+    was = s.own
+    s.own = false
+    l = p.n[x].l
+    strict_in(p, &s, p.ls[l])
+    spread_list(&p, &m, &s, l)
+    s.own = was
+
+fn spread_loop(p: mut P, m: mut Names, s: mut Spot, x: int):
+    s.loops += 1
+    spread_block(&p, &m, &s, x)
+    s.loops -= 1
+
+fn spread_list(p: mut P, m: mut Names, s: mut Spot, l: int):
+    out: [int] = []
+    todo = p.ls[l].reversed()
+    changed = false
+    while len(todo) > 0:
+        x = todo.pop()
+        if x in s.seen:
+            out.push(x)
+            continue
+        ys = parted(&p, m, x)
+        if len(ys) > 0:
+            for y in ys.reversed():
+                todo.push(y)
+            changed = true
+            continue
+        c = called_by(p, m, x)
+        if c >= 0:
+            f = m.y[p.n[p.n[c].a].a].def
+            old = f in s.done
+            made: [int] = []
+            size = len(p.n)
+            if spread_call(&p, &m, &s, x, c, &made):
+                s.any = true
+                changed = true
+                strict_in(p, &s, made)
+                for y in made.reversed():
+                    todo.push(y)
+                    if old and y != x and y < size:                      # (what it calls was seen to there)
+                        s.seen[y] = true
+                continue
+        spread_in(&p, &m, &s, x)
+        out.push(x)
+    if changed:
+        p.ls[l] = out
+
+# `a(), f(b)` and `var a = 1, b = f(a)` as statements of their own, if one of them is such a call.
+fn parted(p: mut P, m: Names, x: int) [int]:
+    n = p.n[x]
+    none: [int] = []
+    if n.k == EXPR and p.n[n.a].k == SEQ:
+        kids = p.ls[p.n[n.a].l]
+        any = false
+        for y in kids:
+            any = any or call_of(p, m, y) >= 0
+        if not any:
+            return none
+        for y in kids:
+            z = p.n[y].p
+            none.push(node(&p, EXPR, 0, y, 0, 0, 0, -1, z))
+        return none
+    if n.k == VAR and n.d <= V_CONST and len(p.ls[n.l]) > 1:
+        kids = p.ls[n.l]
+        any = false
+        for y in kids:
+            any = any or (p.n[p.n[y].a].k == NAME and call_of(p, m, p.n[y].b) >= 0)
+        if not any:
+            return none
+        for y in kids:
+            l = list(&p, [y])
+            z = p.n[y].p
+            none.push(node(&p, VAR, 0, 0, 0, 0, n.d, l, z))
+    return none
+
+# x when it calls a function that nothing else uses, or the call it assigns; -1
+fn call_of(p: P, m: Names, x0: int) int:
+    x = x0
+    if x < 0:
+        return -1
+    if p.n[x].k == ASSIGN and p.n[x].t == X_SET and p.n[p.n[x].a].k == NAME and p.n[p.n[x].a].a >= 0:
+        x = p.n[x].b
+    c = p.n[x]
+    if c.k != CALL or c.d != 0 or p.n[c.a].k != NAME or p.n[c.a].a < 0:
+        return -1
+    q = m.y[p.n[c.a].a]
+    if q.kind != S_FUNC or q.uses != 1 or q.decls != 1 or q.writes > 0 or q.keep or q.stay or q.def < 0:
+        return -1
+    return x if p.n[q.def].k == FUNC else -1
+
+fn called_by(p: P, m: Names, x: int) int:        # by a statement, first of all
+    n = p.n[x]
+    match n.k:
+        EXPR:
+            return call_of(p, m, n.a)
+        RETURN | THROW | IF | SWITCH:
+            return call_of(p, m, n.a) if n.a >= 0 and p.n[n.a].k == CALL else -1
+        VAR:
+            if n.d > V_CONST or len(p.ls[n.l]) != 1:
+                return -1
+            d = p.n[p.ls[n.l][0]]
+            return call_of(p, m, d.b) if d.b >= 0 and p.n[d.a].k == NAME and p.n[d.b].k == CALL else -1
+        _:
+            return -1
+
+# `let a = b` where neither ever changes: a is b.
+fn same_things(p: mut P, m: mut Names):
+    if m.ask.keep_unused:
+        return
+    is_: {int: int} = {}
+    for y in 0..len(m.y):
+        q = m.y[y]
+        if q.kind != S_LEX or q.def < 0 or q.uses == 0 or q.writes > 0 or q.decls != 1 or q.keep or q.stay or p.n[q.def].k != DECL:
+            continue
+        b = p.n[q.def].b
+        if b < 0 or p.n[b].k != NAME or p.n[b].a < 0:
+            continue
+        z = p.n[b].a
+        r = m.y[z]
+        if z == y or z in is_ or r.writes > 0 or r.decls != 1 or r.keep or r.name in m.shared or m.s[r.scope].argued:
+            continue
+        if r.kind == S_LEX or r.kind == S_PARAM or r.kind == S_FUNC or r.kind == S_CLASS or r.kind == S_CATCH:
+            is_[y] = z
+            m.y[z].uses += q.uses
+            m.y[z].caught = r.caught or q.caught
+            m.y[y].uses = 0
+    renamed(&p, m, is_)
+
+fn renamed(p: mut P, m: Names, is_: {int: int}):
+    if len(is_) == 0:
+        return
+    new: [int] = []
+    for y in 0..len(m.y):
+        new.push(y)
+    for y, z in is_:                             # (never in a circle)
+        new[y] = z
+    for y, z in is_:
+        t = z
+        while new[t] != t:
+            t = new[t]
+        new[y] = t
+    for i in 0..len(p.n):                        # (what is no longer in the tree may have numbers from an earlier m)
+        if p.n[i].k == NAME and p.n[i].a >= 0 and p.n[i].a < len(new):
+            y = p.n[i].a
+            z = new[y]
+            if z != y and m.y[y].def != i and not (m.y[y].def >= 0 and p.n[m.y[y].def].k == DECL and p.n[m.y[y].def].a == i):
+                p.n[i].a = z
+                p.n[i].t = m.y[z].name
+
+fn spread_call(p: mut P, m: mut Names, s: mut Spot, x: int, c: int, out: mut [int]) bool:
+    f = m.y[p.n[p.n[c].a].a].def
+    n = p.n[f]
+    if n.d & (F_ASYNC + F_GEN) != 0 or f in s.funs or not (f in s.how) or s.how[f] != s.strict or (s.top and not m.whole):
+        return false
+    params = p.ls[n.l]
+    args = p.ls[p.n[c].l]
+    if len(args) > len(params):
+        return false
+    for y in params:
+        if p.n[y].k != NAME or p.n[y].a < 0 or m.y[p.n[y].a].decls != 1 or m.y[p.n[y].a].keep or m.y[p.n[y].a].stay:
+            return false
+    for y in args:
+        if p.n[y].k == SPREAD:
+            return false
+    body = p.ls[p.n[n.c].l]
+    first = 0
+    while first < len(body) and p.n[body[first]].k == DIRECTIVE:
+        if p.names[p.n[body[first]].t] != "use strict" or not s.strict:
+            return false
+        first += 1
+    scan = Scan(0, 0, n.t, false, false, true)
+    for i in first..len(body):
+        scan_in(p, m, &scan, body[i], 0)
+        scan.funs = scan.funs or p.n[body[i]].k == FUNC
+        if not scan.ok:
+            return false
+    if (scan.vars and s.loops > 0) or (scan.funs and not s.strict and not s.own):
+        return false
+    last = p.n[body[len(body) - 1]] if len(body) > first else p.n[x]
+    ends = len(body) > first and last.k == RETURN
+    k = p.n[x].k
+    plain = k == EXPR and p.n[x].a == c          # what it returns isn't used
+    if k != RETURN and (scan.returns > (1 if ends else 0) or (not plain and (not ends or last.a < 0))):
+        return false
+    m.s[n.t].fun = s.fun                         # (a function's own scope is its first)
+    m.s[n.t].up = s.fun
+    if n.b != n.t:
+        m.s[n.b].fun = s.fun
+    ds: [int] = []
+    for i, y in params:
+        z = p.n[y].p
+        m.y[p.n[y].a].kind = S_LEX
+        ds.push(node(&p, DECL, 0, y, args[i] if i < len(args) else -1, 0, 0, -1, z))
+    if len(ds) > 0:
+        l = list(&p, ds)
+        z = p.n[x].p
+        out.push(node(&p, VAR, 0, 0, 0, 0, V_LET, l, z))
+    stop = len(body) - 1 if ends else len(body)
+    for i in first..stop:
+        out.push(body[i])
+    if k == RETURN:
+        if ends:
+            out.push(body[stop])
+        elif stop == first or p.n[body[stop - 1]].k != THROW:
+            p.n[x].a = -1
+            out.push(x)
+    elif plain:
+        if ends and last.a >= 0:
+            p.n[x].a = last.a
+            out.push(x)
+    else:
+        q = p.n[last.a]
+        if k != VAR or not becomes(p, m, &s, p.n[p.ls[p.n[x].l][0]].a, last.a, n.t):
+            p.n[c] = q                           # (in the call's place, wherever that is)
+            out.push(x)
+    p.n[f].k = EMPTY
+    return true
+
+# let v = f(): f makes t and returns it. Then v can be t from the start: nothing else knows t.
+fn becomes(p: P, m: Names, s: mut Spot, v0: int, t0: int, from_: int) bool:
+    if p.n[t0].k != NAME or p.n[t0].a < 0:
+        return false
+    v = p.n[v0].a
+    t = p.n[t0].a
+    a = m.y[v]
+    b = m.y[t]
+    if b.scope < from_ or b.caught or b.keep or b.stay or a.keep or a.stay or a.decls != 1 or a.def < 0:
+        return false
+    if a.kind == S_VAR:
+        if a.caught or b.kind != S_VAR or s.loops > 0:
+            return false
+    elif a.kind != S_LEX or (b.kind != S_VAR and b.kind != S_LEX and b.kind != S_PARAM):
+        return false
+    if a.writes > 0 and b.kind == S_LEX and b.writes == 0:                  # (it may be a const)
+        return false
+    s.is_[v] = t
+    return true
+
+fn scan_all(p: P, m: Names, s: mut Scan, l: int, level: int):
+    if l >= 0:
+        for y in p.ls[l]:
+            scan_in(p, m, &s, y, level)
+
+# level: 0 in the function itself, 1 in an arrow function in it, 2 in another function in it.
+fn scan_in(p: P, m: Names, s: mut Scan, x: int, level: int):
+    if x < 0 or not s.ok:
+        return
+    s.nodes += 1
+    if s.nodes > SPREAD_MOST:
+        s.ok = false
+        return
+    n = p.n[x]
+    match n.k:
+        NAME:
+            if n.t in m.shared:
+                s.ok = false
+            elif n.a < 0:
+                w = p.names[n.t]
+                if n.t == W_EVAL or (n.t == W_ARGUMENTS and level < 2) or w == "await" or w == "yield":
+                    s.ok = false
+            elif (m.y[n.a].keep or m.y[n.a].stay) and m.y[n.a].scope >= s.from_:
+                s.ok = false
+        THIS | SUPER | META:
+            if level < 2 and not (n.k == META and p.names[n.t].starts_with("import")):
+                s.ok = false
+        LABEL | WITH | DEBUGGER | DIRECTIVE:
+            if level == 0:
+                s.ok = false
+            else:
+                scan_in(p, m, &s, n.a, level)
+                if n.k == WITH:
+                    scan_in(p, m, &s, n.d, level)
+        RETURN:
+            if level == 0:
+                s.returns += 1
+            scan_in(p, m, &s, n.a, level)
+        VAR:
+            if level == 0 and n.d == V_VAR:
+                s.vars = true
+            scan_all(p, m, &s, n.l, level)
+        ARRAY | OBJECT | TPL | SEQ | BLOCK:
+            scan_all(p, m, &s, n.l, level)
+        MEMBER | UNARY | SPREAD | YIELD | AWAIT | PAREN | EXPR | THROW | UPDATE:
+            scan_in(p, m, &s, n.a, level)
+        BINARY | INDEX | TAGGED | ASSIGN | DECL:
+            scan_in(p, m, &s, n.a, level)
+            scan_in(p, m, &s, n.b, level)
+        CALL | NEW | SWITCH | CASE:
+            scan_in(p, m, &s, n.a, level)
+            scan_all(p, m, &s, n.l, level)
+        IF | COND:
+            scan_in(p, m, &s, n.a, level)
+            scan_in(p, m, &s, n.b, level)
+            scan_in(p, m, &s, n.c, level)
+        PROP | METHOD | FIELD:
+            if n.d & P_COMPUTED != 0:
+                scan_in(p, m, &s, n.a, level)
+            scan_in(p, m, &s, n.b, 2 if n.k == FIELD else level)
+        FUNC:
+            to_ = max(level, 1) if n.d & F_ARROW != 0 else 2
+            scan_in(p, m, &s, n.a, level)
+            scan_all(p, m, &s, n.l, to_)
+            scan_in(p, m, &s, n.c, to_)
+        CLASS:
+            scan_in(p, m, &s, n.a, level)
+            scan_in(p, m, &s, n.b, level)
+            scan_all(p, m, &s, n.l, level)
+        STATIC:
+            scan_in(p, m, &s, n.c, 2)
+        FOR | FORIN | FOROF:
+            scan_in(p, m, &s, n.a, level)
+            scan_in(p, m, &s, n.b, level)
+            if n.k == FOR:
+                scan_in(p, m, &s, n.c, level)
+            scan_in(p, m, &s, n.d, level)
+        WHILE | DO:
+            scan_in(p, m, &s, n.a, level)
+            scan_in(p, m, &s, n.d, level)
+        TRY:
+            scan_in(p, m, &s, n.a, level)
+            scan_in(p, m, &s, n.b, level)
+            scan_in(p, m, &s, n.c, level)
+            scan_in(p, m, &s, n.d, level)
+        _:
+            pass
+
+fn spread_in(p: mut P, m: mut Names, s: mut Spot, x: int):
+    if x < 0:
+        return
+    n = p.n[x]
+    match n.k:
+        ARRAY | OBJECT | TPL | SEQ | VAR:
+            spread_all(&p, &m, &s, n.l)
+        BLOCK:
+            spread_block(&p, &m, &s, x)
+        MEMBER | UNARY | SPREAD | YIELD | AWAIT | PAREN | EXPR | RETURN | THROW | UPDATE | EXPORTDEF | EXPORTDECL:
+            spread_in(&p, &m, &s, n.a)
+        LABEL:
+            if p.n[n.a].k == BLOCK:
+                spread_block(&p, &m, &s, n.a)
+            else:
+                spread_in(&p, &m, &s, n.a)
+        BINARY | INDEX | TAGGED | ASSIGN | DECL:
+            spread_in(&p, &m, &s, n.a)
+            spread_in(&p, &m, &s, n.b)
+        CALL | NEW | CASE:
+            spread_in(&p, &m, &s, n.a)
+            spread_all(&p, &m, &s, n.l)
+        SWITCH:
+            was = s.own
+            s.own = false
+            spread_in(&p, &m, &s, n.a)
+            spread_all(&p, &m, &s, n.l)
+            s.own = was
+        COND:
+            spread_in(&p, &m, &s, n.a)
+            spread_in(&p, &m, &s, n.b)
+            spread_in(&p, &m, &s, n.c)
+        IF:
+            spread_in(&p, &m, &s, n.a)
+            spread_block(&p, &m, &s, n.b)
+            spread_block(&p, &m, &s, n.c)
+        PROP | METHOD | FIELD:
+            if n.d & P_COMPUTED != 0:
+                spread_in(&p, &m, &s, n.a)
+            spread_in(&p, &m, &s, n.b)
+        FUNC:
+            loops = s.loops
+            strict = s.strict
+            own = s.own
+            top = s.top
+            s.loops = 0
+            s.own = true
+            s.top = false
+            s.funs[x] = true
+            fun = s.fun
+            s.fun = n.b
+            spread_all(&p, &m, &s, n.l)
+            if n.d & F_EXPR != 0:
+                spread_in(&p, &m, &s, n.c)
+            else:
+                l = p.n[n.c].l
+                s.strict = strict or strict_body(p, l)
+                strict_in(p, &s, p.ls[l])
+                spread_list(&p, &m, &s, l)
+            s.funs.remove(x)
+            s.fun = fun
+            s.done[x] = true
+            s.loops = loops
+            s.strict = strict
+            s.own = own
+            s.top = top
+        CLASS:
+            strict = s.strict
+            s.strict = true
+            spread_in(&p, &m, &s, n.b)
+            spread_all(&p, &m, &s, n.l)
+            s.strict = strict
+        STATIC:
+            loops = s.loops
+            top = s.top
+            s.loops = 0
+            s.top = false
+            spread_block(&p, &m, &s, n.c)
+            s.loops = loops
+            s.top = top
+        FOR | FORIN | FOROF:
+            spread_in(&p, &m, &s, n.a)
+            spread_in(&p, &m, &s, n.b)
+            if n.k == FOR:
+                spread_in(&p, &m, &s, n.c)
+            spread_loop(&p, &m, &s, n.d)
+        WHILE | DO:
+            spread_in(&p, &m, &s, n.a)
+            spread_loop(&p, &m, &s, n.d)
+        TRY:
+            spread_in(&p, &m, &s, n.a)
+            spread_in(&p, &m, &s, n.c)
+            spread_in(&p, &m, &s, n.d)
+        _:                                       # (nothing in a `with`)
+            pass
