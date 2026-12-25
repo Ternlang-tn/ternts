@@ -164,7 +164,7 @@ function translated(c, file) {
   if (jsc.experimental && (jsc.experimental.plugins || []).length) cannot('SWC plugins (`jsc.experimental.plugins`) are not supported');
   if (jsc.experimental && jsc.experimental.emitIsolatedDts) cannot('`emitIsolatedDts` is not supported');
   if (c.plugin) cannot('`plugin` is not supported');
-  if (react.refresh) cannot('`transform.react.refresh` is not supported; `ternts serve` has Fast Refresh of its own');
+  const refresh = react.refresh && react.development ? { reg: react.refresh.refreshReg, sig: react.refresh.refreshSig } : undefined;   // (as SWC: in development only)
   if (names(t.constModules && t.constModules.globals)) cannot('`transform.constModules` is not supported');
   const target = String(jsc.target || (c.env ? yearOf(c.env, c.cwd) : 'es2015')).toLowerCase();           // (SWC's own default is ES5)
   if (!TARGETS.includes(target)) cannot(`target ${target} is not supported; the oldest is es2015`);
@@ -185,7 +185,7 @@ function translated(c, file) {
     jsxFactory: react.pragma || 'React.createElement', jsxFragmentFactory: react.pragmaFrag || 'React.Fragment',
   };
   const types = parser.syntax === 'typescript', jsx = (types ? parser.tsx : parser.jsx) || /\.[jt]sx$/.test(file);
-  return { compilerOptions, esm: type !== 'commonjs', importMetaCjs: type === 'commonjs' && !mod.preserveImportMeta, jestHoist: !!(t.hidden && t.hidden.jest), ext: types ? (jsx ? '.tsx' : '.ts') : jsx ? '.jsx' : '.js', sourceMaps: c.sourceMaps, defs: globals(t.optimizer && t.optimizer.globals), minify: inTransform(c, jsc.minify) };
+  return { compilerOptions, esm: type !== 'commonjs', importMetaCjs: type === 'commonjs' && !mod.preserveImportMeta, jestHoist: !!(t.hidden && t.hidden.jest), ext: types ? (jsx ? '.tsx' : '.ts') : jsx ? '.jsx' : '.js', sourceMaps: c.sourceMaps, refresh, defs: globals(t.optimizer && t.optimizer.globals), minify: inTransform(c, jsc.minify) };
 }
 
 // ---- jsc.paths and jsc.baseUrl
@@ -239,7 +239,7 @@ function transformSync(src, options = {}) {
   if (c === null) throw new Error(`cannot process file because it's ignored by .swcrc: ${file}`);
   const o = translated(c, file), name = path.basename(file), as = name.replace(/\.[cm]?[jt]sx?$/, '') + o.ext;     // (what the parser is told, not the file's name)
   let r;
-  try { r = transpiler({ compilerOptions: o.compilerOptions, jestHoist: o.jestHoist, importMetaCjs: o.importMetaCjs, defs: o.defs, minify: o.minify }).transform(src, as, { esm: o.esm, sourceMap: !!o.sourceMaps, rename: renames(src, file, c) }); }
+  try { r = transpiler({ compilerOptions: o.compilerOptions, jestHoist: o.jestHoist, importMetaCjs: o.importMetaCjs, defs: o.defs, refresh: o.refresh, minify: o.minify }).transform(src, as, { esm: o.esm, sourceMap: !!o.sourceMaps, rename: renames(src, file, c) }); }
   catch (e) { throw e instanceof SyntaxError && e.message.startsWith(as + ':') ? Object.assign(new SyntaxError((options.filename || name) + e.message.slice(as.length)), { code: 'GenericFailure' }) : e; }
   if (!o.sourceMaps) return { code: r.code };
   const map = { ...r.map, sources: [c.sourceFileName || (options.filename ? options.filename : '<anon>')] };

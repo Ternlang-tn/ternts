@@ -1,0 +1,140 @@
+# React Fast Refresh for tools that bring its runtime (js/swc.cjs: `transform.react.refresh`): says which functions are
+# components and which hooks they call. No line moves: a call goes in at the start of a component, the rest at the end.
+# (`ternts serve` has its own way: serve/graph.tn.)
+import json
+
+fn refreshed(src: str, esm: bool, reg: str, sig: str) str:
+    t = toks(src)
+    n = len(t.kind)
+    out: [str] = []
+    at = 0
+    sigs: [str] = []                             # what goes at the end
+    regs: [str] = []
+    i = 0
+    while i < n:
+        if t.depth[i] != 0 or t.kind[i] != T_NAME:
+            i += 1
+            continue
+        kw = t.kw[i]
+        name = ""
+        value = ""                               # how to get at it, where that isn't its name
+        from_ = i
+        end = i
+        is_reg = false
+        unnamed = false                          # export default () => ...
+        if kw == K_FUNCTION and i + 1 < n and t.kind[i + 1] == T_NAME and t_op(t, i + 2, 40):
+            name = src[t.a[i + 1]..t.b[i + 1]]
+            from_ = i + 2                        # (past its name, which may be a hook's)
+            end = end_of_function(t, i)
+            is_reg = true
+        elif (kw == K_CONST or kw == K_LET or kw == K_VAR) and i + 1 < n and t.kind[i + 1] == T_NAME and t_op(t, i + 2, 61):
+            name = src[t.a[i + 1]..t.b[i + 1]]
+            from_ = i + 3
+            end = end_of_statement(t, from_)
+            is_reg = may_be_component(src, t, from_, end)
+        elif kw == K_EXPORT and i + 2 < n and t.kw[i + 1] == K_DEFAULT:
+            from_ = i + 2
+            f = from_ + 1 if t.kw[from_] == K_ASYNC else from_
+            if t.kw[f] == K_FUNCTION:
+                if not t_op(t, f + 1, 40):       # (it has a name)
+                    i = f
+                    continue
+                end = end_of_function(t, f)
+            else:
+                end = end_of_statement(t, from_)
+            unnamed = true
+        elif not esm and t_is(src, t, i, "exports") and t_op(t, i + 1, 46) and i + 4 < n and t.kind[i + 2] == T_NAME and t_op(t, i + 3, 61):
+            name = src[t.a[i + 2]..t.b[i + 2]]
+            value = "exports." + name
+            from_ = i + 4
+            end = end_of_statement(t, from_)
+            is_reg = may_be_component(src, t, from_, end)
+        else:
+            i += 1
+            continue
+        named = not unnamed and name != "default"
+        if named and not is_component_name(name) and not is_hook_name(name):
+            i += 1
+            continue
+        c = Comp(name, "", [])
+        first = hooks_in(src, t, from_, end, &c)
+        if not named and (first < 0 or not may_be_component(src, t, from_, end)):
+            i = max(end, i + 1)
+            continue
+        if unnamed:
+            name = "_default"
+            while src.contains(name):
+                name += "_"
+            out.push(src[at..t.a[i]])
+            out.push(f"const {name} =")
+            at = t.b[i + 1]
+        if value == "":
+            value = name
+        if first >= 0:
+            s = f"_refreshSig{len(sigs)}"
+            b = body_around(t, from_, first)
+            if b >= 0 and b + 1 < n and t.kind[b + 1] != T_STR:       # ("use memo" has to stay first)
+                out.push(src[at..t.b[b]])
+                out.push(f"{s}&&{s}();")         # (a component may run before the end of the file does)
+                at = t.b[b]
+            own = f",false,()=>[{",".join(c.hooks)}]" if len(c.hooks) > 0 else ""
+            sigs.push(f"var {s}={sig}();{s}({value},{json.encode(c.key)}{own});")
+        if unnamed:
+            if t_op(t, end, 125):                # (a function needs no ; but a const does)
+                out.push(src[at..t.b[end]])
+                out.push(";")
+                at = t.b[end]
+            sigs.push("export { " + name + " as default };")
+        if not named:
+            regs.push(f"{reg}({value},\"%default%\");")
+        elif is_reg and is_component_name(name):
+            regs.push(f"{reg}({value},{json.encode(name)});")
+        i = max(end, i + 1)
+    if len(sigs) + len(regs) == 0:
+        return src
+    out.push(src[at..])
+    if not src.ends_with("\n"):
+        out.push("\n")
+    out.push("".join(sigs) + "".join(regs) + "\n")
+    return "".join(out)
+
+fn is_component_name(s: str) bool:
+    return s.byte(0) >= 65 and s.byte(0) <= 90
+
+fn end_of_function(t: Toks, i: int) int:         # its } (i: `function`)
+    k = i + 1
+    while k < len(t.kind) and not t_op(t, k, 40):
+        k += 1
+    if k >= len(t.kind) or t.mate[k] < 0 or t.mate[k] + 1 >= len(t.kind):
+        return i
+    return max(i, t.mate[t.mate[k] + 1])
+
+fn end_of_statement(t: Toks, i: int) int:
+    k = i
+    while k < len(t.kind) and not (t.depth[k] == 0 and t_op(t, k, 59)):
+        k += 1
+    return k
+
+# A function, or what a call makes of one: memo(() => ...), connect(state)(App).
+fn may_be_component(src: str, t: Toks, from_: int, end: int) bool:
+    if from_ >= end or t.kw[from_] == K_CLASS or t.kw[from_] == K_NEW or not (t.kind[from_] == T_NAME or t_op(t, from_, 40)):
+        return false
+    for k in from_..end:
+        if t_op(t, k, O_ARROW) or t.kw[k] == K_FUNCTION:
+            return true
+        if t.kind[k] == T_NAME and t_op(t, k - 1, 40) and (t_op(t, k + 1, 41) or t_op(t, k + 1, 44)) and is_component_name(src[t.a[k]..t.b[k]]):
+            return true
+    return false
+
+# The { of the outermost function around a token, from from_ on; -1: it has none.
+fn body_around(t: Toks, from_: int, i: int) int:
+    for k in from_..i:
+        if not t_op(t, k, 123) or t.mate[k] < i:
+            continue
+        if t_op(t, k - 1, O_ARROW):
+            return k
+        if t_op(t, k - 1, 41):
+            w = t.mate[k - 1] - 1
+            if w >= 0 and (t.kw[w] == K_FUNCTION or (w > 0 and (t.kw[w - 1] == K_FUNCTION or t_op(t, w - 1, 42)))):
+                return k
+    return -1

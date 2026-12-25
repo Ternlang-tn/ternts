@@ -49,4 +49,12 @@ Next, in this order:
 
 1. Shorter output before gzip (react-dom +0.5% to SWC, typescript.js +1.4%): functions called once written where they
    are called, `var`s that are assigned once and never change. After gzip we're already level or ahead.
-2. React refresh outside `serve`, UMD, `parse`/`print`. SWC's compiled plugins can't run: say so.
+2. UMD, `parse`/`print`. SWC's compiled plugins can't run: say so.
+3. `ternts serve`: `export default memo(() => ...)` whose hooks change keeps its state (React then complains); through
+   `js/swc.cjs` it's right (`ts/refresh.tn`), serve/graph.tn needs the same for exports without a name.
+
+React refresh (`transform.react.refresh`, with `development` as in SWC) is `ts/refresh.tn`. Compared with SWC in real React
+over 22 edits, as ES modules and CommonJS: the same, but unnamed default exports update here and stay old with SWC.
+
+Several suites at once: build first (`tern build main.tn -o /tmp/ternts`), then `TERNTS_BIN=/tmp/ternts node tests/run.mjs X &`
+for each; otherwise every run builds its own.
