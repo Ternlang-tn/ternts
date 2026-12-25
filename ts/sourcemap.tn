@@ -137,6 +137,21 @@ fn source_map_from(src: str, out: str, skip: int, file: str, source: str) str:
         anchored = false
         prev_gen = 0
         sep = ""
+        # an import's require(): where the source names the module ("Cannot find module" is thrown here)
+        spec, spec_end = required(out, a, e)
+        if spec > 0:
+            f = quoted(src, out, spec, spec_end, sp)
+            if f < 0 and sp > 0:                 # (before what was hoisted above it)
+                f = quoted(src, out, spec, spec_end, 0)
+            if f >= 0:
+                line = line_of(starts, f)
+                col = f - starts[line]
+                mappings += vlq(a - k) + "A" + vlq(line - prev_line) + vlq(col - prev_col)
+                prev_line = line
+                prev_col = col
+                sp = f + (spec_end - spec) + 1
+            k = e + 1
+            continue
         if b - a >= 3 and not (wn > 0 and made_up_start(out, a, a + wn)) and not made_up_line(out, a, e):
             # a source line that starts the same way, nearest after where we are (else before);
             # then, for a line that starts mid-way through a source line, a short scan ahead
@@ -280,6 +295,43 @@ fn find_anchor_before(src: str, out: str, a: int, b: int, wn: int, start: int) i
 fn made_up_start(out: str, a: int, b: int) bool:
     w = out[a..b]
     return w == "exports" or w == "require" or w.starts_with("__") or (out.byte(b - 1) >= 48 and out.byte(b - 1) <= 57 and w.contains("_"))
+
+# What a line made of an import requires, `const m_1 = require("m");`, `require("m");` or `__exportStar(require("m"), exports);`:
+# where the name is in `out`, or 0, 0.
+fn required(out: str, a: int, e: int) (int, int):
+    k = a
+    if a >= e:
+        return 0, 0
+    if out.byte(a) == 99 or out.byte(a) == 118:  # const, var
+        while k < e and is_id(out.byte(k)):
+            k += 1
+        name = k + 1
+        k = name
+        while k < e and is_id(out.byte(k)):
+            k += 1
+        if k <= name or k + 3 >= e or not made_up_name(out, name, k) or out.byte(k + 1) != 61:
+            return 0, 0
+        k += 3
+    while k < e and (is_id(out.byte(k)) or out.byte(k) == 46 or out.byte(k) == 40):      # __importStar(require(
+        k += 1
+    if k >= e or k < a + 8 or (out.byte(k) != 34 and out.byte(k) != 39) or out[k - 8..k] != "require(":
+        return 0, 0
+    z = k + 1
+    while z < e and out.byte(z) != out.byte(k):
+        z += 1
+    if z >= e:
+        return 0, 0
+    return k + 1, z
+
+# Where src has out[a..b] in quotes, at or after `start`, or -1.
+fn quoted(src: str, out: str, a: int, b: int, start: int) int:
+    k = find_near(src, out, a, b, start, len(src))
+    while k >= 0:
+        z = k + (b - a)
+        if k > 0 and z < len(src) and (src.byte(k - 1) == 34 or src.byte(k - 1) == 39) and src.byte(z) == src.byte(k - 1):
+            return k - 1
+        k = find_near(src, out, a, b, k + 1, len(src))
+    return -1
 
 # Lines ternts writes around decorators: `], C.prototype, "m", null);`, `], C);`.
 fn made_up_line(out: str, a: int, e: int) bool:

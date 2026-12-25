@@ -56,14 +56,56 @@ function configured(options, file) {
     if (!rc) return null;
     rc = based(rc, dir);
   }
-  return merged(rc || {}, based(given, cwd));
+  return { ...merged(rc || {}, based(given, cwd)), cwd };
+}
+
+// ---- env: the newest of ECMAScript's years that every browser named has all the syntax of. (SWC goes by each feature, so it
+// may leave a little more as it is.) From which version on they have that of 2015, 2016 ... 2022:
+const CHROME = [51, 52, 55, 64, 66, 91, 85, 94], SAFARI = [10, 10.1, 11, 12, 12, 13.1, 14, 16.4], IOS = [10, 10.3, 11, 12, 12, 13.4, 14, 16.4], FIREFOX = [53, 53, 53, 78, 78, 78, 79, 93];
+const SINCE = { chrome: CHROME, and_chr: CHROME, android: CHROME, edge: [15, 15, 15, 79, 79, 91, 85, 94], firefox: FIREFOX, and_ff: FIREFOX, safari: SAFARI, ios_saf: IOS, ios: IOS, opera: [38, 39, 42, 51, 53, 77, 71, 80], samsung: [5, 6.2, 6.2, 9.2, 9.2, 16, 14, 17], node: [6.5, 7, 8, 10, 10, 16.9, 15, 16.11] };
+const PASSED_OVER = ['op_mini', 'op_mob', 'and_uc', 'and_qq', 'kaios', 'baidu', 'bb'];      // (as SWC does)
+const older = (a, b) => { const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number); return x[0] !== y[0] ? x[0] < y[0] : (x[1] || 0) < (y[1] || 0); };
+const years = new Map();
+function yearOf(env, cwd) {
+  const key = JSON.stringify([env, cwd]);
+  if (!years.has(key)) years.set(key, foundYear(env, cwd));
+  return years.get(key);
+}
+function foundYear(env, cwd) {
+  if (env.mode) cannot('`env.mode` (polyfills from core-js) is not supported; import core-js yourself');
+  for (const k of ['include', 'exclude', 'forceAllTransforms']) if (env[k] === true || (env[k] && env[k].length)) cannot(`\`env.${k}\` is not supported`);
+  let t = env.targets, list = [];
+  if (t && typeof t === 'object' && !Array.isArray(t) && t.browsers) t = t.browsers;
+  const dir = env.path || cwd;
+  if (t === undefined || t === null || typeof t === 'string' || Array.isArray(t)) {
+    const plain = t && [].concat(t).flatMap((q) => q.split(',')).map((q) => /^\s*([a-z_]+)\s+(?:>=\s*)?(\d+(?:\.\d+)*)\s*$/i.exec(q));
+    if (plain && plain.every((m) => m && SINCE[m[1].toLowerCase()])) list = plain.map((m) => [m[1], m[2]]);      // (nothing to look up)
+    else {
+      let bl = null;
+      for (const from of [dir, __dirname]) try { bl = bl || require(require.resolve('browserslist', { paths: [from] })); } catch { /* not installed there */ }
+      const written = (d) => { for (;; d = path.dirname(d)) { if (fs.existsSync(path.join(d, '.browserslistrc')) || fs.existsSync(path.join(d, 'browserslist'))) return true; try { if (JSON.parse(fs.readFileSync(path.join(d, 'package.json'), 'utf8')).browserslist) return true; } catch { /* none */ } if (d === path.dirname(d)) return false; } };
+      if (!bl && (t || written(path.resolve(dir)))) cannot(`browserslist queries need the browserslist package: npm install -D browserslist`);
+      const q = t || (bl && bl.loadConfig({ path: dir }));
+      if (q) list = bl(q, { path: dir }).map((x) => x.split(' '));
+    }
+  } else if (typeof t === 'object') list = Object.entries(t);
+  let year = 2022;
+  for (const [who, of] of list) {
+    const name = who.toLowerCase(), v = name === 'node' && (of === 'current' || of === true) ? process.versions.node : String(of).split('-')[0];
+    if (PASSED_OVER.includes(name) || /^(TP|all)$/i.test(v)) continue;
+    if (!SINCE[name] || !/^\d/.test(v)) { if (name === 'ie' || name === 'ie_mob') cannot(`\`env.targets\`: ${who} ${of} needs ES5, which is not supported`); cannot(`\`env.targets\`: ${who} ${of} is not known`); }
+    const has = SINCE[name].findIndex((from) => older(v, from));
+    if (has === 0) cannot(`\`env.targets\`: ${who} ${of} needs ES5, which is not supported`);
+    if (has > 0) year = Math.min(year, 2014 + has);
+  }
+  return 'es' + year;
 }
 
 // ---- SWC's options as ternts takes them: a tsconfig's
 function translated(c, file) {
   const jsc = c.jsc || {}, t = jsc.transform || {}, react = t.react || {}, mod = c.module || {}, parser = jsc.parser || {};
   const names = (x) => Object.keys(x || {}).length > 0;
-  if (c.env && names(c.env)) cannot('`env` (browserslist targets and polyfills) is not supported; set `jsc.target`');
+  if (c.env && jsc.target) cannot('`env` and `jsc.target` cannot be used together');
   if (jsc.experimental && (jsc.experimental.plugins || []).length) cannot('SWC plugins (`jsc.experimental.plugins`) are not supported');
   if (jsc.experimental && jsc.experimental.emitIsolatedDts) cannot('`emitIsolatedDts` is not supported');
   if (c.plugin) cannot('`plugin` is not supported');
@@ -72,7 +114,7 @@ function translated(c, file) {
   if (names(t.constModules && t.constModules.globals)) cannot('`transform.constModules` is not supported');
   const g = t.optimizer && t.optimizer.globals;
   if (g && (names(g.vars) || names(g.envs) || names(g.typeofs))) cannot('`transform.optimizer.globals` is not supported');
-  const target = String(jsc.target || 'es2015').toLowerCase();           // (SWC's own default is ES5)
+  const target = String(jsc.target || (c.env ? yearOf(c.env, c.cwd) : 'es2015')).toLowerCase();           // (SWC's own default is ES5)
   if (!TARGETS.includes(target)) cannot(`target ${target} is not supported; the oldest is es2015`);
   const type = mod.type || 'es6';
   if (type !== 'commonjs' && type !== 'es6' && type !== 'nodenext') cannot(`\`module.type\` ${type} is not supported`);
