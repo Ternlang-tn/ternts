@@ -1,0 +1,133 @@
+# Which `var`s might as well be `let`s? Those with one value, given where they're declared, in a function's own statements,
+# and that nothing can look at before. Others start as undefined, and squeeze.tn has to leave them alone. What is found out
+# is only noted (their kind becomes S_LEX); they stay `var`s.
+#
+# Code that comes before is easy. A function that uses it is no problem either, if it can't have been called yet: when no
+# function of these statements has even been mentioned before.
+
+struct Settle:
+    maybe: [bool]                                # by symbol: still possible
+    early: [bool]                                # a function that uses it may be there before it has its value
+    fun: int                                     # the function's scope
+    loud: bool                                   # a function made in it has been mentioned
+
+fn settle(p: P, m: mut Names, root: int):
+    q = Settle([], [], 0, false)
+    any = false
+    for y in m.y:
+        ok = y.kind == S_VAR and y.def >= 0 and y.writes == 0 and y.decls == 1 and not y.keep and p.n[y.def].k == DECL and p.n[y.def].b >= 0
+        any = any or ok
+        q.maybe.push(ok)
+        q.early.push(false)
+    if any:
+        settle_list(p, &m, &q, p.n[root].l)
+
+fn settle_list(p: P, m: mut Names, q: mut Settle, l: int):   # a function's own statements
+    for x in p.ls[l]:                            # (functions are there from the start)
+        k = p.n[x].k
+        if k == FUNC:
+            settle_in(p, &m, &q, x)
+        elif k == EXPORTDECL or k == EXPORTDEF or k == EXPORT:               # another module may call it first
+            if k == EXPORT or p.n[p.n[x].a].k == FUNC:
+                q.loud = true
+    for x in p.ls[l]:
+        n = p.n[x]
+        if n.k == VAR and n.d == V_VAR:
+            for d in p.ls[n.l]:
+                settle_in(p, &m, &q, d)
+                a = p.n[p.n[d].a]
+                if a.k == NAME and a.a >= 0 and q.maybe[a.a] and m.y[a.a].def == d and not (q.early[a.a] and q.loud):
+                    m.y[a.a].kind = S_LEX
+                    q.maybe[a.a] = false
+        elif n.k != FUNC:
+            settle_in(p, &m, &q, x)
+
+fn settle_all(p: P, m: mut Names, q: mut Settle, l: int):
+    if l >= 0:
+        for x in p.ls[l]:
+            settle_in(p, &m, &q, x)
+
+fn settle_in(p: P, m: mut Names, q: mut Settle, x: int):
+    if x < 0:
+        return
+    n = p.n[x]
+    match n.k:
+        NAME:
+            if n.a >= 0:
+                y = m.y[n.a]
+                f = m.s[y.scope].fun
+                if q.maybe[n.a]:
+                    if f == q.fun:
+                        q.maybe[n.a] = false
+                    else:
+                        q.early[n.a] = true
+                if f == q.fun and not q.loud:
+                    if y.def < 0:
+                        q.loud = y.kind == S_FUNC or y.kind == S_CLASS or y.writes > 0 or y.decls > 1
+                    else:
+                        k = p.n[y.def].k
+                        q.loud = k == FUNC or k == CLASS or y.writes > 0 or (k == DECL and p.n[y.def].b >= 0 and p.n[p.n[y.def].b].k == FUNC)
+        ARRAY | OBJECT | TPL | SEQ | VAR | BLOCK:
+            settle_all(p, &m, &q, n.l)
+        MEMBER | UNARY | SPREAD | YIELD | AWAIT | PAREN | EXPR | RETURN | THROW | UPDATE | LABEL | EXPORTDEF | EXPORTDECL:
+            settle_in(p, &m, &q, n.a)
+        DECL:
+            if p.n[n.a].k != NAME:
+                settle_in(p, &m, &q, n.a)
+            if n.b >= 0 and p.n[n.b].k == FUNC and p.n[n.a].k == NAME:         # (not mentioned: only named)
+                loud = q.loud
+                settle_in(p, &m, &q, n.b)
+                q.loud = loud
+            else:
+                settle_in(p, &m, &q, n.b)
+        BINARY | INDEX | TAGGED | ASSIGN:
+            settle_in(p, &m, &q, n.a)
+            settle_in(p, &m, &q, n.b)
+        CALL | NEW | SWITCH | CASE:
+            settle_in(p, &m, &q, n.a)
+            settle_all(p, &m, &q, n.l)
+        IF | COND:
+            settle_in(p, &m, &q, n.a)
+            settle_in(p, &m, &q, n.b)
+            settle_in(p, &m, &q, n.c)
+        PROP | METHOD | FIELD:
+            if n.d & P_COMPUTED != 0:
+                settle_in(p, &m, &q, n.a)
+            settle_in(p, &m, &q, n.b)
+        FUNC:
+            fun = q.fun
+            q.fun = n.b
+            q.loud = false
+            for y in p.ls[n.l]:
+                if p.n[y].k != NAME:             # (values of parameters: they can't see the body's names)
+                    q.loud = true
+                    settle_in(p, &m, &q, y)
+            if n.d & F_EXPR != 0:
+                settle_in(p, &m, &q, n.c)
+            else:
+                settle_list(p, &m, &q, p.n[n.c].l)
+            q.fun = fun
+            q.loud = true
+        CLASS:
+            settle_in(p, &m, &q, n.b)
+            settle_all(p, &m, &q, n.l)
+            q.loud = true
+        STATIC:
+            q.loud = true
+            settle_in(p, &m, &q, n.c)
+        FOR | FORIN | FOROF:
+            settle_in(p, &m, &q, n.a)
+            settle_in(p, &m, &q, n.b)
+            if n.k == FOR:
+                settle_in(p, &m, &q, n.c)
+            settle_in(p, &m, &q, n.d)
+        WHILE | DO | WITH:
+            settle_in(p, &m, &q, n.a)
+            settle_in(p, &m, &q, n.d)
+        TRY:
+            settle_in(p, &m, &q, n.a)
+            settle_in(p, &m, &q, n.b)
+            settle_in(p, &m, &q, n.c)
+            settle_in(p, &m, &q, n.d)
+        _:
+            pass
