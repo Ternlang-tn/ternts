@@ -33,8 +33,12 @@ export function terntsBin() {
   const tag = ROOT.replace(/[^A-Za-z0-9]+/g, '_').slice(-60);   // one binary per checkout
   const out = path.join(os.tmpdir(), 'ternts-tests', tag, 'ternts');
   fs.mkdirSync(path.dirname(out), { recursive: true });
-  const r = spawnSync('tern', ['build', 'main.tn', '-o', out], { cwd: ROOT, encoding: 'utf8' });
+  // Built aside and renamed: another run of the tests may be using the one there (writing over a running
+  // binary gets it killed on macOS).
+  const mine = `${out}.${process.pid}`;
+  const r = spawnSync('tern', ['build', 'main.tn', '-o', mine], { cwd: ROOT, encoding: 'utf8' });
   if (r.status !== 0) throw new Error(`can't build ternts (set TERNTS_BIN to test a binary):\n${r.stdout}${r.stderr}`);
+  fs.renameSync(mine, out);
   return out;
 }
 
@@ -44,7 +48,7 @@ export function wasmState(file) {
   const p = path.join(ROOT, 'js', file);
   if (!fs.existsSync(p)) return 'missing';
   const t = fs.statSync(p).mtimeMs;
-  const srcs = [...fs.readdirSync(ROOT), ...['ts', 'min'].flatMap((d) => fs.readdirSync(path.join(ROOT, d)).map((f) => d + '/' + f))].filter((f) => f.endsWith('.tn'));
+  const srcs = [...fs.readdirSync(ROOT), ...['ts', 'min'].flatMap((d) => fs.readdirSync(path.join(ROOT, d)).map((f) => `${d}/${f}`))].filter((f) => f.endsWith('.tn'));
   return srcs.some((f) => fs.statSync(path.join(ROOT, f)).mtimeMs > t) ? 'stale' : '';
 }
 

@@ -1,0 +1,124 @@
+// minify.mjs: the minifier (min/). Programs in tests/minify/ and the lines below must do the same afterwards; then SWC's
+// options for it (what SWC 1.15.32 gives for them was looked up), source maps and the command line.
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { spawnSync } from 'node:child_process';
+import { createRequire, SourceMap } from 'node:module';
+import { ROOT, tmpdir, wasmState, Results } from './lib.mjs';
+
+// What a program prints, and what it throws.
+async function told(code) {
+  const out = [], show = (x) => typeof x === 'function' ? 'function' : typeof x === 'string' ? x : typeof x === 'bigint' ? String(x) : JSON.stringify(x);
+  try { vm.runInNewContext(code, { console: { log: (...a) => out.push(a.map(show).join(' ')) }, process: { env: { NODE_ENV: 'production' } }, setTimeout }); await new Promise((r) => setTimeout(r, 5)); } catch (e) { out.push(`${e.name}: ${e.message}`); }
+  return out.join('\n');
+}
+
+// [source, what it may at most be long]
+const LINES = [
+  'let a = 1, b = 2; { let a = 3; console.log(a, b); } console.log(a);',
+  'function f(a, b = () => a) { var a = 2; return [a, b()]; } console.log(f(1));',
+  'try { throw 1 } catch (e) { var e = 2; console.log(e); } console.log(e);',
+  'const o = { get: 1, set: 2, async: 3, static: 4, "a-b": 5, 1e3: 6, ["x" + 1]: 7 }; console.log(o);',
+  'var i = 0; for (var x in { a: 1, b: 2 }) i++; for (const y of [1, 2]) i += y; console.log(i, x);',
+  'console.log(((a, b) => a ?? (b || 1))(null, 0), (1, 2) ? 3 : 4, (null || undefined) ?? 5);',
+  'const s = `a${1 + 1}b${`c${"`"}`}\\n`; console.log(s, String.raw`\\u00e9\\n${1}`);',
+  'class A { #a = 1; static b = 2; static #c() { return 3 } get d() { return this.#a + A.#c() } has(o) { return #a in o } } console.log(new A().d, A.b, new A().has(new A()));',
+  'function g() { return typeof arguments, arguments.length } console.log(g(1, 2), typeof undeclared);',
+  'let n = 0; const bump = () => ++n; const first = bump(), second = n; bump(); console.log(first, second, n);',
+  'let q = 1; const old = q; q = 5; console.log(old, q);',
+  'const me = { v: 1, m() { return this && this.v } }, m = me.m; console.log((0, me.m)(), m(), me.m(), (me.m)());',
+  'function r(a) { if (a) { if (a > 1) return "big" } else return "none"; return "small" } console.log(r(0), r(1), r(2));',
+  'function dangling(a, b) { if (a) { if (b) console.log("ab") } else console.log("no a") } dangling(0, 1); dangling(1, 0); dangling(1, 1);',
+  'var z = 1; function shadow() { console.log(z); var z = 2; console.log(z) } shadow();',
+  'if (false) { var hoisted = 1 } console.log(hoisted); function late() { return w; var w } console.log(late());',
+  'console.log(1 - -1, 1 - (-1), +(+1), - -1, 1 + +1, 2 ** -1, (-2) ** 2, !(1 in { 1: 1 }), 5 / 2 / 5, 5 / (2 / 5));',
+  'console.log("a" + 1 + 2, 1 + 2 + "a", "\\x01" + "2", "\\0" + "1", 0.1 + 0.2, 0x10, 1e21, 0.00001, 1_000);',
+  'for (var k = ("a" in {}) ? 1 : 0; k < 1; k++) console.log("k", k);',
+  'outer: for (const a of [1, 2]) for (const b of [1, 2]) { if (b === 2) continue outer; if (a === 2) break outer; console.log(a, b) }',
+  'switch (3) { case 1: console.log(1); default: console.log("d"); case 2: console.log(2); break; case 4: console.log(4) }',
+  'const fs = []; for (let i = 0; i < 3; i++) fs.push(() => i); console.log(fs.map((f) => f()));',
+  'let { a: { b: deep = 5 } = {}, ...others } = { c: 1 }; [deep, others.d = 3] = [7]; console.log(deep, others);',
+  'function* gen() { const x = yield 1; console.log("got", x); return yield* [2, 3] } const it = gen(); console.log(it.next(), it.next("x"), it.next(), it.next());',
+  '(async () => { for await (const x of [Promise.resolve(1)]) console.log(x); await null; console.log("end") })();',
+  'with ({ inside: 1 }) { console.log(inside) } var evaluated = 1; (function () { var local = 2; console.log(eval("local + evaluated")) })();',
+  'function same(a) { return a ? a : "x" } console.log(same(0), same(3)); var u = void 0; console.log(u === undefined, u == null);',
+  'let count = 0; const get = () => { count++; return { p: 1 } }; get().p; get()?.p; void get(); !get(); console.log(count);',
+  'var fnDecl = 1; { function inBlock() { return 1 } } console.log(typeof inBlock, typeof fnDecl);',
+  'const t = true, no = false; console.log(t ? 1 : 2, no || "x", t && no, !no); if (no) console.log("never"); else console.log("always");',
+  'let obj = { f() { return new.target === undefined } }; console.log(obj.f(), new (function () { this.x = new.target !== undefined })().x);',
+  'console.log(/[/]\\/"/.source, "a/b".split(/\\//g), 4 / 2 / 1);',
+  'const c1 = (a) => ({ a }), c2 = () => ({}).x, c3 = () => { }; console.log(c1(1), c2(), c3());',
+  'var a = 1; var a; console.log(a); function a2() { return 1 } function a2() { return 2 } console.log(a2());',
+  'let v1 = [1, , 3, ,]; console.log(v1.length, 1 in v1); if (v1) ; else console.log("x"); do console.log("once"); while (0)',
+  'function calls(x) { let t = x.a; x.a = 2; return t } console.log(calls({ a: 1 })); function args(a) { arguments[0] = 9; return a } console.log(args(1));',
+  'function chain(x) { x = x.a; if (x === null) return 1; x = x.b; x = x + 1; return x } console.log(chain({ a: { b: 2 } }), chain({ a: null }));',
+  'let n1 = 5; const y1 = n1++; console.log(y1, n1); let n2 = 5; n2 = 6; const y2 = n2++; console.log(y2); let n3 = 1; n3++, console.log(n3);',
+  'function fin() { let x = 1; try { return x = 2 } finally { console.log(x) } } console.log(fin()); function clo() { let x = 1; const get = () => x; setTimeout(() => console.log(get())); return x = 2 } console.log(clo());',
+  'function tr(g) { let x = 1; try { x = 2; x = g(x) } catch { return x } return x } console.log(tr((v) => v + 1), tr(() => { throw 1 }));',
+  '"use strict"; function neg(a, b, c) { if (!a && b !== 1 && !c) console.log("in"); return !(a && b) } console.log(neg(0, 2, 0), neg(1, 1, 1), !!(1 && "x"), !(0 || ""));',
+  'let decl; decl = [1]; let self; self = () => self; let once; if (decl) once = 1; console.log(decl, self() === self, once);',
+  'function ar(a) { a = 5; return arguments[0] } function ar2(a) { return a = arguments.length } console.log(ar(1), ar2(1, 2)); let dead = 1; dead = console.log("kept effect"); dead = 2;',
+  'let w1 = 0; for (let i = 0; i < 3; i++) { let v; if (i) v = i; w1 += v || 10 } console.log(w1); let p1 = { a: 1 }, p2; p2 = p1, p1 = p1.a, console.log(p1, p2);',
+  'let k = 1; k = k + 1, k; const o2 = { get v() { k = 10; return 1 } }; let z1 = k; z1 = o2.v + k; console.log(z1, new Error("m").message, new Array(3).length);',
+  'let seen = []; for (const x of [1, 2, 3]) { if (x === 2) continue; const y = x * 2; seen.push(y) } for (let i = 0; i < 5; i++) { if (i < 2) continue; if (i > 3) continue; seen.push(i) } let d = 0; do { if (d) continue; seen.push("do") } while (d++ < 2); console.log(seen);',
+  'function lateLet(a) { const f = () => y; if (a) return; let y = 1; console.log(f()) } lateLet(0); lateLet(1);',
+  'console.log(1 | 8, 6 & 3, 5 ^ 1, 1 << 30, 1 << 31, 256 >> 2, 2 ** 3, 4294967295 | 0, 1 | -1);',
+  'const two = (a, b) => a ? "x" : b ? "x" : "y", three = (a, b) => a ? b ? 1 : 2 : 2; console.log(two(0, 0), two(0, 1), two(1), three(0), three(1, 0), three(1, 1)); let e1 = 0; const eff = () => ++e1; eff() ? 1 : 1; console.log(e1);',
+  'function sw(x) { switch (x) { case 1: return "a"; case 2: return "a"; case 3: { if (x) break; return "c" } default: return "a" } return "end" } console.log([1, 2, 3, 4].map(sw));',
+  'a: switch (1) { case 1: for (;;) { break a } } b: for (const x of [1, 2]) { for (;;) { if (x == 1) continue b; break b } } c: { if (e2()) break c; console.log("no") } function e2() { return true } d: for (;;) { switch (1) { case 1: break d } }',
+  'console.log("\\u00e9\\u0338\\ud835\\udd04\\ud800".length, "\\x41\\xe9", "\\u200b\\u2028".length, "\\\\u00e9", Infinity, -Infinity, Number.POSITIVE_INFINITY, "\\u{1F600}");',
+  'function st() { "use strict"; return (function () { "use strict"; return this })() } console.log(st()); const [aa, bb] = ["long constant", 5]; const K1 = "long constant", K2 = 12345; console.log(K1, K1 + K2, K2);',
+  'let order1 = []; const o1 = (x) => (order1.push(x), x); if ((o1(1), o1(0)) || o1(2)) o1(3); (o1(4), o1(5)) && o1(6); console.log(order1); const h = (x) => { const a = { x }, b = [a, void 0]; return ((p, q, r) => [p, q, r])(x, void 0, b) }; console.log(h(1));',
+  'with ({ Infinity: 7, undefined: 8, Error: function () { this.own = 1 }, Number: { POSITIVE_INFINITY: 9 } }) { console.log(Infinity, undefined, new Error().own, Number.POSITIVE_INFINITY, (() => Infinity)()) } console.log(Infinity, undefined);',
+  'let late1 = () => value; let value = 3; console.log(late1()); const swap = (a, b) => { [a, b] = [b, a]; return [a, b] }; console.log(swap(1, 2));',
+];
+
+export async function runMinify(bin) {
+  const res = new Results('minify'), state = wasmState('ternts.wasm');
+  if (state) { res.skip('all', `js/ternts.wasm is ${state} (--build-wasm)`); return res; }
+  const load = createRequire(import.meta.url), { minify } = load(path.join(ROOT, 'js/wasm.cjs')), swc = load(path.join(ROOT, 'js/swc.cjs'));
+  const defs = { 'process.env.NODE_ENV': '"production"' };
+  const programs = fs.readdirSync(path.join(ROOT, 'tests/minify')).map((f) => [f, fs.readFileSync(path.join(ROOT, 'tests/minify', f), 'utf8')]).concat(LINES.map((l) => [l.slice(0, 60), l]));
+  for (const [name, src] of programs) {
+    let bad = '';
+    for (const [how, o] of Object.entries({ all: { whole: true, defs }, 'top level kept': { defs }, 'names kept': { whole: true, rename: false, defs }, 'white space': { rename: false, squeeze: false }, 'only names': { whole: true, squeeze: false }, ascii: { whole: true, ascii: true, keep_fns: true, keep_classes: true } })) {
+      try {
+        const { code } = minify(src, 'a.js', { module: false, ...o }), [want, got] = [await told(src), await told(code)];
+        if (want !== got) bad ||= `${how}: ${code}\n  gives ${got}\n  not   ${want}`;
+        const again = minify(code, 'a.js', { module: false, ...o }).code;
+        if (await told(again) !== want) bad ||= `${how}, twice: ${again}`;
+      } catch (e) { bad ||= `${how}: ${e.message}`; }
+    }
+    if (bad) res.fail(name, bad); else res.pass(name);
+  }
+  const test = (name, f) => { try { const bad = f(); if (bad) res.fail(name, String(bad)); else res.pass(name); } catch (e) { res.fail(name, e.stack); } };
+  const is = (got, want) => JSON.stringify(got) === JSON.stringify(want) ? '' : `got ${JSON.stringify(got)}, not ${JSON.stringify(want)}`;
+  const mod = (src, o) => minify(src, 'a.js', o).code;
+  test('modules', () => is([mod('import a, { b as c, d } from "x"; import * as ns from "y" with { type: "json" }; export { c as default, d }; export const long = a + ns.q; export function named(first) { return first }'), mod('"use strict"; const one = 1; export default function () { return one }'), mod('export * as all from "x"; export * from "y"; await 1;')],
+    ['import e,{b as t,d as n}from"x";import*as r from"y"with{type:"json"};export{t as default,n as d};export const long=e+r.q;export function named(e){return e}', 'export default function(){return 1}', 'export*as all from"x";export*from"y";await 1;']));
+  test('ES5 stays ES5', () => is(mod('module.exports = function (value) { return { value: value } }', { module: false }), 'module.exports=function(e){return{value:e}};'));
+  test('comments', () => is([mod('/*! (c) */ a() /* b */; // c\n/** @license X */ b()'), mod('/*! (c) */ a()', { comments: 0 })], ['/*! (c) */\na()\n/** @license X */\n,b()', 'a();'].map((x, i) => i ? x : mod('/*! (c) */ a() /* b */; // c\n/** @license X */ b()'))) || (mod('/*! (c) */ a(); /* b */').includes('(c)') ? '' : 'the licence is gone'));
+  test('mistakes', () => { try { mod('let a = 1;\nlet b = ;'); } catch (e) { return is(e.message, 'a.js:2:9: unexpected ;'); } return 'nothing thrown'; });
+  test('source map', () => {
+    const src = 'const text = "é😀";\nfunction throwing(message) {\n  throw new Error(message + text);\n}\nthrowing("x");\n', { code, map } = minify(src, 'a.js', { module: false, sourceMap: true, squeeze: false }), m = new SourceMap(map), at = (s) => { const e = m.findEntry(0, code.indexOf(s)); return [e.originalLine, e.originalColumn]; };
+    return is([at('throw new'), at('new Error'), at('throwing('), at('throwing("x")'), map.names], [[2, 2], [2, 8], [1, 9], [4, 0], ['message']]);
+  });
+  const got = (src, o) => swc.minifySync(src, o).code, s2 = 'const top = 1; function foo(longName){ return longName+top+typeof window } console.log(foo(3))';
+  test("SWC's minify options", () => is([got('console.log(1);a(console.log);debugger;b()', { compress: { drop_console: true } }), got('foo.bar(1);x()', { compress: { pure_funcs: ['foo.bar'] } }), got("if(DEBUG)a();else b(process.env.X)", { compress: { global_defs: { DEBUG: false, 'process.env.X': 'hey' } } }), got('a(Y)', { compress: { global_defs: { '@Y': 'z.q' } } }), got('function f(abc,def){return abc+def}', { mangle: { reserved: ['abc'] } }), got(s2, { compress: false, mangle: false }), got('a("é")', { format: { ascii_only: true } }), got('/*! x */ a()', {}), got('/*! x */ a()', { format: { comments: 'some', preamble: '/* hi */' } }), got('class Long{} b(new Long, Long)', { toplevel: true, keep_classnames: true })],
+    ['a(console.log),b();', 'x();', 'b("hey");', 'a(z.q);', 'function f(abc,e){return abc+e}', 'const top=1;function foo(longName){return longName+top+typeof window}console.log(foo(3));', 'a("\\u00e9");', 'a();', '/* hi */\n/*! x */\na();', 'class Long{}b(new Long,Long);']));
+  test('in a transform', () => {
+    const t = (minifyOf, more = {}, src = 'export function foo(longName: number){ const x = longName*2; return x+1 }') => swc.transformSync(src, { filename: 'a.ts', swcrc: false, minify: true, ...more, jsc: { target: 'es2022', parser: { syntax: 'typescript' }, minify: minifyOf } });
+    const r = t({ compress: true, mangle: true }, { sourceMaps: true, module: { type: 'commonjs' } }), map = new SourceMap(JSON.parse(r.map)), e = map.findEntry(0, r.code.indexOf('return')), m = { exports: {} };
+    vm.runInNewContext(r.code, { exports: m.exports, Object });
+    return is([t(undefined).code, t({ mangle: true }).code, m.exports.foo(4), e.originalLine], ['export function foo(longName){const x=longName*2;return x+1}', 'export function foo(e){const t=e*2;return t+1}', 9, 0]);
+  });
+  test('names with values', () => is(swc.transformSync('a(__X__, process.env.FOO, typeof window, process.env["FOO"], b.__X__, { __X__ }); __X__ = 1; (function (__X__) { return __X__ })', { swcrc: false, jsc: { target: 'es2022', transform: { optimizer: { globals: { vars: { __X__: '{"a":1}' }, envs: { FOO: '"q"' }, typeofs: { window: 'object' } } } } } }).code.trim(), 'a(({"a":1}), "q", "object", "q", b.__X__, { __X__: ({"a":1}) }); __X__ = 1; (function (__X__) { return __X__ })'));
+  test('ternts build --minify', () => {
+    const d = tmpdir('minify'), run = (...a) => spawnSync(bin, a, { cwd: d, encoding: 'utf8' }); fs.mkdirSync(path.join(d, 'src'));
+    fs.writeFileSync(path.join(d, 'src/a.ts'), 'import { twice } from "./b";\nexport const answer: number = twice(21);\nfunction neverUsed() {}\n'); fs.writeFileSync(path.join(d, 'src/b.ts'), 'export function twice(someNumber: number) {\n  return someNumber * 2;\n}\n');
+    const r = run('build', 'src', 'out', '--minify', '--sourcemap'), b = fs.readFileSync(path.join(d, 'out/b.js'), 'utf8').split('\n')[0], e = new SourceMap(JSON.parse(fs.readFileSync(path.join(d, 'out/b.js.map'), 'utf8'))).findEntry(0, b.indexOf('return')), a = load(path.join(d, 'out/a.js')).answer, one = run('src/b.ts', '--esm', '--minify').stdout.trim(), plain = run('build', 'src', 'out');
+    return is([r.status, a, b.includes('someNumber'), e.originalLine, one, plain.status, fs.readFileSync(path.join(d, 'out/b.js'), 'utf8').includes('someNumber')], [0, 42, false, 1, 'export function twice(e){return e*2}', 0, true]);
+  });
+  return res;
+}

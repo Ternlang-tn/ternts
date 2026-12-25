@@ -318,6 +318,35 @@ const REACT_HOOKS = " useState useReducer useEffect useLayoutEffect useMemo useC
 fn is_hook_name(s: str) bool:
     return len(s) > 3 and s.starts_with("use") and s.byte(3) >= 65 and s.byte(3) <= 90
 
+# The hooks called by some tokens; gives the first one's place, -1: none.
+fn hooks_in(src: str, t: Toks, from_: int, end: int, c: mut Comp) int:
+    first = -1
+    for k in from_..min(end, len(t.kind)):
+        if t.kind[k] != T_NAME or not is_hook_name(src[t.a[k]..t.b[k]]):
+            continue
+        hook = src[t.a[k]..t.b[k]]
+        if hook == c.name:                       # (React's runtime would go round for ever)
+            continue
+        call = -1
+        if t_op(t, k + 1, 40):
+            call = k + 1
+        elif t_op(t, k + 1, 41) and t_op(t, k + 2, 40):      # (0, react_1.useState)(...)
+            call = k + 2
+        if call < 0:
+            continue
+        if first < 0:
+            first = k
+        c.key += hook
+        if (hook == "useState" or hook == "useReducer") and t.mate[call] > call:
+            c.key += "(" + src[t.b[call]..t.a[t.mate[call]]] + ")"
+        c.key += "\n"
+        if REACT_HOOKS.find(" " + hook + " ") < 0:
+            s = k
+            while s >= 2 and t_op(t, s - 1, 46) and t.kind[s - 2] == T_NAME:
+                s -= 2
+            c.hooks.push(src[t.a[s]..t.b[k]])
+    return first
+
 # Top-level `function Name` and `const Name = ...` whose name is a component's or a hook's.
 fn find_comps(src: str, t: Toks, out: mut [Comp]):
     n = len(t.kind)
@@ -339,26 +368,7 @@ fn find_comps(src: str, t: Toks, out: mut [Comp]):
         else:
             continue
         c = Comp(name, "", [])
-        for k in i + 2..min(end, n):
-            if t.kind[k] != T_NAME or not is_hook_name(src[t.a[k]..t.b[k]]):
-                continue
-            hook = src[t.a[k]..t.b[k]]
-            call = -1
-            if t_op(t, k + 1, 40):
-                call = k + 1
-            elif t_op(t, k + 1, 41) and t_op(t, k + 2, 40):      # (0, react_1.useState)(...)
-                call = k + 2
-            if call < 0:
-                continue
-            c.key += hook
-            if (hook == "useState" or hook == "useReducer") and t.mate[call] > call:
-                c.key += "(" + src[t.b[call]..t.a[t.mate[call]]] + ")"
-            c.key += "\n"
-            if REACT_HOOKS.find(" " + hook + " ") < 0:
-                s = k
-                while s >= 2 and t_op(t, s - 1, 46) and t.kind[s - 2] == T_NAME:
-                    s -= 2
-                c.hooks.push(src[t.a[s]..t.b[k]])
+        _ = hooks_in(src, t, i + 2, end, &c)
         out.push(c)
 
 # Where the block around a token ends.

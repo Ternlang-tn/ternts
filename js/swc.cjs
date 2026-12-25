@@ -100,6 +100,17 @@ function foundYear(env, cwd) {
   return 'es' + year;
 }
 
+// ---- names with values: `optimizer.globals`
+function globals(g) {
+  if (!g) return undefined;
+  const defs = {}, text = (v) => typeof v === 'string' ? v : JSON.stringify(v);
+  for (const [k, v] of Object.entries(g.vars || {})) defs[k] = text(v).trim().startsWith('{') ? `(${text(v)})` : text(v);
+  if (Array.isArray(g.envs)) { for (const k of g.envs) if (process.env[k] !== undefined) defs['process.env.' + k] = JSON.stringify(process.env[k]); }
+  else for (const [k, v] of Object.entries(g.envs || {})) defs['process.env.' + k] = text(v);
+  const kinds = g.typeofs || {};
+  return Object.keys(defs).length + Object.keys(kinds).length ? { defs, kinds } : undefined;
+}
+
 // ---- SWC's options as ternts takes them: a tsconfig's
 function translated(c, file) {
   const jsc = c.jsc || {}, t = jsc.transform || {}, react = t.react || {}, mod = c.module || {}, parser = jsc.parser || {};
@@ -108,10 +119,8 @@ function translated(c, file) {
   if (jsc.experimental && (jsc.experimental.plugins || []).length) cannot('SWC plugins (`jsc.experimental.plugins`) are not supported');
   if (jsc.experimental && jsc.experimental.emitIsolatedDts) cannot('`emitIsolatedDts` is not supported');
   if (c.plugin) cannot('`plugin` is not supported');
-  if (react.refresh) cannot('`transform.react.refresh` is not supported; `ternts serve` has Fast Refresh of its own');
+  const refresh = react.refresh && react.development ? { reg: react.refresh.refreshReg, sig: react.refresh.refreshSig } : undefined;   // (as SWC: in development only)
   if (names(t.constModules && t.constModules.globals)) cannot('`transform.constModules` is not supported');
-  const g = t.optimizer && t.optimizer.globals;
-  if (g && (names(g.vars) || names(g.envs) || names(g.typeofs))) cannot('`transform.optimizer.globals` is not supported');
   const target = String(jsc.target || (c.env ? yearOf(c.env, c.cwd) : 'es2015')).toLowerCase();           // (SWC's own default is ES5)
   if (!TARGETS.includes(target)) cannot(`target ${target} is not supported; the oldest is es2015`);
   const type = mod.type || 'es6';
@@ -131,7 +140,7 @@ function translated(c, file) {
     jsxFactory: react.pragma || 'React.createElement', jsxFragmentFactory: react.pragmaFrag || 'React.Fragment',
   };
   const types = parser.syntax === 'typescript', jsx = (types ? parser.tsx : parser.jsx) || /\.[jt]sx$/.test(file);
-  return { compilerOptions, esm: type !== 'commonjs', importMetaCjs: type === 'commonjs' && !mod.preserveImportMeta, jestHoist: !!(t.hidden && t.hidden.jest), ext: types ? (jsx ? '.tsx' : '.ts') : jsx ? '.jsx' : '.js', sourceMaps: c.sourceMaps };
+  return { compilerOptions, esm: type !== 'commonjs', importMetaCjs: type === 'commonjs' && !mod.preserveImportMeta, jestHoist: !!(t.hidden && t.hidden.jest), ext: types ? (jsx ? '.tsx' : '.ts') : jsx ? '.jsx' : '.js', sourceMaps: c.sourceMaps, refresh, defs: globals(t.optimizer && t.optimizer.globals) };
 }
 
 // ---- minifying: SWC's options as min/min.tn's Ask
@@ -210,6 +219,7 @@ function askedOf(c, src) {
   if (m && m.extractComments) cannot('`jsc.minify.extractComments` is not supported; `minify()` has it');
   const script = c.isModule !== undefined && c.isModule !== true;
   const ask = m ? asked(m, src, false) : { rename: false, squeeze: false, comments: 1 };
+  if (c.jsc && c.jsc.keepClassNames) ask.keep_classes = true;
   return script ? { ...ask, guess: true } : { ...ask, whole: true, keep_top: false, top_names: 1 };
 }
 
@@ -288,7 +298,7 @@ function transformSync(src, options = {}) {
   if (c === null) throw new Error(`cannot process file because it's ignored by .swcrc: ${file}`);
   const o = translated(c, file), name = path.basename(file), as = name.replace(/\.[cm]?[jt]sx?$/, '') + o.ext;     // (what the parser is told, not the file's name)
   let r;
-  try { r = transpiler({ compilerOptions: o.compilerOptions, jestHoist: o.jestHoist, importMetaCjs: o.importMetaCjs, minify: askedOf(c, src) }).transform(src, as, { esm: o.esm, sourceMap: !!o.sourceMaps, rename: renames(src, file, c) }); }
+  try { r = transpiler({ compilerOptions: o.compilerOptions, jestHoist: o.jestHoist, importMetaCjs: o.importMetaCjs, defs: o.defs, refresh: o.refresh, minify: askedOf(c, src) }).transform(src, as, { esm: o.esm, sourceMap: !!o.sourceMaps, rename: renames(src, file, c) }); }
   catch (e) { throw e instanceof SyntaxError && e.message.startsWith(as + ':') ? Object.assign(new SyntaxError((options.filename || name) + e.message.slice(as.length)), { code: 'GenericFailure' }) : e; }
   if (!o.sourceMaps) return { code: r.code };
   const map = { ...r.map, sources: [c.sourceFileName || (options.filename ? options.filename : '<anon>')] };

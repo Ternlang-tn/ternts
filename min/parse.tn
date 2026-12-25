@@ -39,7 +39,7 @@ const COND = 26                      # a, b, c
 const CALL = 27                      # a, l, d: C_
 const NEW = 28                       # a, l, d: C_
 const MEMBER = 29                    # a, t: the name (#name too), d: C_CHAIN
-const INDEX = 30                     # a, b, d: C_CHAIN
+const INDEX = 30                     # a, b, c: where it ends, d: C_CHAIN
 const SEQ = 31                       # l
 const SPREAD = 32                    # a
 const YIELD = 33                     # a or -1, d: 1 for yield*
@@ -656,7 +656,8 @@ fn reach(p: mut P, calls: bool) int:             # a primary and what is reached
             next(&p)
             y = expr_in(&p)
             want(&p, X_RS)
-            x = node(&p, INDEX, 0, x, y, 0, 0, -1, at)
+            to_ = p.end
+            x = node(&p, INDEX, 0, x, y, to_, 0, -1, at)
         elif p.v == X_LP and calls:
             next(&p)
             l = args(&p)
@@ -671,7 +672,8 @@ fn reach(p: mut P, calls: bool) int:             # a primary and what is reached
             elif got(&p, X_LS):
                 y = expr_in(&p)
                 want(&p, X_RS)
-                x = node(&p, INDEX, 0, x, y, 0, C_CHAIN, -1, at)
+                to_ = p.end
+                x = node(&p, INDEX, 0, x, y, to_, C_CHAIN, -1, at)
             else:
                 x = dotted(&p, x, C_CHAIN, at)
         else:
@@ -866,7 +868,8 @@ fn new_(p: mut P) int:
                 next(&p)
                 y = expr_in(&p)
                 want(&p, X_RS)
-                x = node(&p, INDEX, 0, x, y, 0, 0, -1, at)
+                to_ = p.end
+                x = node(&p, INDEX, 0, x, y, to_, 0, -1, at)
     l = -1
     if got(&p, X_LP):
         l = args(&p)
@@ -1437,10 +1440,10 @@ fn source(p: mut P, d: mut int) int:             # 'x' with { ... }: the text, a
         return -1
     x = str_node(&p)
     if p.k == T_NAME and (p.v == W_WITH or p.names[p.v] == "assert") and not (p.nl and p.v != W_WITH):
-        a = p.a
+        word_ = p.v
         next(&p)
-        _ = object(&p)
-        d = atom(&p, p.src[a..p.end])
+        d = object(&p)
+        p.n[d].t = word_
     return x
 
 fn module_name(p: mut P) int:                    # a name, or a string for one

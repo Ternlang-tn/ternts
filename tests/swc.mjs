@@ -56,6 +56,17 @@ export async function runSwc() {
     const has = [dir, path.dirname(FILE)].some((d) => { try { return !!createRequire(FILE).resolve('browserslist', { paths: [d] }); } catch { return false; } });
     fs.writeFileSync(path.join(dir, '.browserslistrc'), 'chrome 60'); return is(got, [4, 3, 1, 1, 4, 4, 1, 4]) || (has ? is([kept('last 2 chrome versions'), kept(undefined, { debug: false })], [4, 1]) : refuses('npm install -D browserslist', () => kept('last 2 chrome versions')) || refuses('npm install -D browserslist', () => kept(undefined, { debug: false })));
   });
+  await test('React refresh', () => {
+    // The runtime as far as it matters: what is registered, with which hooks, and that signatures are there when components run.
+    const make = (src, type, react) => go(src, { parser: { syntax: 'typescript', tsx: true }, transform: { react: { runtime: 'automatic', development: true, refresh: true, ...react } } }, { filename: 'a.tsx', module: { type } }).code;
+    const src = "'use client';\nimport { useState, memo } from 'react';\nexport const Memo = memo(function X() { useState(1); return null });\nfunction useOwn() { return useState(2) }\nconst Inner = () => { useOwn(); return null };\nconst helper = () => 1, API = 5;\nexport default () => { useOwn(); return null }";
+    const code = make(src, 'commonjs'), regs = {}, keys = {}, ran = [];
+    vm.runInNewContext(`(function (exports, require) {${code}\nexports.Memo(); exports.default(); Inner() })`, { $RefreshReg$: (t, id) => { regs[id] = typeof t; }, $RefreshSig$: () => (t, key, force, own) => { if (t) keys[key] = own ? own().map((f) => f.name) : []; else ran.push(1); } })({}, () => ({ useState: () => [], memo: (f) => f }));
+    const es = make(src, 'es6'), lines = (x) => x.split('\n').findIndex((l) => l.includes('Inner ='));
+    return is([regs, keys, ran.length], [{ Memo: 'function', Inner: 'function', '%default%': 'function' }, { 'useState(1)\n': [], 'useState(2)\n': [], 'useOwn\n': ['useOwn'] }, 5])
+      || is([es.includes('as default }'), es.includes('export default'), lines(es) - lines(make(src, 'es6', { refresh: false }))], [true, false, 0])
+      || is([make(src, 'es6', { development: false }).includes('$Refresh'), make('export const a = 1', 'es6').includes('$Refresh'), make(src, 'es6', { refresh: { refreshReg: 'my.reg', refreshSig: 'my.sig' } }).includes('=my.sig();')], [false, false, true]);
+  });
   await test('mistakes', () => refuses('a.ts:2', () => go('let a = 1;\nlet b = ;')));
 
   // minify(): what is on by default and what each option does were compared with @swc/core 1.16.12
@@ -88,7 +99,7 @@ export async function runSwc() {
     const src = 'interface A { b: number }\nexport function f(first: A) {\n  return first.b;\n}', r = go(src, { minify: { compress: true, mangle: true } }, { minify: true, sourceMaps: true, module: { type: 'es6' } }), e = new SourceMap(JSON.parse(r.map)).findEntry(0, r.code.indexOf('e.b'));
     return is([e.originalLine, e.originalColumn, JSON.parse(r.map).sources], [2, 9, ['a.ts']]);
   });
-  for (const [what, jsc, more] of [['es5', { target: 'es5' }], ['plugins', { experimental: { plugins: [['x', {}]] } }], ['env.mode', { target: undefined }, { env: { targets: { chrome: '100' }, mode: 'usage' } }], ['needs ES5', { target: undefined }, { env: { targets: { ie: '11' } } }], ['is not known', { target: undefined }, { env: { targets: { rhino: '1' } } }], ['together', {}, { env: { targets: { node: '18' } } }], ['umd', {}, { module: { type: 'umd' } }], ['refresh', { transform: { react: { refresh: true } } }], ['globals', { transform: { optimizer: { globals: { vars: { A: '1' } } } } }]]) await test('refuses ' + what, () => refuses(what, () => go('1', jsc, more)));
+  for (const [what, jsc, more] of [['es5', { target: 'es5' }], ['plugins', { experimental: { plugins: [['x', {}]] } }], ['env.mode', { target: undefined }, { env: { targets: { chrome: '100' }, mode: 'usage' } }], ['needs ES5', { target: undefined }, { env: { targets: { ie: '11' } } }], ['is not known', { target: undefined }, { env: { targets: { rhino: '1' } } }], ['together', {}, { env: { targets: { node: '18' } } }], ['umd', {}, { module: { type: 'umd' } }]]) await test('refuses ' + what, () => refuses(what, () => go('1', jsc, more)));
   await test('refuses the rest', async () => { const said = []; for (const k of ['parse', 'bundle', 'print']) await swc[k]('a').catch((e) => said.push(e.message.includes('not supported'))); return is(said, [true, true, true]) || refuses('not supported', () => swc.parseSync('a')); });
   return res;
 }

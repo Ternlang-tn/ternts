@@ -32,24 +32,34 @@ The minifier is `min/`: parse.tn (a tree), names.tn (scopes, short names), squee
 Checked: 5,995 package files parse after it; Test262's language tests give the same results but for functions' names and
 reading a `let` before its declaration; react-hook-form's 2,388 tests pass with all 10,625 files of its dependencies
 minified (names kept); a minified TypeScript compiles the same. After gzip it equals SWC (react-dom 52.3 kB to 52.5,
-typescript.js 973 to 974), in less than half the time.
+typescript.js 971 to 974), in less than half the time.
 
 Tools in `harness/min/` (copy `mincheck.tn` to the root and `tern build mincheck.tn -o harness/min/mc`; remove the copy):
 `many.cjs` (does everything still parse), `t262.cjs`, `maps.cjs`, `cmp.cjs` (size and time against SWC, esbuild, terser),
 `inplace.cjs` (minify a project's node_modules, then run its tests). Flags: w whole file, r rename, s rewrite, k keep
 names, d NODE_ENV=production, m map, a ASCII.
 
-Connected: `minify()`, `minify: true` and `jsc.minify` in `js/swc.cjs` (`asked()` turns SWC's options into an `Ask`; each was
-compared with @swc/core 1.16.12), and `ternts build --minify`, `ternts IN OUT --minify` (cli.tn's `shorter()`; a file without
-import or export keeps its top level, class names stay where decorators are on). terser-webpack-plugin's `swcMinify` works with
-it; NestJS's own packages, built with `--minify`, serve the same answers. Not done, and refused with an error: `mangle.props`,
-`mangle.ie8`, name caches, `sourceMap` as an object. After gzip lodash and react-dom's development build are 2-3% larger than
-SWC's, which puts functions used once where they're called.
+It is reached through `js/swc.cjs` (`minify`, `minifySync`, `minify: true`, `jsc.minify`, `optimizer.globals`) and
+`ternts build --minify` (class names are kept where decorators need them). What isn't done (`mangle.props`, name caches)
+throws an error that says so. The `minify` suite runs each case before and after minifying: add one for every new rule.
+
+Other options were compared with @swc/core 1.16.12 one by one (`asked()`, tests/swc.mjs); an unknown one is an error, as in SWC.
+terser-webpack-plugin's `swcMinify` works with it, licence files too. NestJS's own packages, built with `--minify`, serve the
+same answers. `build --minify`: a file without import or export keeps the names of its top level.
+
+A rule that changes what a global means (`Infinity`, `undefined`, `Error`) must not apply inside `with` (`m.withs`).
 
 Next, in this order:
 
-1. `jsc.transform.optimizer.globals` (vars, envs, typeofs) with `replaced()` of min/defs.tn, through `wasm.tn`.
-2. `transform()` drops all comments, SWC keeps them (licences with `minify: true`; webpack's `/* webpackChunkName */`).
-3. A `minify` suite in tests/ that runs what comes out (t1.js and t2.js are a start; the options are in swc.mjs and cli.mjs);
-   the README.
-4. Then React refresh outside `serve`, UMD, `parse`/`print`. SWC's compiled plugins can't run: say so.
+1. Shorter output before gzip (react-dom +0.5% to SWC, typescript.js +1.4%): functions called once written where they
+   are called, `var`s that are assigned once and never change. After gzip we're already level or ahead.
+2. UMD, `parse`/`print`. SWC's compiled plugins can't run: say so.
+3. `ternts serve`: `export default memo(() => ...)` whose hooks change keeps its state (React then complains); through
+   `js/swc.cjs` it's right (`ts/refresh.tn`), serve/graph.tn needs the same for exports without a name.
+4. `transform()` drops all comments; SWC keeps them (licences with `minify: true`; webpack's `/* webpackChunkName */`).
+
+React refresh (`transform.react.refresh`, with `development` as in SWC) is `ts/refresh.tn`. Compared with SWC in real React
+over 22 edits, as ES modules and CommonJS: the same, but unnamed default exports update here and stay old with SWC.
+
+Several suites at once: build first (`tern build main.tn -o /tmp/ternts`), then `TERNTS_BIN=/tmp/ternts node tests/run.mjs X &`
+for each; otherwise every run builds its own.

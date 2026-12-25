@@ -7,6 +7,9 @@ import tsconfig
 
 const NO_OPTIONS = "1:1: the options can't be read"
 
+struct Globals:                                  # what names stand for, and what `typeof` says of them
+    defs, kinds: {str: str}
+
 export fn transpile(src: str, file: str, esm: bool, want_map: bool, options: str) str:
     o = opts_for(options, file)
     o.esm = esm
@@ -15,6 +18,23 @@ export fn transpile(src: str, file: str, esm: bool, want_map: bool, options: str
     if len(names) > 0:
         r.head = ts.renamed_imports(r.head, fn(spec) names.get(spec, ""))
         r.code = ts.renamed_imports(r.code, fn(spec) names.get(spec, ""))
+    if r.err == "" and options.contains("\"$defs\":"):
+        g = Globals({}, {})
+        match json.parse(options):
+            Ok(v):
+                _ = json.decode(json.dump(v.field("$defs")), &g)
+            Err(e):
+                pass
+        q = min.replaced(r.code, esm, g.defs, g.kinds)
+        r.err = q.err
+        r.code = q.code
+    if r.err == "" and options.contains("\"$refresh\":"):
+        match json.parse(options):
+            Ok(v):
+                f = v.field("$refresh")
+                r.code = ts.refreshed(r.code, esm, f.field("reg").str_or("$RefreshReg$"), f.field("sig").str_or("$RefreshSig$"))
+            Err(e):
+                pass
     code = r.head + r.code
     m = ""
     if r.err == "" and options.contains("\"$minify\":"):

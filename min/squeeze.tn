@@ -41,6 +41,108 @@ fn mk_seq(p: mut P, a: int, b: int) int:
     p.n[x].l = l
     return x
 
+# a, b. When a ends in x = y and b starts with x, that is b with x = y in it.
+fn join(p: mut P, m: mut Names, a0: int, b: int) int:
+    a = a0
+    while true:
+        xs = p.ls[p.n[a].l] if p.n[a].k == SEQ else [a]
+        e = xs[len(xs) - 1]
+        n = p.n[e]
+        if (n.k != ASSIGN and n.k != UPDATE) or p.n[n.a].k != NAME or p.n[n.a].a < 0:
+            break
+        if n.k == UPDATE:
+            p.n[e].d = 1                         # (x++, x is ++x)
+        y = p.n[n.a].a
+        to_ = p.n[b]
+        if n.k == ASSIGN and n.t == X_SET and to_.k == ASSIGN and to_.t == X_SET and same_local(p, n.a, to_.a) and m.tries == 0 and not m.y[y].caught and not m.y[y].keep and count(p, to_.b, y) == 1 and not argued(m, y):
+            e = n.b                              # x = a, x = x + 1 is x = a + 1
+            if chained(p, e):
+                break
+        if place(&p, m, b, Put(y, e, false, false)) != 1:
+            break
+        m.more = true
+        _ = xs.pop()
+        if len(xs) == 0:
+            return b
+        a = xs[0]
+        if len(xs) > 1:
+            l = list(&p, xs)
+            a = mk(&p, SEQ, 0, xs[0], 0, 0)
+            p.n[a].l = l
+    return mk_seq(&p, a, b)
+
+# A value on its way out of the function: what it's assigned to there is never read again.
+fn leaving(p: mut P, m: mut Names, x: int) int:
+    n = p.n[x]
+    match n.k:
+        ASSIGN:
+            if p.n[n.a].k != NAME or p.n[n.a].a < 0:
+                return x
+            y = m.y[p.n[n.a].a]
+            r = rank_of_set(n.t)
+            if y.keep or y.caught or y.kind > S_PARAM or y.kind == S_FUNC or y.kind == S_CLASS or (n.t != X_SET and r == 0) or argued(m, p.n[n.a].a) or m.finally_ > 0:
+                return x
+            if y.writes == 0:                    # (a constant: that throws)
+                return x
+            m.more = true
+            if n.t == X_SET:
+                return leaving(&p, &m, n.b)
+            p.n[x].k = BINARY
+            p.n[x].t = r
+        SEQ:
+            xs = p.ls[n.l]
+            y = leaving(&p, &m, xs[len(xs) - 1])
+            p.ls[n.l][len(xs) - 1] = y
+        COND:
+            b = leaving(&p, &m, n.b)
+            c = leaving(&p, &m, n.c)
+            p.n[x].b = b
+            p.n[x].c = c
+        BINARY:
+            if n.t == X_AND or n.t == X_OR or n.t == X_NULLISH:
+                b = leaving(&p, &m, n.b)
+                p.n[x].b = b
+        _:
+            pass
+    return x
+
+fn argued(m: Names, y: int) bool:
+    return m.y[y].kind == S_PARAM and m.s[m.y[y].scope].argued
+
+fn rank_of_set(t: int) int:                      # += is +
+    match t:
+        X_ADDSET:
+            return X_ADD
+        X_SUBSET:
+            return X_SUB
+        X_MULSET:
+            return X_MUL
+        X_DIVSET:
+            return X_DIV
+        X_MODSET:
+            return X_MOD
+        X_SHLSET:
+            return X_SHL
+        X_SHRSET:
+            return X_SHR
+        X_USHRSET:
+            return X_USHR
+        X_ANDSET:
+            return X_BAND
+        X_ORSET:
+            return X_BOR
+        X_XORSET:
+            return X_XOR
+        _:
+            return 0
+
+# Is what is assigned to x ever read? (x: a NAME)
+fn never_read(p: P, m: Names, x: int) bool:
+    if p.n[x].k != NAME or p.n[x].a < 0 or m.ask.keep_unused:
+        return false
+    y = m.y[p.n[x].a]
+    return y.uses == y.writes and not y.keep and (y.kind == S_VAR or (y.kind == S_LEX and y.def >= 0 and p.n[y.def].k == DECL)) and y.scope >= 0
+
 fn is_bool(p: P, x: int) bool:
     n = p.n[x]
     match n.k:
@@ -99,6 +201,9 @@ fn truth(p: P, x: int) int:
         _:
             pass
     return 0 if is_undefined(p, x) else -1
+
+fn same_without_new(s: str) bool:
+    return s == "Error" or s == "TypeError" or s == "RangeError" or s == "SyntaxError" or s == "ReferenceError" or s == "EvalError" or s == "URIError" or s == "Array" or s == "Function"
 
 fn known_global(s: str) bool:
     return s == "undefined" or s == "Object" or s == "Array" or s == "Math" or s == "JSON" or s == "Promise" or s == "Symbol" or s == "Map" or s == "Set" or s == "WeakMap" or s == "WeakSet" or s == "Error" or s == "TypeError" or s == "String" or s == "Number" or s == "Boolean" or s == "Date" or s == "RegExp" or s == "Function" or s == "NaN" or s == "Infinity" or s == "Reflect" or s == "Uint8Array" or s == "arguments"
@@ -183,8 +288,8 @@ fn unused(p: mut P, m: mut Names, x: int) int:
                 if b < 0:
                     return unused(&p, &m, n.a)
                 p.n[x].b = b
-                if n.t != X_NULLISH and p.n[n.a].k == UNARY and p.n[n.a].t == X_NOT:
-                    a = p.n[n.a].a
+                if n.t != X_NULLISH and flip_cost(p, n.a) < 0:
+                    a = flip(&p, n.a)
                     p.n[x].a = a
                     p.n[x].t = X_OR if n.t == X_AND else X_AND
                 return x
@@ -227,17 +332,105 @@ fn unused(p: mut P, m: mut Names, x: int) int:
             pass
     return x
 
+# How many bytes longer a condition gets when it's turned into its opposite, about.
+fn flip_cost(p: P, x: int) int:
+    n = p.n[x]
+    if n.k == UNARY and n.t == X_NOT:
+        return -1
+    if n.k == BINARY:
+        if n.t == X_EQ or n.t == X_NE or n.t == X_EQ3 or n.t == X_NE3:
+            return 0
+        if n.t == X_AND or n.t == X_OR:
+            return flip_cost(p, n.a) + flip_cost(p, n.b)
+        return 3
+    return 3 if level(p, x) < L_UNARY else 1
+
+fn flip(p: mut P, x: int) int:                   # where only true or false counts
+    n = p.n[x]
+    if n.k == UNARY and n.t == X_NOT:
+        return n.a
+    if n.k == BINARY and (n.t == X_AND or n.t == X_OR):
+        a = flip(&p, n.a)
+        b = flip(&p, n.b)
+        p.n[x].a = a
+        p.n[x].b = b
+        p.n[x].t = X_OR if n.t == X_AND else X_AND
+        return x
+    return mk_not(&p, x)
+
+fn last_of(p: P, x: int) int:
+    xs = p.ls[p.n[x].l]
+    return xs[len(xs) - 1]
+
+fn all_but_last(p: mut P, x: int) int:           # of a SEQ
+    xs = p.ls[p.n[x].l]
+    _ = xs.pop()
+    if len(xs) == 1:
+        return xs[0]
+    l = list(&p, xs)
+    y = mk(&p, SEQ, 0, xs[0], 0, 0)
+    p.n[y].l = l
+    return y
+
+fn logic(p: mut P, t: int, a: int, b: int) int:  # a && b; (x, a) && b is x, a && b
+    if p.n[a].k == SEQ:
+        c = logic(&p, t, last_of(p, a), b)
+        first = all_but_last(&p, a)
+        return mk_seq(&p, first, c)
+    return mk(&p, BINARY, t, a, b, 0)
+
+fn same_all(p: P, a: int, b: int) bool:
+    xs = p.ls[a]
+    ys = p.ls[b]
+    if len(xs) != len(ys):
+        return false
+    for i, x in xs:
+        if not same(p, x, ys[i]):
+            return false
+    return true
+
+fn same(p: P, x: int, y: int) bool:              # word for word
+    if x < 0 or y < 0:
+        return x < 0 and y < 0
+    a = p.n[x]
+    b = p.n[y]
+    if a.k != b.k or a.t != b.t or a.d != b.d:
+        return false
+    match a.k:
+        NAME:
+            return a.a == b.a
+        STR | NUM | BIG | REGEX | TRUE | FALSE | NULL | THIS | SUPER | META | KEY | PRIV | HOLE | QUASI:
+            return true
+        MEMBER | UNARY | SPREAD | PAREN | UPDATE | AWAIT:
+            return same(p, a.a, b.a)
+        BINARY | ASSIGN | INDEX | PROP:
+            return same(p, a.a, b.a) and same(p, a.b, b.b)
+        COND:
+            return same(p, a.a, b.a) and same(p, a.b, b.b) and same(p, a.c, b.c)
+        CALL | NEW:
+            return same(p, a.a, b.a) and same_all(p, a.l, b.l)
+        ARRAY | OBJECT | SEQ | TPL:
+            return same_all(p, a.l, b.l)
+        EXPR | RETURN | THROW:
+            return same(p, a.a, b.a)
+        BREAK | CONTINUE:
+            return true
+        BLOCK:
+            return same_all(p, a.l, b.l)
+        _:
+            return false
+
 fn and_(p: mut P, a: int, b: int) int:           # a && b, where only b's doing counts
-    if p.n[a].k == UNARY and p.n[a].t == X_NOT:
-        c = p.n[a].a
-        return mk(&p, BINARY, X_OR, c, b, 0)
-    return mk(&p, BINARY, X_AND, a, b, 0)
+    if flip_cost(p, a) < 0:
+        c = flip(&p, a)
+        return logic(&p, X_OR, c, b)
+    return logic(&p, X_AND, a, b)
 
 fn or_(p: mut P, a: int, b: int) int:
-    if p.n[a].k == UNARY and p.n[a].t == X_NOT:
-        c = p.n[a].a
-        return mk(&p, BINARY, X_AND, c, b, 0)
-    return mk(&p, BINARY, X_OR, a, b, 0)
+    if flip_cost(p, a) < 0:
+        c = flip(&p, a)
+        return logic(&p, X_AND, c, b)
+    return logic(&p, X_OR, a, b)
 
 fn same_local(p: P, a: int, b: int) bool:
     return p.n[a].k == NAME and p.n[b].k == NAME and p.n[a].a >= 0 and p.n[a].a == p.n[b].a
@@ -252,6 +445,8 @@ fn yes_no(p: mut P, x: int) int:
                 q = p.n[a]
                 if q.k == UNARY and q.t == X_NOT:
                     return q.a
+                if q.k == BINARY and (q.t == X_AND or q.t == X_OR) and flip_cost(p, a) <= 1:
+                    return flip(&p, a)
                 return mk_not(&p, a)
         BINARY:
             if n.t == X_AND or n.t == X_OR:
@@ -281,8 +476,8 @@ fn mk_cond(p: mut P, a0: int, b0: int, c0: int, into: int) int:
             first = mk(&p, SEQ, 0, xs[0], 0, 0)
             p.n[first].l = l
         return mk_seq(&p, first, rest)
-    if p.n[a].k == UNARY and p.n[a].t == X_NOT:
-        a = p.n[a].a
+    if flip_cost(p, a) < 0:
+        a = flip(&p, a)
         t = b
         b = c
         c = t
@@ -305,6 +500,14 @@ fn mk_cond(p: mut P, a0: int, b0: int, c0: int, into: int) int:
             return mk(&p, BINARY, X_AND, a, b, 0)
         if kb.k == TRUE:
             return mk(&p, BINARY, X_OR, a, c, 0)
+    if kc.k == COND and same(p, b, kc.b):        # a ? x : b ? x : c
+        d = mk(&p, BINARY, X_OR, a, kc.a, 0)
+        return mk_cond(&p, d, b, kc.c, into)
+    if kb.k == COND and same(p, c, kb.c):        # a ? b ? x : c : c
+        d = mk(&p, BINARY, X_AND, a, kb.a, 0)
+        return mk_cond(&p, d, kb.b, c, into)
+    if same(p, b, c):
+        return mk_seq(&p, a, b)
     if same_local(p, a, b):
         return mk(&p, BINARY, X_OR, a, c, 0)
     if same_local(p, a, c):
@@ -332,6 +535,9 @@ fn dotted_name(p: P, x: int) str:                # a.b.c, when a is no name of t
         return p.names[n.t] if n.a < 0 else ""
     if n.k == META:
         return p.names[n.t]
+    if n.k == INDEX and n.d == 0 and p.n[n.b].k == STR:
+        s = dotted_name(p, n.a)
+        return s + "." + p.names[p.n[n.b].t] if s != "" else ""
     if n.k != MEMBER or n.d != 0:
         return ""
     s = dotted_name(p, n.a)
@@ -383,6 +589,8 @@ fn binary_(p: mut P, m: mut Names, x: int) int:
         if v >= 0:
             m.more = true
             return b if (v == 1) == (t == X_AND) else a
+        if p.n[a].k == SEQ:
+            return logic(&p, t, a, b)
     elif t == X_NULLISH:
         if p.n[a].k == NULL or is_undefined(p, a):
             m.more = true
@@ -430,12 +638,43 @@ fn binary_(p: mut P, m: mut Names, x: int) int:
                 y = mk(&p, NUM, 0, a, 0, 0)
                 p.n[y].t = atom(&p, str(r))
                 return y
+    if t == X_BAND or t == X_BOR or t == X_XOR or t == X_SHL or t == X_SHR:
+        v = whole_number(p, a)
+        w = whole_number(p, b)
+        if v >= 0 and w >= 0 and v < 1073741824 and w < 1073741824 and ((t != X_SHL and t != X_SHR) or w < 31):
+            r = v & w
+            if t == X_BOR:
+                r = v | w
+            elif t == X_XOR:
+                r = v ^ w
+            elif t == X_SHL:
+                r = v << w
+            elif t == X_SHR:
+                r = v >> w
+            if r < 2147483648 and len(short_number(str(r))) <= len(p.names[p.n[a].t]) + len(p.names[p.n[b].t]) + 1:
+                y = mk(&p, NUM, 0, a, 0, 0)
+                p.n[y].t = atom(&p, str(r))
+                return y
     return x
+
+fn cheap(uses: int, size: int) bool:              # is it shorter written out each time than named?
+    return uses * size <= uses * 2 + size + 5
+
+fn one_over_zero(p: mut P, at: int) int:
+    t = atom(&p, "1")
+    a = node(&p, NUM, t, 0, 0, 0, 0, -1, at)
+    t = atom(&p, "0")
+    b = node(&p, NUM, t, 0, 0, 0, 0, -1, at)
+    return mk(&p, BINARY, X_DIV, a, b, 0)
 
 # A small constant's value in place of its name.
 fn constant(p: mut P, m: mut Names, x: int) int:
     n = p.n[x]
     if n.a < 0:
+        if m.withs > 0:
+            return x
+        if p.names[n.t] == "Infinity":
+            return one_over_zero(&p, n.p)
         if n.t == W_UNDEFINED:
             z = atom(&p, "0")
             y = node(&p, NUM, z, 0, 0, 0, 0, -1, n.p)
@@ -445,7 +684,7 @@ fn constant(p: mut P, m: mut Names, x: int) int:
     if y.kind != S_LEX or y.def < 0 or y.writes > 0 or y.keep or p.n[y.def].k != DECL or p.n[y.def].b < 0:
         return x
     v = p.n[p.n[y.def].b]
-    if v.k == TRUE or v.k == FALSE or v.k == NULL or ((v.k == NUM or v.k == STR) and (y.uses == 1 or len(p.names[v.t]) <= (3 if v.k == NUM else 1))):
+    if v.k == TRUE or v.k == FALSE or v.k == NULL or ((v.k == NUM or v.k == STR) and (y.uses == 1 or cheap(y.uses, len(p.names[v.t]) + (0 if v.k == NUM else 2)))):
         m.more = true
         p.n.push(v)
         return len(p.n) - 1
@@ -507,6 +746,8 @@ fn ex(p: mut P, m: mut Names, x: int) int:
         FUNC:
             function_(&p, &m, x)
         CLASS:
+            strict = m.strict
+            m.strict = true
             y = ex(&p, &m, n.b)
             p.n[x].b = y
             if n.a >= 0 and n.d & F_DECL == 0 and gone(p, m, n.a):
@@ -514,10 +755,11 @@ fn ex(p: mut P, m: mut Names, x: int) int:
             kids = p.ls[n.l]
             for z in kids:
                 _ = ex(&p, &m, z)
+            m.strict = strict
         STATIC:
             l = p.n[n.c].l
             was = p.ls[l]
-            xs = statements(&p, &m, was, true, false)
+            xs = statements(&p, &m, was, true, 0)
             p.ls[l] = xs
         UNARY:
             y = n.a
@@ -548,6 +790,9 @@ fn ex(p: mut P, m: mut Names, x: int) int:
             to(&p, &m, n.a)
             b = ex(&p, &m, n.b)
             p.n[x].b = b
+            if n.t == X_SET and never_read(p, m, n.a):
+                m.more = true
+                return b
             q = p.n[b]
             if n.t == X_SET and q.k == BINARY and same_local(p, n.a, q.a):         # a = a + b
                 t = 0
@@ -583,14 +828,22 @@ fn ex(p: mut P, m: mut Names, x: int) int:
                 a = mk_seq(&p, z, a)
             p.n[x].a = a
             all_of(&p, &m, n.l)
+            if n.k == NEW and p.n[a].k == NAME and p.n[a].a < 0 and m.withs == 0 and same_without_new(p.names[p.n[a].t]):
+                p.n[x].k = CALL
         MEMBER:
             if len(m.ask.defs) > 0:
                 y = defined(&p, m, x)
                 if y != x:
                     return y
+            if m.withs == 0 and p.names[n.t] == "POSITIVE_INFINITY" and dotted_name(p, x) == "Number.POSITIVE_INFINITY":
+                return one_over_zero(&p, n.p)
             y = ex(&p, &m, n.a)
             p.n[x].a = y
         INDEX:
+            if len(m.ask.defs) > 0:
+                y = defined(&p, m, x)
+                if y != x:
+                    return y
             a = ex(&p, &m, n.a)
             b = ex(&p, &m, n.b)
             p.n[x].a = a
@@ -613,7 +866,7 @@ fn ex(p: mut P, m: mut Names, x: int) int:
                     last = i == len(kids) - 1
                     if r < 0 and last and i > 0 and (p.n[e].k == MEMBER or p.n[e].k == INDEX or p.n[e].k == NAME):
                         return x_seq(&p, e)      # (0, a.b)(): `this` isn't a
-                    r = e if r < 0 else mk_seq(&p, r, e)
+                    r = e if r < 0 else join(&p, &m, r, e)
             return r
         SPREAD | YIELD | AWAIT | PAREN:
             y = ex(&p, &m, n.a)
@@ -644,16 +897,28 @@ fn function_(p: mut P, m: mut Names, x: int):
     kids = p.ls[n.l]
     for y in kids:
         to(&p, &m, y)
+    strict = m.strict
     if n.d & F_EXPR != 0:
         y = ex(&p, &m, n.c)
+        around = m.finally_
+        m.finally_ = 0
+        y = leaving(&p, &m, y)
+        m.finally_ = around
         p.n[x].c = y
         return
     l = p.n[n.c].l
     was = p.ls[l]
+    around = m.finally_
+    m.finally_ = 0
+    tries = m.tries
+    m.tries = 0
     waits = m.waits
     m.waits = n.d & F_ASYNC != 0 and n.d & F_GEN != 0
-    xs = statements(&p, &m, was, true, true)
+    xs = statements(&p, &m, was, true, T_RETURNS)
     m.waits = waits
+    m.strict = strict
+    m.finally_ = around
+    m.tries = tries
     p.ls[l] = xs
     if n.d & F_ARROW != 0 and len(xs) == 1 and p.n[xs[0]].k == RETURN and p.n[xs[0]].a >= 0:
         p.n[x].c = p.n[xs[0]].a
@@ -760,15 +1025,15 @@ fn as_one(p: mut P, xs: [int], at: int) int:     # statements as one
     l = list(&p, xs)
     return node(&p, BLOCK, 0, 0, 0, 0, 0, l, at)
 
-fn inside(p: mut P, m: mut Names, x: int, tail: bool) [int]:
+fn inside(p: mut P, m: mut Names, x: int, tail: int) [int]:
     if p.n[x].k == BLOCK:
         xs = p.ls[p.n[x].l]
         return statements(&p, &m, xs, false, tail)
     return statements(&p, &m, [x], false, tail)
 
-fn body_of(p: mut P, m: mut Names, x: int) int:
+fn body_of(p: mut P, m: mut Names, x: int, tail: int) int:
     at = p.n[x].p
-    xs = inside(&p, &m, x, false)
+    xs = inside(&p, &m, x, tail)
     return as_one(&p, xs, at)
 
 fn add_all(p: P, xs: [int], out: mut [int]):     # a block's statements in place of the block, when none belongs to it
@@ -794,8 +1059,8 @@ fn if_(p: mut P, m: mut Names, a0: int, b0: int, c0: int, out: mut [int]):
         a = yes_no(&p, mk_not_(&p, a))
         b = c
         c = -1
-    if c >= 0 and p.n[a].k == UNARY and p.n[a].t == X_NOT:
-        a = p.n[a].a
+    if c >= 0 and flip_cost(p, a) < 0:
+        a = flip(&p, a)
         t = b
         b = c
         c = t
@@ -806,7 +1071,7 @@ fn if_(p: mut P, m: mut Names, a0: int, b0: int, c0: int, out: mut [int]):
             out.push(mk(&p, EXPR, 0, e, 0, 0))
             return
         if kb.k == IF and kb.c < 0:
-            e = mk(&p, BINARY, X_AND, a, kb.a, 0)
+            e = logic(&p, X_AND, a, kb.a)
             out.push(mk(&p, IF, 0, e, kb.b, -1))
             return
         out.push(mk(&p, IF, 0, a, b, -1))
@@ -871,7 +1136,7 @@ fn declared(p: P, x: int, out: mut [int]):       # the symbols a pattern declare
         _:
             pass
 
-fn statement_(p: mut P, m: mut Names, x: int, out: mut [int], tail: bool):
+fn statement_(p: mut P, m: mut Names, x: int, out: mut [int], tail: int):
     n = p.n[x]
     match n.k:
         EXPR:
@@ -962,7 +1227,7 @@ fn statement_(p: mut P, m: mut Names, x: int, out: mut [int], tail: bool):
                 b = yes_no(&p, b)
                 if truth(p, b) == 1:
                     b = -1
-            d = body_of(&p, &m, n.d)
+            d = body_of(&p, &m, n.d, T_GOES_ON)
             out.push(node(&p, FOR, 0, a, b, c, d, -1, n.p))
             return
         FORIN | FOROF:
@@ -972,27 +1237,37 @@ fn statement_(p: mut P, m: mut Names, x: int, out: mut [int], tail: bool):
                 to(&p, &m, n.a)
             b = ex(&p, &m, n.b)
             p.n[x].b = b
-            d = body_of(&p, &m, n.d)
+            d = body_of(&p, &m, n.d, T_GOES_ON)
             p.n[x].d = d
         DO:
             a = ex(&p, &m, n.a)
             a = yes_no(&p, a)
             p.n[x].a = a
-            d = body_of(&p, &m, n.d)
+            d = body_of(&p, &m, n.d, T_GOES_ON)
             p.n[x].d = d
         WITH:
             a = ex(&p, &m, n.a)
             p.n[x].a = a
-            d = body_of(&p, &m, n.d)
+            m.withs += 1
+            d = body_of(&p, &m, n.d, 0)
+            m.withs -= 1
             p.n[x].d = d
         RETURN | THROW:
             a = ex(&p, &m, n.a)
+            if n.k == RETURN and a >= 0:
+                a = leaving(&p, &m, a)
             if n.k == RETURN and a >= 0 and is_undefined(p, a) and not m.waits:
                 a = -1
             p.n[x].a = a
         LABEL:
-            a = body_of(&p, &m, n.a)
+            a = body_of(&p, &m, n.a, 0)
             p.n[x].a = a
+            k = p.n[a].k
+            if k == SWITCH or k == FOR or k == FORIN or k == FOROF or k == DO:      # a: for (...) break a
+                unlabel(&p, a, n.t, k != SWITCH, true)
+            if not labelled(p, a, n.t):
+                out.push(a)
+                return
         SWITCH:
             a = ex(&p, &m, n.a)
             p.n[x].a = a
@@ -1002,16 +1277,26 @@ fn statement_(p: mut P, m: mut Names, x: int, out: mut [int], tail: bool):
                 a = ex(&p, &m, q.a)
                 p.n[y].a = a
                 was = p.ls[q.l]
-                xs = statements(&p, &m, was, false, false)
+                xs = statements(&p, &m, was, false, 0)
                 if i == len(kids) - 1 and len(xs) > 0 and p.n[xs[len(xs) - 1]].k == BREAK and p.n[xs[len(xs) - 1]].t < 0:
                     _ = xs.pop()
                 p.ls[q.l] = xs
+            for i in 1..len(kids):               # case 1: return a; case 2: return a
+                a = p.n[kids[i - 1]].l
+                b = p.n[kids[i]].l
+                if len(p.ls[a]) == 1 and len(p.ls[b]) == 1 and jumps(p, p.ls[a][0]) and same_all(p, a, b):
+                    p.ls[a] = []
         TRY:
-            for y in [n.a, n.c, n.d]:
+            tries = m.tries
+            for i, y in [n.a, n.c, n.d]:
                 if y >= 0:
-                    xs = inside(&p, &m, y, false)
+                    m.tries += 1 if i == 0 else 0
+                    if n.d >= 0:
+                        m.finally_ += 1 if i == 0 else (-1 if i == 2 else 0)
+                    xs = inside(&p, &m, y, 0)
                     l = list(&p, xs)
                     p.n[y].l = l
+                    m.tries = tries
             to(&p, &m, n.b)
         EXPORTDEF:
             k = p.n[n.a].k
@@ -1031,8 +1316,9 @@ fn statement_(p: mut P, m: mut Names, x: int, out: mut [int], tail: bool):
             if not m.ask.keep_debugger:
                 return
         DIRECTIVE:
-            if p.module and p.names[n.t] == "use strict":
+            if p.names[n.t] == "use strict" and (p.module or m.strict):
                 return
+            m.strict = m.strict or p.names[n.t] == "use strict"
         _:
             pass
     out.push(x)
@@ -1057,7 +1343,22 @@ fn is_still(p: P, m: Names, x: int) bool:
         NAME:
             return n.a >= 0 and m.y[n.a].writes == 0 and m.y[n.a].kind != S_VAR and m.y[n.a].kind != S_IMPORT
         UNARY:
-            return (n.t == X_NOT or n.t == W_VOID or n.t == W_TYPEOF) and is_still(p, m, n.a)
+            return (n.t == X_NOT or n.t == W_VOID or n.t == W_TYPEOF or (n.t == X_SUB and p.n[n.a].k == NUM)) and is_still(p, m, n.a)
+        COND:
+            return is_still(p, m, n.a) and is_still(p, m, n.b) and is_still(p, m, n.c)
+        BINARY:
+            return pure(p, m, x) and is_still(p, m, n.a) and is_still(p, m, n.b)
+        ARRAY:
+            for y in p.ls[n.l]:
+                if p.n[y].k != HOLE and not is_still(p, m, y):
+                    return false
+            return true
+        OBJECT:
+            for y in p.ls[n.l]:
+                q = p.n[y]
+                if q.k == SPREAD or q.d & P_COMPUTED != 0 or (q.k == PROP and not is_still(p, m, q.b)):
+                    return false
+            return true
         _:
             return false
 
@@ -1103,7 +1404,7 @@ fn place(p: mut P, m: Names, x: int, u: Put) int:
             if n.t == W_DELETE:
                 return 2
             r = place(&p, m, n.a, u)
-            return r if r != 0 else (0 if u.still or n.t == X_NOT or n.t == W_TYPEOF else 2)
+            return r if r != 0 else (0 if u.still or n.t == X_NOT or n.t == W_TYPEOF or n.t == W_VOID else 2)
         SPREAD | AWAIT | YIELD:
             r = place(&p, m, n.a, u)
             return r if r != 0 else 2
@@ -1125,7 +1426,7 @@ fn place(p: mut P, m: Names, x: int, u: Put) int:
             return r if r != 0 else 2
         ASSIGN:
             t = p.n[n.a]
-            if t.k == NAME and t.a != u.y and t.a >= 0 and (n.t == X_SET or u.pure) and n.t != X_LANDSET and n.t != X_LORSET and n.t != X_NULLSET:
+            if t.k == NAME and (t.a != u.y or n.t == X_SET) and t.a >= 0 and (n.t == X_SET or u.pure) and n.t != X_LANDSET and n.t != X_LORSET and n.t != X_NULLSET:
                 r = place(&p, m, n.b, u)
                 return r if r != 0 else 2
             if n.t == X_SET and (t.k == MEMBER or t.k == INDEX):
@@ -1195,6 +1496,39 @@ fn move_into(p: mut P, m: mut Names, d: int, s: int) bool:
         m.more = true
     return r == 1
 
+fn mentions(p: P, x: int, y: int) bool:          # is the symbol y anywhere in x?
+    return count(p, x, y) > 0
+
+fn count_all(p: P, l: int, y: int) int:
+    c = 0
+    for x in p.ls[l]:
+        c += count(p, x, y)
+    return c
+
+fn count(p: P, x: int, y: int) int:              # how often; many: perhaps
+    if x < 0:
+        return 0
+    n = p.n[x]
+    match n.k:
+        NAME:
+            return 1 if n.a == y else 0
+        STR | NUM | BIG | REGEX | TRUE | FALSE | NULL | THIS | SUPER | HOLE | META | QUASI | IMPORTF:
+            return 0
+        MEMBER | UNARY | SPREAD | PAREN | UPDATE | AWAIT:
+            return count(p, n.a, y)
+        BINARY | INDEX | ASSIGN:
+            return count(p, n.a, y) + count(p, n.b, y)
+        COND:
+            return count(p, n.a, y) + count(p, n.b, y) + count(p, n.c, y)
+        CALL | NEW:
+            return count(p, n.a, y) + count_all(p, n.l, y)
+        ARRAY | TPL | SEQ | OBJECT:
+            return count_all(p, n.l, y)
+        PROP:
+            return count(p, n.b, y) + (count(p, n.a, y) if n.d & P_COMPUTED != 0 else 0)
+        _:
+            return 1000
+
 # One more statement after those in r.
 fn push(p: mut P, m: mut Names, r: mut [int], s: int):
     if len(r) == 0:
@@ -1208,7 +1542,7 @@ fn push(p: mut P, m: mut Names, r: mut [int], s: int):
         match b.k:
             EXPR | THROW | IF | SWITCH | RETURN:
                 if b.a >= 0:
-                    e = mk_seq(&p, a.a, b.a)
+                    e = join(&p, &m, a.a, b.a)
                     p.n[s].a = e
                     _ = r.pop()
                     push(&p, &m, &r, s)
@@ -1229,6 +1563,32 @@ fn push(p: mut P, m: mut Names, r: mut [int], s: int):
                     return
             _:
                 pass
+    if a.k == VAR and a.d <= V_LET and b.k == EXPR:          # let a; a = 1
+        q = p.n[b.a]
+        first = p.ls[q.l][0] if q.k == SEQ else b.a
+        w = p.n[first]
+        if w.k == ASSIGN and w.t == X_SET and p.n[w.a].k == NAME and p.n[w.a].a >= 0 and m.y[p.n[w.a].a].decls == 1:
+            ds = p.ls[a.l]
+            for j, d in ds:
+                if p.n[d].b < 0 and same_local(p, p.n[d].a, w.a) and (a.d == V_VAR or not mentions(p, w.b, p.n[w.a].a)):
+                    p.n[d].b = w.b
+                    left = ds[..j]
+                    for z in ds[j + 1..]:
+                        left.push(z)
+                    left.push(d)
+                    m.more = true
+                    _ = r.pop()
+                    push(&p, &m, &r, var_of(&p, prev, left))
+                    if q.k == SEQ:
+                        rest = p.ls[q.l][1..]
+                        e = rest[0]
+                        if len(rest) > 1:
+                            l = list(&p, rest)
+                            e = mk(&p, SEQ, 0, rest[0], 0, 0)
+                            p.n[e].l = l
+                        p.n[s].a = e
+                        push(&p, &m, &r, s)
+                    return
     if a.k == VAR and a.d <= V_CONST:
         ds = p.ls[a.l]
         if move_into(&p, &m, ds[len(ds) - 1], s):
@@ -1261,7 +1621,7 @@ fn push(p: mut P, m: mut Names, r: mut [int], s: int):
             push(&p, &m, &r, y)
             return
     if a.k == IF and b.k == IF and a.c < 0 and b.c < 0 and same_jump(p, a.b, b.b):       # if (a) return; if (b) return
-        e = mk(&p, BINARY, X_OR, a.a, b.a, 0)
+        e = logic(&p, X_OR, a.a, b.a)
         y = mk(&p, IF, 0, e, b.b, -1)
         _ = r.pop()
         push(&p, &m, &r, y)
@@ -1279,9 +1639,7 @@ fn same_jump(p: P, a: int, b: int) bool:
         return false
     if x.a < 0 or y.a < 0:
         return x.a < 0 and y.a < 0
-    v = p.n[x.a]
-    w = p.n[y.a]
-    return v.k == w.k and (v.k == TRUE or v.k == FALSE or v.k == NULL or ((v.k == NUM or v.k == STR) and v.t == w.t) or same_local(p, x.a, y.a))
+    return same(p, x.a, y.a)
 
 fn joined(p: mut P, m: mut Names, x: int, ds: [int]) int:    # one declaration of all these; values go to where they're used
     r: [int] = []
@@ -1291,18 +1649,83 @@ fn joined(p: mut P, m: mut Names, x: int, ds: [int]) int:    # one declaration o
         r.push(d)
     return var_of(&p, x, r)
 
+const T_RETURNS = 1                              # what happens after the last of some statements
+const T_GOES_ON = 2
+
+fn parts_of(p: P, x: int) [int]:                  # the statements right in a statement
+    n = p.n[x]
+    out: [int] = []
+    match n.k:
+        BLOCK | SWITCH | CASE:
+            return p.ls[n.l]
+        IF:
+            out.push(n.b)
+            out.push(n.c)
+        FOR | FORIN | FOROF | DO | WHILE | WITH:
+            out.push(n.d)
+        LABEL:
+            out.push(n.a)
+        TRY:
+            out.push(n.a)
+            out.push(n.c)
+            out.push(n.d)
+        _:
+            pass
+    return out
+
+fn unlabel(p: mut P, x: int, t: int, loop_: bool, top: bool):        # jumps to t that needn't name it
+    if x < 0:
+        return
+    k = p.n[x].k
+    if (k == BREAK or (k == CONTINUE and loop_)) and p.n[x].t == t:
+        p.n[x].t = -1
+        return
+    if not top and (k == SWITCH or k == FOR or k == FORIN or k == FOROF or k == DO or k == WHILE):
+        return
+    kids = parts_of(p, x)
+    for y in kids:
+        unlabel(&p, y, t, loop_, false)
+
+fn labelled(p: P, x: int, t: int) bool:
+    if x < 0:
+        return false
+    if p.n[x].k == BREAK or p.n[x].k == CONTINUE:
+        return p.n[x].t == t
+    for y in parts_of(p, x):
+        if labelled(p, y, t):
+            return true
+    return false
+
+fn is_tail(p: P, x: int, tail: int) bool:        # a jump to where it goes anyway
+    n = p.n[x]
+    return (tail == T_RETURNS and n.k == RETURN and n.a < 0) or (tail == T_GOES_ON and n.k == CONTINUE and n.t < 0)
+
+fn can_move(p: P, m: Names, xs: [int]) bool:     # into a block: nothing before may need what they declare
+    for x in xs:
+        n = p.n[x]
+        if n.k == FUNC or n.k == CLASS or (n.k == VAR and n.d > V_CONST):
+            return false
+        if n.k == VAR and n.d != V_VAR:
+            ys: [int] = []
+            for d in p.ls[n.l]:
+                declared(p, p.n[d].a, &ys)
+            for y in ys:
+                if y < 0 or m.y[y].caught:
+                    return false
+    return true
+
 # own: a function's (or the file's) statements, not a block's; tail: after the last one the function returns.
-fn statements(p: mut P, m: mut Names, xs: [int], own: bool, tail: bool) [int]:
+fn statements(p: mut P, m: mut Names, xs: [int], own: bool, tail: int) [int]:
     done: [int] = []
     over = false
     for i, x in xs:
         if over:
             if is_declaration(p, x) or only_names(p, x):
-                statement_(&p, &m, x, &done, false)
+                statement_(&p, &m, x, &done, 0)
             else:
                 drop(&p, &m, x, &done)
             continue
-        statement_(&p, &m, x, &done, tail and i == len(xs) - 1)
+        statement_(&p, &m, x, &done, tail if i == len(xs) - 1 else 0)
         over = len(done) > 0 and jumps(p, done[len(done) - 1])
     r: [int] = []
     if own:                                      # functions first: they're there from the start anyway
@@ -1318,13 +1741,14 @@ fn statements(p: mut P, m: mut Names, xs: [int], own: bool, tail: bool) [int]:
         k = p.n[x].k
         if not own or (k != DIRECTIVE and k != IMPORT and k != FUNC):
             push(&p, &m, &r, x)
-    if tail:
-        while len(r) > n and p.n[r[len(r) - 1]].k == RETURN and p.n[r[len(r) - 1]].a < 0:
+    if tail != 0:
+        while len(r) > n and is_tail(p, r[len(r) - 1], tail):
             _ = r.pop()
         i = len(r) - 2
         while i >= n:                            # if (a) return; b  is  if (!a) b
             q = p.n[r[i]]
-            if q.k == IF and q.c < 0 and p.n[q.b].k == RETURN and p.n[q.b].a < 0 and not declares_own(p, r[i + 1..]):
+            if q.k == IF and q.c < 0 and is_tail(p, q.b, tail) and can_move(p, m, r[i + 1..]):
+                m.more = true
                 at = p.n[r[i]].p
                 b = as_one(&p, r[i + 1..], at)
                 r = r[..i]
@@ -1338,7 +1762,7 @@ fn statements(p: mut P, m: mut Names, xs: [int], own: bool, tail: bool) [int]:
         n2 = len(r)
         if n2 > n and p.n[r[n2 - 1]].k == IF:    # if (a) { b; return } at the end
             q = p.n[r[n2 - 1]]
-            if q.c < 0 and p.n[q.b].k == RETURN and p.n[q.b].a < 0:
+            if q.c < 0 and is_tail(p, q.b, tail):
                 _ = r.pop()
                 e = unused(&p, &m, q.a)
                 if e >= 0:
@@ -1346,7 +1770,8 @@ fn statements(p: mut P, m: mut Names, xs: [int], own: bool, tail: bool) [int]:
     return r
 
 fn squeeze(p: mut P, m: mut Names, root: int):
+    m.strict = p.module
     l = p.n[root].l
     was = p.ls[l]
-    xs = statements(&p, &m, was, true, false)
+    xs = statements(&p, &m, was, true, 0)
     p.ls[l] = xs

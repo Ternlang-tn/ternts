@@ -35,6 +35,7 @@ fn parse(args: [str]) Args:
     target = 0
     target_next = false
     config_next = false
+    minify = false
     rest: [str] = []
     for k in 1..len(args):
         if project_next:
@@ -86,6 +87,8 @@ fn parse(args: [str]) Args:
             os.setenv("TERNTS_IMPORT_META_CJS", "1")
         elif args[k] == "--jest-hoist":
             os.setenv("TERNTS_JEST_HOIST", "1")
+        elif args[k] == "--minify":
+            minify = true
         elif args[k] == "--sourcemap":
             os.setenv("TERNTS_SOURCEMAP", "1")
         elif args[k].starts_with("@"):
@@ -240,11 +243,11 @@ fn run(a: Args):
         print(o.head + o.code)
 
 # One file's output, minified when that's asked for. A module's top level is its own; a script's may be used by others.
-# Class names stay where decorators are on: what uses these (injection, tables' names) goes by them.
+# Class names stay where there are decorators: what uses these (injection, tables' names) goes by them.
 fn shorter(head: str, code: str, o: ts.Opts, maps: bool, inner: str) min.Min:
     a = min.ask()
     a.guess = true
-    a.keep_classes = o.decorators or o.metadata
+    a.keep_classes = (o.decorators or o.metadata) and code.contains("__decorate(")
     r = min.minify_made(head, code, a, o.esm, maps, inner)
     if r.err != "":
         r.err += " (minifying what was made of it)"

@@ -35,7 +35,7 @@ struct Opts:
     esdec_helpers: [str]    # ... and the helpers it uses, in the order first needed
     keep_pprops: bool       # (its first pass) parameter properties stay as written; the second pass places them
     imports_first: bool     # CommonJS output for a browser: imports below other code run before it, as in an ES module (tsc keeps their place)
-    minify: bool            # (the caller does it: cli.tn's compile) the output in as few bytes as it can be written
+    minify: bool            # (cli.tn) the output goes through min/
     force_module: bool      # moduleDetection force (default under module node16+): every file is a module
 
 fn opts() Opts:

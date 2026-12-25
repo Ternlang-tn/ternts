@@ -25,17 +25,17 @@ fn replaced(src: str, module: bool, defs: {str: str}, kinds: {str: str}) Min:
             cuts.push((n.p, p.n[n.a].p + len(t), "\"" + kinds[t] + "\""))
             no[n.a] = true
             continue
-        if (n.k != NAME and n.k != MEMBER) or (x in no):
+        if (n.k != NAME and n.k != MEMBER and n.k != INDEX) or (x in no):
             continue
         s = dotted_name(p, x)
         if s == "" or not (s in defs):
             continue
         r = x
-        while p.n[r].k == MEMBER:
+        while p.n[r].k == MEMBER or p.n[r].k == INDEX:
             r = p.n[r].a
             no[r] = true
         v = defs[s]
-        cuts.push((p.n[r].p, n.p + len(p.names[n.t]), s + ": " + v if x in short else v))
+        cuts.push((p.n[r].p, n.c if n.k == INDEX else n.p + len(p.names[n.t]), s + ": " + v if x in short else v))
     if len(cuts) == 0:
         return Min(src, "", "", [])
     cuts = cuts.sort_by(fn(c) c.0)
