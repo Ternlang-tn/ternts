@@ -19,6 +19,7 @@ const OVER = 2                                   # neither waits nor is waited f
 
 const BEAT = 400                                 # ms between signs of life
 const DEAD = 2.0                                 # s without one
+const NO_SUCH_PROCESS = 3                        # ESRCH
 const TELL_EVERY = 200000000                     # ns between the owner's answers going to disk
 const LOOK_EVERY = 0.05                          # s
 const PATIENCE = 6.0                             # s without news after which a file is not waited for any more,
@@ -35,7 +36,7 @@ fn take_turn(h: mut Host) bool:
     fs.write(mine + "/by", me)
     if not fs.rename(mine, d):
         i = fs.stat(d + "/by")
-        if i.exists and time.now() - i.modified < DEAD:
+        if i.exists and time.now() - i.modified < DEAD and lives_on(fs.read(d + "/by")):
             fs.remove_all(mine)
             return false
         old = mine + ".old"                      # (only one of those who see this can move it away)
@@ -49,6 +50,12 @@ fn take_turn(h: mut Host) bool:
     h.turn = MINE
     task.spawn(fn() beat(d + "/by", me))
     return true
+
+# Is its process there? (One stopped in the middle leaves its turn behind, and the next start needn't wait for that to show.
+# In another container it may look gone: then something is found out twice.)
+fn lives_on(by: str) bool:
+    pid = by[..max(0, by.find("."))].to_int(0)
+    return pid <= 0 or c_kill(pid, 0) != 0 - NO_SUCH_PROCESS
 
 fn beat(by: str, me: str):
     while true:
@@ -75,6 +82,7 @@ fn tell_host(h: mut Host, now: bool):
         put_answers(&h)
         h.told_at = time.mono_ns()
 
+const OWN_FILES = 8
 const GO = 0                                     # find it out here
 const WAIT = 1                                   # another checkout may
 const NEWS = 2                                   # look again: there are answers that weren't there
@@ -93,6 +101,20 @@ fn wait_for(h: mut Host, since: float, then: int) int:
     if h.news - then > PAST or time.now() - max(since, h.news_at) > PATIENCE:
         return GO
     return WAIT
+
+# A file that others know, but not as it is here (its load is known, what is made of its text isn't): an edit of this
+# checkout's own, most likely, which no other will find out. Many of them are rather a commit that others have too.
+fn is_own(h: mut Host, id: str) bool:
+    if h.own >= OWN_FILES or h.session == "":
+        return false
+    was = h.away
+    h.away = true
+    r = question(&h, "load", id, "")
+    h.away = was
+    if r[0] != "ok":
+        return false
+    h.own += 1
+    return true
 
 fn read_news(h: mut Host) bool:                  # answers that came since the last look
     d = h.dir + "/answers/" + h.session

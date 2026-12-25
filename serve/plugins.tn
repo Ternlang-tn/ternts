@@ -218,7 +218,7 @@ fn known_or_done(h: mut engine.Host, path: str, since: float, then0: int, mine: 
     h.away = false
     if r.err != engine.ASK:
         return r, [], then, engine.GO
-    next = engine.GO if mine else engine.wait_for(&h, since, then)
+    next = engine.GO if mine or engine.is_own(&h, path[1..] if is_plugged(path) else path) else engine.wait_for(&h, since, then)
     if next != engine.GO:
         return r, [], then, next
     if not engine.crew(&h):

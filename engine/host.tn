@@ -72,6 +72,7 @@ struct Host:
     news_at: float
     looked_at: float                 # when it last looked for any
     lock: Lock                       # what they may touch
+    own: int                         # files done without waiting as only this checkout has them so (turns.tn)
 
 fn pack(xs: [str]) str:
     out = ""
@@ -125,7 +126,7 @@ fn checkout_of(root: str) str:
 
 fn new_host(root: str, mode: str, command: str, skip: str, hot: str, dir: str) Host:
     r = fs.realpath(root)
-    h = Host(r, checkout_of(r), [mode, command, skip, hot], "automatic react React.createElement React.Fragment", dir, [], "", false, "", false, false, false, false, false, false, "", "", {}, [], [], {}, {}, [], {}, {}, 0, 0, 0, false, {}, false, {}, {}, {}, {}, 0, false, -1, 0, 0, 0, 0, "", false, false, "", NOT_ASKED, 0, {}, 0, 0.0, 0.0, new_lock(r, checkout_of(r)) if r != "/" else no_lock())
+    h = Host(r, checkout_of(r), [mode, command, skip, hot], "automatic react React.createElement React.Fragment", dir, [], "", false, "", false, false, false, false, false, false, "", "", {}, [], [], {}, {}, [], {}, {}, 0, 0, 0, false, {}, false, {}, {}, {}, {}, 0, false, -1, 0, 0, 0, 0, "", false, false, "", NOT_ASKED, 0, {}, 0, 0.0, 0.0, new_lock(r, checkout_of(r)) if r != "/" else no_lock(), 0)
     if dir != "":
         t = unpack(fs.read(files_at(h)))
         for i in 0..len(t) / 4:

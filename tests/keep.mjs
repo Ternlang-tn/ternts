@@ -66,6 +66,15 @@ export async function runKeep({ bin }, seed = 1, steps = 0) {
     const off = [...new Set([...Object.keys(got), ...Object.keys(want)])].filter((p) => got[p] !== want[p]);
     const bad = off.length > 0 || want.failed || !want['/@b/0']; res.check(`after ${done.at(-1)}${bad ? `: ${off.join(' ')} ${JSON.stringify(want).slice(0, 300)} got ${JSON.stringify(got[off[0]])?.slice(0, 600)}` : ''}`, !bad); if (bad) { if (steps) { console.log(done.slice(-6).join('\n')); break; } }
   }
+  if (!steps && process.platform !== 'win32') {     // a start that was stopped in the middle left its turn (engine/turns.tn): the next needn't wait for it
+    fs.writeFileSync(path.join(dir, 'vite.config.js'), "export default { plugins: [{ name: 'mine', transform: (t, id) => id.endsWith('a.ts') ? t + 'console.log(1234567);' : null }] };\n"); fs.rmSync(cache, { recursive: true });
+    await served(bin, dir, cache); const at = path.join(cache, 'ternts/turns'), gone = spawn('true'); await new Promise((r) => gone.on('exit', r));
+    const app = fs.readdirSync(path.join(cache, 'ternts/open'))[0], began = async (pid) => { fs.rmSync(cache, { recursive: true }); fs.mkdirSync(path.join(at, app), { recursive: true }); fs.writeFileSync(path.join(at, app, 'by'), pid + '.abc'); const t = Date.now(); const out = await served(bin, dir, cache); return out.failed ?? Date.now() - t; };
+    const held = await began(process.pid), left = await began(gone.pid); res.check(`a turn left behind isn't waited for (${left} ms; one that is held: ${held} ms)`, left < 1200 && held > 1500);
+    // another checkout is at work (it has the turn), and one file is like in no other: that one is done here at once
+    const first = fs.readdirSync(path.join(cache, 'ternts/open'))[0], turn = path.join(at, `${first}-${fs.readdirSync(path.join(cache, 'ternts/open', first))[0]}`); fs.appendFileSync(path.join(dir, 'src/p/a.ts'), 'console.log("mine alone");\n'); fs.rmSync(at, { recursive: true, force: true }); fs.mkdirSync(turn, { recursive: true }); fs.writeFileSync(path.join(turn, 'by'), process.pid + '.abc');
+    const t = Date.now(), out = await served(bin, dir, cache), ms = Date.now() - t, want = await served(bin, dir, path.join(tmp, 'own')); res.check(`an edit of one's own doesn't wait for another checkout (${ms} ms)`, ms < 1200 && Object.values(want).join('').includes('mine alone') && JSON.stringify(out) === JSON.stringify(want));
+  }
   res.check('it had something to go by', used > 0); if (!steps) res.check(process.platform === 'win32' ? 'no plugin ran (Windows is served without them)' : 'the plugin was seen at work', plugged === (process.platform !== 'win32')); return res;
 }
 if (process.argv[1] === import.meta.filename) { const r = await runKeep({ bin: path.resolve(process.argv[2]) }, Number(process.argv[3] || 1), Number(process.argv[4] || 0)); console.log(`seed ${process.argv[3] || 1}: ${r.passed} passed, ${r.failed.length} failed`); process.exit(r.failed.length ? 1 : 0); }
