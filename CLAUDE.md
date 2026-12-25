@@ -61,8 +61,6 @@ Next, in this order:
    without gain: constants on the left of `===`. A function used once is only moved to where it's used if that
    doesn't make it more often (not into a loop or another function), which SWC does.
 2. SWC's compiled plugins can't run: say so. `mangle.props`, name caches, `module.lazy`, `emitIsolatedDts` throw errors.
-3. `ternts serve`: `export default memo(() => ...)` whose hooks change keeps its state (React then complains); through
-   `js/swc.cjs` it's right (`ts/refresh.tn`), serve/graph.tn needs the same for exports without a name.
 
 Comments that tools read stay (`kept_comment`, ts/core.tn), only where those tools look: `/*#__PURE__*/` before a call, webpack's
 and Vite's in `import(...)`, `istanbul`/`c8`/`v8 ignore` before statements, licences between statements. Every other place is

@@ -347,24 +347,30 @@ fn hooks_in(src: str, t: Toks, from_: int, end: int, c: mut Comp) int:
             c.hooks.push(src[t.a[s]..t.b[k]])
     return first
 
-# Top-level `function Name` and `const Name = ...` whose name is a component's or a hook's.
+# Top-level `function Name` and `const Name = ...` whose name is a component's or a hook's, and a default export without a name
+# that calls hooks (`exports.default = memo(() => ...)`, `function default_1()`).
 fn find_comps(src: str, t: Toks, out: mut [Comp]):
     n = len(t.kind)
     for i in 0..n:
-        if t.depth[i] != 0 or t.kind[i] != T_NAME or i + 2 >= n or t.kind[i + 1] != T_NAME:
+        if t.depth[i] != 0 or t.kind[i] != T_NAME or i + 2 >= n:
+            continue
+        if t_op(t, i + 1, 46) and t.kw[i + 2] == K_DEFAULT and t_op(t, i + 3, 61) and t_is(src, t, i, "exports"):
+            c = Comp("exports.default", "", [])
+            if hooks_in(src, t, i + 4, end_of_statement(t, i + 4), &c) >= 0:
+                out.push(c)
+            continue
+        if t.kind[i + 1] != T_NAME:
             continue
         kw = t.kw[i]
         name = src[t.a[i + 1]..t.b[i + 1]]
         up = name.byte(0) >= 65 and name.byte(0) <= 90
-        if not up and not is_hook_name(name):
+        if not up and not is_hook_name(name) and name != "default_1":
             continue
         end = i
         if kw == K_FUNCTION and t_op(t, i + 2, 40):
             end = t.mate[t.mate[i + 2] + 1] if t.mate[i + 2] > 0 and t.mate[i + 2] + 1 < n else i
         elif (kw == K_CONST or kw == K_LET or kw == K_VAR) and t_op(t, i + 2, 61):
-            end = i + 3
-            while end < n and not (t.depth[end] == 0 and t_op(t, end, 59)):
-                end += 1
+            end = end_of_statement(t, i + 3)
         else:
             continue
         c = Comp(name, "", [])
