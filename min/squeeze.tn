@@ -175,6 +175,10 @@ fn type_of(p: P, x: int) int:                    # 1: a string, 2: a number, 3: 
         BINARY:
             if n.t == X_ADD and (type_of(p, n.a) == 1 or type_of(p, n.b) == 1):
                 return 1
+            r = rank(n.t)                        # (a number and a bigint would throw)
+            if r == 4 or r == 5 or r == 6 or r == 9 or r == 11 or n.t == X_SUB or n.t == X_ADD:
+                if (type_of(p, n.a) == 2 and (n.t != X_ADD or type_of(p, n.b) == 2)) or (type_of(p, n.b) == 2 and n.t != X_ADD) or n.t == X_USHR:
+                    return 2
         _:
             pass
     return 3 if is_bool(p, x) else 0
@@ -581,6 +585,78 @@ fn ends_in_digits(s: str) bool:                  # after a backslash: "\1" + "2"
         i -= 1
     return i >= 0 and i < len(s) - 1 and s.byte(i) == 92
 
+# What a comparison with null (1) or undefined (2) looks at, and which of them; (-1, 0): it is something else.
+fn compared(p: P, x: int, t: int) (int, int):
+    n = p.n[x]
+    if n.k != BINARY or n.t != t:
+        return (-1, 0)
+    for i in 0..2:
+        a = n.a if i == 0 else n.b
+        b = n.b if i == 0 else n.a
+        if p.n[b].k == NULL:
+            return (a, 1)
+        if is_undefined(p, b):
+            return (a, 2)
+    return (-1, 0)
+
+# x === null || x === undefined is x == null: that's what a is made into. Older syntax for ?. and ?? is full of it.
+fn both_nothing(p: mut P, a: int, b: int, t: int) bool:
+    eq = X_EQ3 if t == X_OR else X_NE3
+    y, w = compared(p, b, eq)
+    if y < 0 or p.n[y].k != NAME or p.n[y].a < 0:
+        return false
+    l = a                                        # c || x === null || x === undefined
+    if p.n[a].k == BINARY and p.n[a].t == t:
+        l = p.n[a].b
+    x, v = compared(p, l, eq)
+    if x < 0 or v == w:
+        return false
+    q = p.n[x]
+    if not same_local(p, x, y) and not (q.k == ASSIGN and q.t == X_SET and same_local(p, q.a, y)):
+        return false
+    at = p.n[l].p
+    p.n[l].a = x
+    p.n[l].b = node(&p, NULL, 0, 0, 0, 0, 0, -1, at)
+    p.n[l].t = X_EQ if t == X_OR else X_NE
+    return true
+
+# `abc` is "abc", and `a${"b"}c` is `abc`.
+fn plain_template(p: mut P, x: int) int:
+    xs = p.ls[p.n[x].l]
+    out: [int] = []
+    for i, y in xs:
+        n = len(out)
+        if i % 2 == 0 and n > 0 and p.n[out[n - 1]].k == QUASI:
+            left = p.names[p.n[out[n - 1]].t]
+            right = p.names[p.n[y].t]
+            s = left + ("\\" if left.ends_with("$") and right.starts_with("{") else "") + right
+            t = atom(&p, s)
+            z = p.n[y].p
+            out[n - 1] = node(&p, QUASI, t, 0, 0, 0, 0, -1, z)
+            continue
+        if i % 2 == 1:
+            q = p.n[y]
+            s = p.names[q.t] if q.k == STR or q.k == NUM else ""
+            if (q.k == STR and not s.contains("\\") and not s.contains("`") and not s.contains("$") and not s.contains("{")) or (q.k == NUM and whole_number(p, y) >= 0):
+                b = p.names[p.n[out[n - 1]].t] + s
+                t = atom(&p, b)
+                out[n - 1] = node(&p, QUASI, t, 0, 0, 0, 0, -1, q.p)
+                continue
+        out.push(y)
+    if len(out) < len(xs):
+        l = list(&p, out)
+        p.n[x].l = l
+    if len(out) != 1:
+        return x
+    s = p.names[p.n[out[0]].t]
+    if s.contains("\n") or s.contains("\r") or s.contains("\u2028") or s.contains("\u2029"):
+        return x
+    if s.contains("\\"):
+        s = s.replace("\\\\", "\x00").replace("\\`", "`").replace("\\$", "$").replace("\\{", "{").replace("\x00", "\\\\")
+    at = p.n[x].p
+    t = atom(&p, s)
+    return node(&p, STR, t, 34, 0, 0, 0, -1, at)
+
 fn binary_(p: mut P, m: mut Names, x: int) int:
     n = p.n[x]
     a = n.a
@@ -593,6 +669,9 @@ fn binary_(p: mut P, m: mut Names, x: int) int:
             return b if (v == 1) == (t == X_AND) else a
         if p.n[a].k == SEQ:
             return logic(&p, t, a, b)
+        if both_nothing(&p, a, b, t):
+            m.more = true
+            return a
     elif t == X_NULLISH:
         if p.n[a].k == NULL or is_undefined(p, a):
             m.more = true
@@ -730,11 +809,14 @@ fn ex(p: mut P, m: mut Names, x: int) int:
                 y = defined(&p, m, x)
                 if y != x:
                     return y
-            return constant(&p, &m, x)
+            return function_here(&p, &m, constant(&p, &m, x))
         META:
             return defined(&p, m, x) if len(m.ask.defs) > 0 else x
-        ARRAY | TPL:
+        ARRAY:
             all_of(&p, &m, n.l)
+        TPL:
+            all_of(&p, &m, n.l)
+            return plain_template(&p, x)
         OBJECT:
             kids = p.ls[n.l]
             for y in kids:
@@ -801,7 +883,7 @@ fn ex(p: mut P, m: mut Names, x: int) int:
                 r = rank(q.t)
                 if r >= 9 or (r >= 4 and r <= 6):
                     s = p.names[q.t] + "="
-                    t = p.at[s]
+                    t = atom(&p, s)
                 if t != 0:
                     p.n[x].t = t
                     p.n[x].b = q.b
@@ -928,6 +1010,8 @@ fn squeeze_function(p: mut P, m: mut Names, x: int):
     m.finally_ = 0
     tries = m.tries
     m.tries = 0
+    loops = m.loops
+    m.loops = 0
     waits = m.waits
     m.waits = n.d & F_ASYNC != 0 and n.d & F_GEN != 0
     xs = statements(&p, &m, was, true, T_RETURNS)
@@ -935,6 +1019,7 @@ fn squeeze_function(p: mut P, m: mut Names, x: int):
     m.strict = strict
     m.finally_ = around
     m.tries = tries
+    m.loops = loops
     p.ls[l] = xs
     if n.d & F_ARROW != 0 and len(xs) == 1 and p.n[xs[0]].k == RETURN and p.n[xs[0]].a >= 0:
         p.n[x].c = p.n[xs[0]].a
@@ -1157,6 +1242,15 @@ fn declared(p: P, x: int, out: mut [int]):       # the symbols a pattern declare
             pass
 
 fn statement_(p: mut P, m: mut Names, x: int, out: mut [int], tail: int):
+    k = p.n[x].k
+    if k == FOR or k == FORIN or k == FOROF or k == WHILE or k == DO:
+        m.loops += 1
+        statement_in(&p, &m, x, &out, tail)
+        m.loops -= 1
+    else:
+        statement_in(&p, &m, x, &out, tail)
+
+fn statement_in(p: mut P, m: mut Names, x: int, out: mut [int], tail: int):
     n = p.n[x]
     match n.k:
         EXPR:
@@ -1748,18 +1842,17 @@ fn statements(p: mut P, m: mut Names, xs: [int], own: bool, tail: int) [int]:
         statement_(&p, &m, x, &done, tail if i == len(xs) - 1 else 0)
         over = len(done) > 0 and jumps(p, done[len(done) - 1])
     r: [int] = []
-    if own:                                      # functions first: they're there from the start anyway
+    if own:                                      # (functions stay where they are: together they'd compress worse)
         for x in done:
             k = p.n[x].k
             if k == DIRECTIVE or k == IMPORT:
                 r.push(x)
-        for x in done:
-            if p.n[x].k == FUNC:
-                r.push(x)
     n = len(r)
     for x in done:
         k = p.n[x].k
-        if not own or (k != DIRECTIVE and k != IMPORT and k != FUNC):
+        if k == EMPTY:                           # (function_here took it)
+            continue
+        if not own or (k != DIRECTIVE and k != IMPORT):
             push(&p, &m, &r, x)
     if tail != 0:
         while len(r) > n and is_tail(p, r[len(r) - 1], tail):

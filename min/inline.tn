@@ -280,3 +280,21 @@ fn nothing(p: mut P, at: int) int:               # void 0
     z = atom(&p, "0")
     y = node(&p, NUM, z, 0, 0, 0, 0, -1, at)
     return mk(&p, UNARY, W_VOID, y, 0, 0)
+
+# x is a name: a function that is only used here is written here. Not when that would make it more often than now: in a loop,
+# or in another function than the one it is declared in.
+fn function_here(p: mut P, m: mut Names, x: int) int:
+    if not m.apart or m.loops > 0 or p.n[x].k != NAME or p.n[x].a < 0:
+        return x
+    y = p.n[x].a
+    q = m.y[y]
+    if q.kind != S_FUNC or q.uses != 1 or q.decls != 1 or q.writes > 0 or q.keep or q.stay or q.caught or q.def < 0 or p.n[q.def].k != FUNC:
+        return x
+    n = p.n[q.def]
+    n.a = -1
+    n.d = n.d & (F_ASYNC + F_GEN)
+    p.n[q.def].k = EMPTY
+    m.y[y].uses = 0
+    m.more = true
+    p.n.push(n)
+    return len(p.n) - 1
