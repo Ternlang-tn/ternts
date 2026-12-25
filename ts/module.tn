@@ -828,14 +828,14 @@ fn export_star(p: mut P, start: int):
         if p.interop:
             here = p.ts
             need_star(&p, here)
-            put(&p, "exports" + xname(ns) + " = __importStar(require(" + spec + "));")
+            put(&p, "exports" + xname(ns) + " = __importStar(" + p.req + "(" + spec + "));")
         else:
-            put(&p, "exports" + xname(ns) + " = require(" + spec + ");")
+            put(&p, "exports" + xname(ns) + " = " + p.req + "(" + spec + ");")
     else:
         p.helpers = p.helpers | H_EXPORT_STAR | H_CREATE_BINDING
         if p.xstar_at < 0:
             p.xstar_at = p.ts
-        put(&p, "__exportStar(require(" + spec + "), exports);")
+        put(&p, "__exportStar(" + p.req + "(" + spec + "), exports);")
 
 # export { a, b as c } [from "x"]
 fn export_list(p: mut P, start: int):
@@ -921,7 +921,7 @@ fn export_list(p: mut P, start: int):
                 put(&p, ";")
             return
         var = module_var(&p, spec, -1)
-        text = "var " + var + " = require(" + spec + ");"
+        text = "var " + var + " = " + p.req + "(" + spec + ");"
         for i in 0..len(locals):
             add_export_name(&p, names[i])
             if names[i] == "default":

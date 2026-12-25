@@ -303,7 +303,7 @@ fn import_text(p: mut P, idx: int) str:
     if im.side:
         if p.esm:
             return "import " + im.spec + ";"
-        text = "require(" + im.spec + ");"
+        text = p.req + "(" + im.spec + ");"
     elif im.kind == 1 and p.esm and not p.preserve:
         if im.used or p.verbatim:                # module node16+, an ES module file: createRequire
             if p.cr_name == "":
@@ -313,14 +313,14 @@ fn import_text(p: mut P, idx: int) str:
             text = "const " + im.var + " = " + p.cr_name + "(" + im.spec + ");"
     elif im.kind == 1:
         if im.exported:
-            text = "exports." + im.var + " = require(" + im.spec + ");"
+            text = "exports." + im.var + " = " + p.req + "(" + im.spec + ");"
         elif im.used or p.verbatim:
-            text = "const " + im.var + " = require(" + im.spec + ");"
+            text = "const " + im.var + " = " + p.req + "(" + im.spec + ");"
     elif im.kind == 2:
         if im.used or p.verbatim or (im.top and not p.is_module):
             text = "var " + im.var + " = " + im.spec + ";"
     elif im.used or im.after != "" or p.verbatim:
-        req = "require(" + im.spec + ")"
+        req = p.req + "(" + im.spec + ")"
         star = req
         if p.interop:
             star = "__importStar(" + req + ")"

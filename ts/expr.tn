@@ -1311,7 +1311,7 @@ fn import_expr(p: mut P):
         p.is_module = true                       # import.meta makes the file a module (tsc)
     if n.tok == T_OP and n.op == 46 and not p.esm and p.import_meta_cjs and import_meta_cjs(&p):
         return
-    if n.tok == T_OP and n.op == 40 and (p.esm or p.node_module):
+    if n.tok == T_OP and n.op == 40 and (p.esm or p.node_module or p.keep_dynamic):
         next(&p)
         args(&p)
         return
@@ -1320,6 +1320,15 @@ fn import_expr(p: mut P):
         next(&p)
         emit_to(&p, a)
         skip_ts(&p)
+        if p.wrap == WRAP_AMD:                   # (AMD's own require takes a list)
+            put(&p, "new Promise((_$resolve, _$reject) => require([")
+            assign(&p, false)
+            if p.interop:
+                need_star(&p, a)
+                close_import_call(&p, "], (m) => _$resolve(__importStar(m)), _$reject))")
+            else:
+                close_import_call(&p, "], _$resolve, _$reject))")
+            return
         if p.tok == T_STR:
             n2 = peek_tok(&p)
             if n2.tok == T_OP and (n2.op == 41 or n2.op == 44):
@@ -1361,7 +1370,12 @@ fn import_meta_cjs(p: mut P) bool:
     next(&p)
     prop = tok_text(&p)
     text = ""
-    if prop == "url":
+    if p.wrap == WRAP_AMD:
+        text = {"url": "new URL(" + MODULE + ".uri, document.baseURI).href", "dirname": "require.toUrl(\".\")", "filename": MODULE + ".uri.split(\"/\").pop()", "resolve": "require.toUrl"}.get(prop, "")
+        if text == "":
+            restore(&p, s)
+            return false
+    elif prop == "url":
         text = "require(\"url\").pathToFileURL(__filename).toString()"
     elif prop == "dirname":
         text = "__dirname"

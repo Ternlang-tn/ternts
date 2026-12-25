@@ -1,0 +1,160 @@
+# CommonJS output as UMD or AMD: the file becomes a function that is given what it imports. While the output is made, imports
+# are read with a stand-in for `require` (DEP); here each becomes a parameter. The source's own `require` calls stay.
+
+const WRAP_UMD = 1
+const WRAP_AMD = 2
+const DEP = "_$require"
+const RESULT = "_$exports = "                    # `export = x`, always last
+const MODULE = "_$module"                        # AMD's `module`, for import.meta.url
+
+struct Deps:
+    specs, params, texts: [str]                  # what is imported, the parameters' names, and the specs as they're written
+    taken: {str: bool}
+
+# kind: WRAP_UMD, WRAP_AMD; id: AMD's name for this module, or ""; name: the global that a UMD module becomes where there are
+# neither modules nor AMD; globals: what the modules it imports are called there, when that isn't made from their names.
+fn wrapped(r: Output, kind: int, id: str, name: str, globals: {str: str}) Output:
+    head = r.head
+    code = r.code
+    top = ""
+    if head.starts_with("#!"):
+        e = head.find("\n")
+        top = head[..e + 1]
+        head = head[e + 1..]
+    d = Deps([], [], [], source_idents(head + code))
+    head = with_params(head, &d)
+    code = with_params(code, &d)
+    returns = false
+    k = last_of(code, "\n" + RESULT)
+    if k >= 0:
+        returns = true
+        code = code[..k + 1] + "return " + code[k + 1 + len(RESULT)..]
+    deps: [str] = []                             # in the order of the function's parameters
+    names: [str] = []
+    if kind == WRAP_AMD:
+        deps.push("\"require\"")
+        names.push("require")
+        if code.contains(MODULE):
+            deps.push("\"module\"")
+            names.push(MODULE)
+    exports = head.contains("Object.defineProperty(exports, \"__esModule\"")
+    if exports:
+        deps.push("\"exports\"")
+        names.push("exports")
+    for i in 0..len(d.specs):
+        deps.push(d.texts[i])
+        names.push(d.params[i])
+    list_ = "[" + ", ".join(deps) + "]"
+    open = "function (" + ", ".join(names) + ") {\n"
+    if kind == WRAP_AMD:
+        said = js_string(id) + ", " if id != "" else ""
+        return Output(top + "define(" + said + list_ + ", " + open + head, code + "\n});\n", r.err)
+    here: [str] = []
+    there: [str] = []
+    if exports:
+        here.push("exports")
+        there.push("global" + member(global_name(name)) + " = {}")
+    for i in 0..len(d.specs):
+        here.push("require(" + d.texts[i] + ")")
+        there.push("global" + (globals_path(globals[d.specs[i]]) if d.specs[i] in globals else member(global_name(d.specs[i]))))
+    o = "(function (global, factory) {\n    if (typeof module === \"object\" && typeof module.exports === \"object\") "
+    o += ("module.exports = " if returns else "") + "factory(" + ", ".join(here) + ");\n"
+    o += "    else if (typeof define === \"function\" && define.amd) define(" + list_ + ", factory);\n"
+    o += "    else if (global = typeof globalThis !== \"undefined\" ? globalThis : global || self) "
+    o += ("global" + member(global_name(name)) + " = " if returns else "") + "factory(" + ", ".join(there) + ");\n"
+    return Output(top + o + "})(this, " + open + head, code + "\n});\n", r.err)
+
+# s with `DEP("a")` as a parameter's name.
+fn with_params(s: str, d: mut Deps) str:
+    out: [str] = []
+    at = 0
+    k = s.find(DEP + "(")
+    while k >= 0:
+        a = k + len(DEP) + 1
+        q = s.byte(a)
+        e = a + 1
+        while e < len(s) and s.byte(e) != q:
+            e += 2 if s.byte(e) == 92 else 1
+        text = s[a..e + 1]
+        t = toks(text)
+        spec = t_str(text, t, 0)
+        i = 0
+        while i < len(d.specs) and d.specs[i] != spec:
+            i += 1
+        if i == len(d.specs):
+            base = "_" + word_of(last_part(spec))
+            name = base
+            n = 1
+            while name in d.taken:
+                name = base + "_" + str(n)
+                n += 1
+            d.taken[name] = true
+            d.specs.push(spec)
+            d.texts.push(text)
+            d.params.push(name)
+        out.push(s[at..k])
+        out.push(d.params[i])
+        at = e + 1
+        while at < len(s) and s.byte(at) != 41:
+            at += 1
+        at += 1
+        k = s.find_from(DEP + "(", at)
+    out.push(s[at..])
+    return "".join(out)
+
+fn last_part(spec: str) str:
+    return spec[last_of(spec, "/") + 1..]
+
+fn last_of(s: str, what: str) int:
+    r = -1
+    k = s.find(what)
+    while k >= 0:
+        r = k
+        k = s.find_from(what, k + 1)
+    return r
+
+fn word_of(s: str) str:                          # what of it can be in a name
+    out = ""
+    for i in 0..len(s):
+        c = s.byte(i)
+        out += s[i..i + 1] if (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) else "_"
+    return out
+
+# "../some-module" is someModule there, as SWC has it: lower case but for a word's first letter; a word starts after a number,
+# after what's no letter, and at a capital after a small letter.
+fn global_name(spec: str) str:
+    s = last_part(spec)
+    out = ""
+    fresh = false
+    seen = false
+    small = false                                # was the last one a small letter?
+    for i in 0..len(s):
+        c = s.byte(i)
+        upper = c >= 65 and c <= 90
+        lower_ = (c >= 97 and c <= 122) or c >= 128
+        if c >= 48 and c <= 57:
+            seen = true
+            fresh = true
+            out += s[i..i + 1]
+        elif not upper and not lower_:
+            fresh = fresh or seen
+        elif fresh or (small and upper):
+            seen = true
+            fresh = false
+            out += s[i..i + 1].upper()           # (`small` stays: every capital of aBC starts a word)
+        else:
+            seen = true
+            small = lower_
+            out += s[i..i + 1].lower()
+    return out
+
+fn member(name: str) str:
+    if name != "" and is_simple_name(name):
+        return "." + name
+    return "[" + js_string(name) + "]"
+
+fn globals_path(path: str) str:                  # "A.b": as it's written, when it can be
+    out = ""
+    for part in path.split("."):
+        out += member(part)
+    return out

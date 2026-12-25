@@ -61,6 +61,25 @@ export async function runSwc() {
     const few = ['/*! licence\n * two lines */', '/* @license X */'], all = [...few, '/*#__PURE__*/', '/* webpackChunkName: "b" */', '/* @vite-ignore */', '/* istanbul ignore next */'];
     return is(found(go(src, {}, es).code), all) || is(found(go(src, {}, { ...es, minify: true }).code), few) || is(found(go(src, { minify: { compress: true, mangle: true } }, { ...es, minify: true }).code), []) || is(/import\(\/\* webpackChunkName: "b" \*\/ '.\/b'\)/.test(go(src, {}, es).code), true);
   });
+  await test('UMD and AMD', () => {
+    const dep = { __esModule: true, default: 'd', x: (v) => [v] }, fn = () => 'called', mods = { './dep': dep, 'some-lib/fn': fn };
+    const run = (type, host, src, more) => {                     // as Node, an AMD loader or a page without either has it
+      const code = go(src, { transform: { react: {} } }, { filename: 'src/my-mod.ts', module: { type, ...more } }).code, g = { console }, need = (id, then) => Array.isArray(id) ? then(...id.map((k) => mods[k])) : mods[id];
+      let made;
+      if (host === 'node') Object.assign(g, { module: { exports: {} }, require: need }), g.exports = g.module.exports;
+      if (host === 'amd') (g.define = (...a) => { const f = a.pop(), e = {}; made = f(...a.pop().map((d) => d === 'exports' ? e : d === 'require' ? need : mods[d])) || e; if (a[0]) made.id = a[0]; }).amd = {};
+      if (host === 'page') Object.assign(g, { dep, fn, Other: { fn: () => 'other' } });
+      vm.runInNewContext(code, g);
+      return host === 'node' ? g.module.exports : host === 'amd' ? made : g.myMod;
+    };
+    const src = 'import d, { x as q } from "./dep"; import f from "some-lib/fn"; export { x } from "./dep"; const _dep = 1; export const all = [d, q(_dep), f(), typeof this];', want = '["d",[1],"called","undefined"]';
+    for (const [type, host] of [['umd', 'node'], ['umd', 'amd'], ['umd', 'page'], ['amd', 'amd']]) for (const minify of [false, true]) {
+      const m = run(type, host, src, {}), bad = is([JSON.stringify(m.all), Object.keys(m).sort(), m.x === dep.x], [want, ['all', 'x'], true]) || is(run(type, host, 'import f = require("some-lib/fn"); export = { f }', {}).f === fn, true);
+      if (bad) return `${type} as ${host}: ${bad}`;
+    }
+    return is([run('umd', 'page', src, { globals: { 'some-lib/fn': 'Other.fn' } }).all[2], run('amd', 'amd', '/// <amd-module name="A"/>\nexport const a = 1', {}).id, run('amd', 'amd', 'export const a = 1', { moduleId: 'B' }).id], ['other', 'A', 'B'])
+      || is(['umd', 'amd', 'commonjs'].map((type) => /import\("x"\)/.test(go('import("x")', {}, { module: { type, ignoreDynamic: type === 'commonjs' } }).code)), [true, false, true]);
+  });
   await test('the #! line stays first', () => {
     const src = '#!/usr/bin/env node\nimport a from "a"; a();';
     const first = (o, more) => go(src, o, { module: { type: 'commonjs' }, ...more }).code.split('\n')[0];
@@ -109,7 +128,7 @@ export async function runSwc() {
     const src = 'interface A { b: number }\nexport function f(first: A) {\n  return first.b;\n}', r = go(src, { minify: { compress: true, mangle: true } }, { minify: true, sourceMaps: true, module: { type: 'es6' } }), e = new SourceMap(JSON.parse(r.map)).findEntry(0, r.code.indexOf('e.b'));
     return is([e.originalLine, e.originalColumn, JSON.parse(r.map).sources], [2, 9, ['a.ts']]);
   });
-  for (const [what, jsc, more] of [['es5', { target: 'es5' }], ['plugins', { experimental: { plugins: [['x', {}]] } }], ['env.mode', { target: undefined }, { env: { targets: { chrome: '100' }, mode: 'usage' } }], ['needs ES5', { target: undefined }, { env: { targets: { ie: '11' } } }], ['is not known', { target: undefined }, { env: { targets: { rhino: '1' } } }], ['together', {}, { env: { targets: { node: '18' } } }], ['umd', {}, { module: { type: 'umd' } }]]) await test('refuses ' + what, () => refuses(what, () => go('1', jsc, more)));
+  for (const [what, jsc, more] of [['es5', { target: 'es5' }], ['plugins', { experimental: { plugins: [['x', {}]] } }], ['env.mode', { target: undefined }, { env: { targets: { chrome: '100' }, mode: 'usage' } }], ['needs ES5', { target: undefined }, { env: { targets: { ie: '11' } } }], ['is not known', { target: undefined }, { env: { targets: { rhino: '1' } } }], ['together', {}, { env: { targets: { node: '18' } } }], ['systemjs', {}, { module: { type: 'systemjs' } }]]) await test('refuses ' + what, () => refuses(what, () => go('1', jsc, more)));
   await test('refuses the rest', async () => { const said = []; for (const k of ['parse', 'bundle', 'print']) await swc[k]('a').catch((e) => said.push(e.message.includes('not supported'))); return is(said, [true, true, true]) || refuses('not supported', () => swc.parseSync('a')); });
   return res;
 }

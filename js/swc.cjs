@@ -111,8 +111,14 @@ function globals(g) {
   return Object.keys(defs).length + Object.keys(kinds).length ? { defs, kinds } : undefined;
 }
 
+// `/// <amd-module name="x"/>` among the comments a file begins with
+function amdName(src) {
+  const top = /^(?:\s+|\/\/.*|\/\*[^]*?\*\/)*/.exec(src)[0];
+  return [...top.matchAll(/^\s*\/\/\/\s*<amd-module\s+name\s*=\s*(["'])(.*?)\1/gm)].map((m) => m[2]).pop() || '';
+}
+
 // ---- SWC's options as ternts takes them: a tsconfig's
-function translated(c, file) {
+function translated(c, file, src) {
   const jsc = c.jsc || {}, t = jsc.transform || {}, react = t.react || {}, mod = c.module || {}, parser = jsc.parser || {};
   const names = (x) => Object.keys(x || {}).length > 0;
   if (c.env && jsc.target) cannot('`env` and `jsc.target` cannot be used together');
@@ -124,23 +130,25 @@ function translated(c, file) {
   const target = String(jsc.target || (c.env ? yearOf(c.env, c.cwd) : 'es2015')).toLowerCase();           // (SWC's own default is ES5)
   if (!TARGETS.includes(target)) cannot(`target ${target} is not supported; the oldest is es2015`);
   const type = mod.type || 'es6';
-  if (type !== 'commonjs' && type !== 'es6' && type !== 'nodenext') cannot(`\`module.type\` ${type} is not supported`);
+  if (!['commonjs', 'es6', 'nodenext', 'umd', 'amd'].includes(type)) cannot(`\`module.type\` ${type} is not supported`);
+  const esm = type === 'es6' || type === 'nodenext', script = c.isModule !== undefined && c.isModule !== true;
   if (mod.lazy) cannot('`module.lazy` is not supported');
   const runtime = react.runtime || 'classic';
   const compilerOptions = {
     target: target === 'es2023' || target === 'es2024' ? 'es2022' : target,
-    module: type === 'commonjs' ? 'commonjs' : 'esnext',
+    module: esm ? 'esnext' : 'commonjs',
     esModuleInterop: !mod.noInterop && mod.importInterop !== 'none',
     useDefineForClassFields: t.useDefineForClassFields !== false,
     experimentalDecorators: !!t.legacyDecorator, emitDecoratorMetadata: !!t.decoratorMetadata,
     verbatimModuleSyntax: !!t.verbatimModuleSyntax, strictNullChecks: true,
-    alwaysStrict: type === 'commonjs' && mod.strictMode !== false,
+    alwaysStrict: !esm && mod.strictMode !== false,
     jsx: runtime === 'preserve' ? 'preserve' : runtime === 'classic' ? 'react' : react.development ? 'react-jsxdev' : 'react-jsx',
     jsxImportSource: react.importSource || 'react',
     jsxFactory: react.pragma || 'React.createElement', jsxFragmentFactory: react.pragmaFrag || 'React.Fragment',
   };
   const types = parser.syntax === 'typescript', jsx = (types ? parser.tsx : parser.jsx) || /\.[jt]sx$/.test(file);
-  return { compilerOptions, esm: type !== 'commonjs', importMetaCjs: type === 'commonjs' && !mod.preserveImportMeta, jestHoist: !!(t.hidden && t.hidden.jest), ext: types ? (jsx ? '.tsx' : '.ts') : jsx ? '.jsx' : '.js', sourceMaps: c.sourceMaps, refresh, defs: globals(t.optimizer && t.optimizer.globals) };
+  const wrap = script ? undefined : type === 'umd' ? { kind: 1, name: path.parse(file).name, globals: mod.globals || {} } : type === 'amd' ? { kind: 2, id: mod.moduleId || amdName(src) } : undefined;
+  return { compilerOptions, esm, wrap, keepDynamic: type === 'umd' || !!mod.ignoreDynamic, importMetaCjs: (type === 'commonjs' || type === 'amd') && !mod.preserveImportMeta, jestHoist: !!(t.hidden && t.hidden.jest), ext: types ? (jsx ? '.tsx' : '.ts') : jsx ? '.jsx' : '.js', sourceMaps: c.sourceMaps, refresh, defs: globals(t.optimizer && t.optimizer.globals) };
 }
 
 // ---- minifying: SWC's options as min/min.tn's Ask
@@ -296,9 +304,9 @@ function transformSync(src, options = {}) {
   const file = path.resolve(options.cwd || process.cwd(), options.filename || 'input.js');
   const c = configured(options, file);
   if (c === null) throw new Error(`cannot process file because it's ignored by .swcrc: ${file}`);
-  const o = translated(c, file), name = path.basename(file), as = name.replace(/\.[cm]?[jt]sx?$/, '') + o.ext;     // (what the parser is told, not the file's name)
+  const o = translated(c, file, src), name = path.basename(file), as = name.replace(/\.[cm]?[jt]sx?$/, '') + o.ext;     // (what the parser is told, not the file's name)
   let r;
-  try { r = transpiler({ compilerOptions: o.compilerOptions, jestHoist: o.jestHoist, importMetaCjs: o.importMetaCjs, defs: o.defs, refresh: o.refresh, minify: askedOf(c, src) }).transform(src, as, { esm: o.esm, sourceMap: !!o.sourceMaps, rename: renames(src, file, c) }); }
+  try { r = transpiler({ compilerOptions: o.compilerOptions, jestHoist: o.jestHoist, importMetaCjs: o.importMetaCjs, wrap: o.wrap, keepDynamic: o.keepDynamic, defs: o.defs, refresh: o.refresh, minify: askedOf(c, src) }).transform(src, as, { esm: o.esm, sourceMap: !!o.sourceMaps, rename: renames(src, file, c) }); }
   catch (e) { throw e instanceof SyntaxError && e.message.startsWith(as + ':') ? Object.assign(new SyntaxError((options.filename || name) + e.message.slice(as.length)), { code: 'GenericFailure' }) : e; }
   if (!o.sourceMaps) return { code: r.code };
   const map = { ...r.map, sources: [c.sourceFileName || (options.filename ? options.filename : '<anon>')] };

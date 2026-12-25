@@ -35,6 +35,15 @@ export fn transpile(src: str, file: str, esm: bool, want_map: bool, options: str
                 r.code = ts.refreshed(r.code, esm, f.field("reg").str_or("$RefreshReg$"), f.field("sig").str_or("$RefreshSig$"))
             Err(e):
                 pass
+    if r.err == "" and o.wrap > 0 and not esm:
+        match json.parse(options):
+            Ok(v):
+                w = v.field("$wrap")
+                g: {str: str} = {}
+                _ = json.decode(json.dump(w.field("globals")), &g)
+                r = ts.wrapped(r, o.wrap, w.field("id").str_or(""), w.field("name").str_or(""), g)
+            Err(e):
+                pass
     code = r.head + r.code
     m = ""
     if r.err == "" and options.contains("\"$minify\":"):
@@ -75,6 +84,8 @@ fn opts_for(options: str, file: str) ts.Opts:
             flags.interop = v.field("$interop").bool_or(false)
             flags.strict = v.field("$strict").bool_or(false)
             flags.import_meta_cjs = v.field("$importMetaCjs").bool_or(false)
+            flags.wrap = v.field("$wrap").field("kind").int_or(0)
+            flags.keep_dynamic = v.field("$keepDynamic").bool_or(false)
             flags.jest_hoist = v.field("$jestHoist").bool_or(false)
             t = v.field("$target").str_or("")
             if t != "":

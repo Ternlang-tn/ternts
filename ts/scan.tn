@@ -296,7 +296,7 @@ fn renamed_imports(code: str, to: fn(str) str) str:
     for i in 1..len(t.kind):
         if t.kind[i] != T_STR:
             continue
-        call = t_op(t, i - 1, 40) and t_op(t, i + 1, 41) and not t_op(t, i - 3, 46) and (t_is(code, t, i - 2, "require") or t_is(code, t, i - 2, "import"))
+        call = t_op(t, i - 1, 40) and t_op(t, i + 1, 41) and not t_op(t, i - 3, 46) and (t_is(code, t, i - 2, "require") or t_is(code, t, i - 2, DEP) or t_is(code, t, i - 2, "import"))
         if not call and not t_is(code, t, i - 1, "from") and not t_is(code, t, i - 1, "import"):
             continue
         name = to(t_str(code, t, i))
