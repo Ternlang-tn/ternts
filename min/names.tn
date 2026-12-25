@@ -1,0 +1,529 @@
+# Whose name is it? Every NAME gets its symbol (Node.a), and symbols get new, short names.
+# Two things of one name may be taken for one symbol: they are renamed alike, so what meant either still does. It's never
+# the other way round. Where code can look names up by itself (a direct eval, `with`) what it could see keeps its name.
+
+const S_VAR = 0
+const S_LEX = 1
+const S_FUNC = 2
+const S_CLASS = 3
+const S_PARAM = 4
+const S_CATCH = 5
+const S_IMPORT = 6
+const S_SELF = 7                                 # the name a function or class expression has inside
+
+struct Scope:
+    up: int
+    fun: int                                     # the function's scope it is in (or itself)
+    at: {int: int}                               # atom -> symbol
+    own: [int]                                   # the symbols whose names are to be found here
+    seen: bool                                   # by eval or with
+    from_: {int: bool}                           # symbols of scopes around it that are used in here
+    catch_: bool                                 # it is for the parameter of a catch
+    args: bool                                   # a function that has `arguments`
+    close: bool                                  # it can't have names that the scope around it declares
+
+struct Sym:
+    name, scope, kind: int
+    uses, writes, decls: int                     # uses: all but its declarations
+    keep: bool                                   # its name, and it itself: something else may look for it
+    stay: bool                                   # its name only
+    def: int                                     # the DECL, FUNC or CLASS that makes it (one only), -1
+    short: int                                   # its new name: which of nth_name's
+
+struct Names:
+    s: [Scope]
+    y: [Sym]
+    free: {int: bool}                            # atoms of globals
+    strict: bool
+    whole: bool                                  # the file's own top level may be changed too
+    sloppy: {int: bool}                          # names of functions in blocks of sloppy code: left alone
+    waits: bool                                  # in an async generator, where `return undefined` takes longer than `return`
+    more: bool                                   # squeeze.tn changed something that may allow more
+    ask: Ask
+
+fn new_scope(m: mut Names, up: int, is_fun: bool) int:
+    id = len(m.s)
+    m.s.push(Scope(up, id if is_fun else m.s[up].fun, {}, [], false, {}, false, false, false))
+    return id
+
+fn declare(p: mut P, m: mut Names, x: int, scope: int, kind: int, def: int) int:
+    t = p.n[x].t
+    y = m.s[scope].at.get(t, -1)
+    if y < 0 and kind == S_CATCH:                # (catch (e) { var e }: the var's value goes to the parameter)
+        y = m.s[m.s[scope].fun].at.get(t, -1)
+        if y >= 0:
+            m.s[scope].at[t] = y
+    if y < 0:
+        y = len(m.y)
+        m.y.push(Sym(t, scope, kind, 0, 0, 0, false, false, def, -1))
+        m.s[scope].at[t] = y
+        m.s[scope].own.push(y)
+    m.y[y].decls += 1
+    if m.y[y].decls > 1:
+        m.y[y].def = -1
+    p.n[x].a = y
+    return y
+
+fn declare_all(p: mut P, m: mut Names, x: int, scope: int, kind: int, def: int):      # the names in a pattern
+    if x < 0:
+        return
+    n = p.n[x]
+    match n.k:
+        NAME:
+            _ = declare(&p, &m, x, scope, kind, def)
+        ARRAY | OBJECT:
+            kids = p.ls[n.l]
+            for y in kids:
+                declare_all(&p, &m, y, scope, kind, -1)
+        PROP:
+            declare_all(&p, &m, n.b, scope, kind, -1)
+        SPREAD | ASSIGN:
+            declare_all(&p, &m, n.a, scope, kind, -1)
+        _:
+            pass
+
+# `var`s, wherever they are in a function's statements.
+fn hoist(p: mut P, m: mut Names, x: int, scope: int, top: bool):
+    if x < 0:
+        return
+    n = p.n[x]
+    match n.k:
+        VAR:
+            if n.d == V_VAR:
+                kids = p.ls[n.l]
+                for y in kids:
+                    t = p.n[y].a
+                    declare_all(&p, &m, t, scope, S_VAR, y if p.n[t].k == NAME else -1)
+        BLOCK | CASE | SWITCH:
+            kids = p.ls[n.l]
+            for y in kids:
+                hoist(&p, &m, y, scope, false)
+        IF:
+            hoist(&p, &m, n.b, scope, false)
+            hoist(&p, &m, n.c, scope, false)
+        FOR | FORIN | FOROF:
+            hoist(&p, &m, n.a, scope, false)
+            hoist(&p, &m, n.d, scope, false)
+        WHILE | DO | WITH:
+            hoist(&p, &m, n.d, scope, false)
+        LABEL | EXPORTDECL:
+            hoist(&p, &m, n.a, scope, top)
+        TRY:
+            hoist(&p, &m, n.a, scope, false)
+            hoist(&p, &m, n.c, scope, false)
+            hoist(&p, &m, n.d, scope, false)
+        FUNC:
+            if not top and not m.strict and n.a >= 0:
+                m.sloppy[p.n[n.a].t] = true
+        _:
+            pass
+
+# What a block's statements declare in it.
+fn declare_in(p: mut P, m: mut Names, xs: [int], scope: int):
+    for x0 in xs:
+        x = x0
+        while p.n[x].k == LABEL or p.n[x].k == EXPORTDECL or p.n[x].k == EXPORTDEF:
+            x = p.n[x].a
+        n = p.n[x]
+        match n.k:
+            VAR:
+                if n.d != V_VAR:
+                    kids = p.ls[n.l]
+                    for y in kids:
+                        t = p.n[y].a
+                        declare_all(&p, &m, t, scope, S_LEX, y if p.n[t].k == NAME else -1)
+            FUNC:
+                if n.d & F_DECL != 0 and n.a >= 0:
+                    _ = declare(&p, &m, n.a, scope, S_FUNC, x)
+            CLASS:
+                if n.d & F_DECL != 0 and n.a >= 0:
+                    _ = declare(&p, &m, n.a, scope, S_CLASS, x)
+            IMPORT:
+                declare_all(&p, &m, n.a, scope, S_IMPORT, -1)
+                declare_all(&p, &m, n.b, scope, S_IMPORT, -1)
+                if n.l >= 0:
+                    kids = p.ls[n.l]
+                    for y in kids:
+                        t = p.n[y].a
+                        declare_all(&p, &m, t, scope, S_IMPORT, -1)
+            _:
+                pass
+
+fn look(p: mut P, m: mut Names, x: int, scope: int, writes: bool):
+    t = p.n[x].t
+    s = scope
+    while s >= 0:
+        y = m.s[s].at.get(t, -1)
+        if y >= 0:
+            p.n[x].a = y
+            m.y[y].uses += 1
+            used_from(&m, y, scope)
+            if writes:
+                m.y[y].writes += 1
+            return
+        if m.s[s].args and t == W_ARGUMENTS:
+            break
+        s = m.s[s].up
+    p.n[x].a = -1
+    m.free[t] = true
+
+fn used_from(m: mut Names, y: int, scope: int):  # a symbol is used in a scope
+    s = scope
+    d = m.y[y].scope
+    while s >= 0 and s != d and not (y in m.s[s].from_):
+        m.s[s].from_[y] = true
+        s = m.s[s].up
+
+fn seen_from(m: mut Names, scope: int):
+    s = scope
+    while s >= 0:
+        m.s[s].seen = true
+        s = m.s[s].up
+
+fn walk_all(p: mut P, m: mut Names, l: int, scope: int):
+    if l >= 0:
+        kids = p.ls[l]
+        for x in kids:
+            walk(&p, &m, x, scope)
+
+fn here_all(p: P, m: mut Names, x: int, scope: int):         # a `var` may be written in a block of the scope that has it
+    n = p.n[x]
+    match n.k:
+        NAME:
+            if n.a >= 0:
+                used_from(&m, n.a, scope)
+        ARRAY | OBJECT:
+            for y in p.ls[n.l]:
+                here_all(p, &m, y, scope)
+        PROP:
+            here_all(p, &m, n.b, scope)
+        SPREAD | ASSIGN:
+            here_all(p, &m, n.a, scope)
+        _:
+            pass
+
+fn target(p: mut P, m: mut Names, x: int, scope: int):       # what is assigned to
+    if x < 0:
+        return
+    n = p.n[x]
+    match n.k:
+        NAME:
+            look(&p, &m, x, scope, true)
+        ARRAY | OBJECT:
+            kids = p.ls[n.l]
+            for y in kids:
+                target(&p, &m, y, scope)
+        PROP:
+            if n.d & P_COMPUTED != 0:
+                walk(&p, &m, n.a, scope)
+            target(&p, &m, n.b, scope)
+        SPREAD:
+            target(&p, &m, n.a, scope)
+        ASSIGN:
+            target(&p, &m, n.a, scope)
+            walk(&p, &m, n.b, scope)
+        _:
+            walk(&p, &m, x, scope)
+
+fn pattern(p: mut P, m: mut Names, x: int, scope: int):      # one that declares: only its values and keys are uses
+    if x < 0:
+        return
+    n = p.n[x]
+    match n.k:
+        ARRAY | OBJECT:
+            kids = p.ls[n.l]
+            for y in kids:
+                pattern(&p, &m, y, scope)
+        PROP:
+            if n.d & P_COMPUTED != 0:
+                walk(&p, &m, n.a, scope)
+            pattern(&p, &m, n.b, scope)
+        SPREAD:
+            pattern(&p, &m, n.a, scope)
+        ASSIGN:
+            pattern(&p, &m, n.a, scope)
+            walk(&p, &m, n.b, scope)
+        _:
+            pass
+
+fn strict_body(p: P, l: int) bool:
+    for x in p.ls[l]:
+        if p.n[x].k != DIRECTIVE:
+            return false
+        if p.names[p.n[x].t] == "use strict":
+            return true
+    return false
+
+fn walk_function(p: mut P, m: mut Names, x: int, scope0: int):
+    n = p.n[x]
+    was = m.strict
+    scope = scope0
+    if n.a >= 0 and n.d & F_DECL == 0:
+        scope = new_scope(&m, scope, false)
+        _ = declare(&p, &m, n.a, scope, S_SELF, x)
+    f = new_scope(&m, scope, true)
+    m.s[f].args = n.d & F_ARROW == 0
+    simple = true
+    kids = p.ls[n.l]
+    for y in kids:
+        declare_all(&p, &m, y, f, S_PARAM, -1)
+        simple = simple and p.n[y].k == NAME
+    if n.d & F_EXPR == 0 and strict_body(p, p.n[n.c].l):
+        m.strict = true
+    b = f
+    if not simple:                               # its body's names aren't there for the defaults
+        kids = p.ls[n.l]
+        for y in kids:
+            pattern(&p, &m, y, f)
+        if n.d & F_EXPR == 0:
+            b = new_scope(&m, f, true)
+            m.s[b].close = true
+            params = m.s[f].at
+            for t, y in params:               # (but a var of a parameter's name starts as that)
+                m.s[b].at[t] = y
+    if n.d & F_EXPR != 0:
+        walk(&p, &m, n.c, b)
+    else:
+        l = p.n[n.c].l
+        kids = p.ls[l]
+        for y in kids:
+            hoist(&p, &m, y, b, true)
+        inner = p.ls[l]
+        declare_in(&p, &m, inner, b)
+        walk_all(&p, &m, l, b)
+    m.strict = was
+
+fn walk(p: mut P, m: mut Names, x: int, scope: int):
+    if x < 0:
+        return
+    n = p.n[x]
+    match n.k:
+        NAME:
+            look(&p, &m, x, scope, false)
+        ARRAY | OBJECT | TPL | SEQ:
+            walk_all(&p, &m, n.l, scope)
+        PROP | METHOD | FIELD:
+            if n.d & P_COMPUTED != 0:
+                walk(&p, &m, n.a, scope)
+            if n.k == FIELD and n.b >= 0:
+                s = new_scope(&m, scope, true)
+                walk(&p, &m, n.b, s)
+            else:
+                walk(&p, &m, n.b, scope)
+        FUNC:
+            walk_function(&p, &m, x, scope)
+        CLASS:
+            was = m.strict
+            m.strict = true
+            s = scope
+            if n.a >= 0 and n.d & F_DECL == 0:
+                s = new_scope(&m, scope, false)
+                _ = declare(&p, &m, n.a, s, S_SELF, x)
+            walk(&p, &m, n.b, s)
+            walk_all(&p, &m, n.l, s)
+            m.strict = was
+        STATIC:
+            s = new_scope(&m, scope, true)
+            l = p.n[n.c].l
+            kids = p.ls[l]
+            for y in kids:
+                hoist(&p, &m, y, s, true)
+            inner = p.ls[l]
+            declare_in(&p, &m, inner, s)
+            walk_all(&p, &m, l, s)
+        UPDATE:
+            target(&p, &m, n.a, scope)
+        ASSIGN:
+            target(&p, &m, n.a, scope)
+            walk(&p, &m, n.b, scope)
+        CALL | NEW:
+            walk(&p, &m, n.a, scope)
+            walk_all(&p, &m, n.l, scope)
+            if n.k == CALL and p.n[n.a].k == NAME and p.n[n.a].t == W_EVAL and p.n[n.a].a < 0:
+                seen_from(&m, scope)
+        DECL:
+            here_all(p, &m, n.a, scope)
+            if p.n[n.a].k != NAME:
+                pattern(&p, &m, n.a, scope)
+            walk(&p, &m, n.b, scope)
+        VAR:
+            walk_all(&p, &m, n.l, scope)
+        BLOCK:
+            s = new_scope(&m, scope, false)
+            m.s[s].close = m.s[scope].catch_
+            inner = p.ls[n.l]
+            declare_in(&p, &m, inner, s)
+            walk_all(&p, &m, n.l, s)
+        IF | COND:
+            walk(&p, &m, n.a, scope)
+            walk(&p, &m, n.b, scope)
+            walk(&p, &m, n.c, scope)
+        FOR | FORIN | FOROF:
+            s = new_scope(&m, scope, false)
+            if n.a >= 0:
+                declare_in(&p, &m, [n.a], s)
+            if n.k == FOR:
+                walk(&p, &m, n.a, s)
+                walk(&p, &m, n.b, s)
+                walk(&p, &m, n.c, s)
+            else:
+                walk(&p, &m, n.b, s)
+                if p.n[n.a].k == VAR:
+                    walk(&p, &m, n.a, s)
+                    y = p.n[p.ls[p.n[n.a].l][0]].a
+                    if p.n[y].k == NAME:         # (it gets values without one written)
+                        m.y[p.n[y].a].writes += 1
+                else:
+                    target(&p, &m, n.a, s)
+            walk(&p, &m, n.d, s)
+        WHILE | DO:
+            walk(&p, &m, n.a, scope)
+            walk(&p, &m, n.d, scope)
+        SWITCH:
+            walk(&p, &m, n.a, scope)
+            s = new_scope(&m, scope, false)
+            kids = p.ls[n.l]
+            for y in kids:
+                inner = p.ls[p.n[y].l]
+                declare_in(&p, &m, inner, s)
+            walk_all(&p, &m, n.l, s)
+        CASE:
+            walk(&p, &m, n.a, scope)
+            walk_all(&p, &m, n.l, scope)
+        TRY:
+            walk(&p, &m, n.a, scope)
+            if n.c >= 0:
+                s = new_scope(&m, scope, false)
+                m.s[s].catch_ = true
+                declare_all(&p, &m, n.b, s, S_CATCH, -1)
+                pattern(&p, &m, n.b, s)
+                walk(&p, &m, n.c, s)
+            walk(&p, &m, n.d, scope)
+        WITH:
+            walk(&p, &m, n.a, scope)
+            s = new_scope(&m, scope, false)
+            seen_from(&m, s)
+            walk(&p, &m, n.d, s)
+        IMPORT | EXPORTALL | DIRECTIVE | BREAK | CONTINUE:
+            pass
+        EXPORT:
+            if n.t < 0:
+                kids = p.ls[n.l]
+                for y in kids:
+                    t = p.n[y].a
+                    walk(&p, &m, t, scope)
+        MEMBER | UNARY | SPREAD | YIELD | AWAIT | PAREN | EXPR | RETURN | THROW | LABEL | EXPORTDEF | EXPORTDECL:
+            walk(&p, &m, n.a, scope)
+        BINARY | INDEX | TAGGED:
+            walk(&p, &m, n.a, scope)
+            walk(&p, &m, n.b, scope)
+        _:
+            pass
+
+fn resolve(p: mut P, root: int, whole: bool, ask: Ask) Names:
+    m = Names([], [], {}, p.module or strict_body(p, p.n[root].l), whole, {}, false, false, ask)
+    m.s.push(Scope(-1, 0, {}, [], false, {}, false, false, false))
+    l = p.n[root].l
+    tops = p.ls[l]
+    for x in tops:
+        hoist(&p, &m, x, 0, true)
+    inner = p.ls[l]
+    declare_in(&p, &m, inner, 0)
+    walk_all(&p, &m, l, 0)
+    for x in p.ls[l]:                            # what `export const a` declares is known by that name
+        if p.n[x].k == EXPORTDECL:
+            d = p.n[p.n[x].a]
+            if d.k == VAR:
+                kids = p.ls[d.l]
+                for y in kids:
+                    keep_names(p, &m, p.n[y].a)
+            else:
+                keep_names(p, &m, d.a)
+        elif p.n[x].k == EXPORTDEF:
+            d = p.n[p.n[x].a]
+            if (d.k == FUNC or d.k == CLASS) and d.a >= 0 and d.d & F_DECL != 0:
+                m.y[p.n[d.a].a].uses += 1
+    for i in 0..len(m.y):
+        s = m.y[i].scope
+        if m.s[s].seen or (s == 0 and not whole) or (m.y[i].name in m.sloppy) or m.y[i].name == W_ARGUMENTS:
+            m.y[i].keep = true
+        if ask.keep_fns or ask.keep_classes or len(ask.reserved) > 0:
+            k = m.y[i].kind
+            d = m.y[i].def
+            if d >= 0 and k != S_FUNC and k != S_CLASS and k != S_SELF and p.n[d].k == DECL and p.n[d].b >= 0:
+                d = p.n[d].b                     # (const A = class {}: that's its name)
+            if d >= 0 and ((ask.keep_fns and p.n[d].k == FUNC) or (ask.keep_classes and p.n[d].k == CLASS)):
+                m.y[i].stay = true
+            if p.names[m.y[i].name] in ask.reserved:
+                m.y[i].stay = true
+    return m
+
+fn keep_names(p: P, m: mut Names, x: int):
+    if x < 0:
+        return
+    match p.n[x].k:
+        NAME:
+            m.y[p.n[x].a].keep = true
+            m.y[p.n[x].a].uses += 1
+        ARRAY | OBJECT:
+            for y in p.ls[p.n[x].l]:
+                keep_names(p, &m, y)
+        PROP:
+            keep_names(p, &m, p.n[x].b)
+        SPREAD | ASSIGN:
+            keep_names(p, &m, p.n[x].a)
+        _:
+            pass
+
+const LETTERS = "etnrisouaflchpdvmgybwESxTNCkLAOM_DPHBjFIqRUzWXV$JKQGYZ0516372984"
+
+fn nth_name(i0: int) str:
+    i = i0
+    out = LETTERS[i % 54..i % 54 + 1]
+    i = i / 54
+    while i > 0:
+        i -= 1
+        out += LETTERS[i % 64..i % 64 + 1]
+        i = i / 64
+    return out
+
+# Every symbol's name from now on, as its place in P.names: the shortest that is free. It must differ from those in the
+# scopes around it only if they are used in here.
+fn new_names(p: mut P, m: mut Names) [int]:
+    taken: {str: bool} = {}
+    for i in 0..RESERVED + 2:
+        taken[p.names[i]] = true
+    for w in ["let", "static", "async", "await", "yield", "of", "get", "set", "as", "eval", "arguments", "undefined", "NaN", "enum", "implements", "package", "public", "private", "protected", "interface"]:
+        taken[w] = true
+    for t, y in m.free:
+        taken[p.names[t]] = true
+    for y in m.y:
+        if y.keep or y.stay:
+            taken[p.names[y.name]] = true
+    atoms: [int] = []                            # of the first, second ... name that may be given
+    next_name = 0
+    for i in 0..len(m.s):
+        avoid: {int: bool} = {}
+        for y, u in m.s[i].from_:
+            avoid[m.y[y].short] = true
+        if m.s[i].close:
+            for y in m.s[m.s[i].up].own:
+                avoid[m.y[y].short] = true
+        k = 0
+        own = m.s[i].own
+        for y in own:                            # (as they come: by use it is a bit shorter, but longer when compressed)
+            if m.y[y].keep or m.y[y].stay:
+                continue
+            while k in avoid:
+                k += 1
+            while k >= len(atoms):
+                w = nth_name(next_name)
+                next_name += 1
+                if not (w in taken):
+                    atoms.push(atom(&p, w))
+            m.y[y].short = k
+            k += 1
+    out: [int] = []
+    for y in m.y:
+        out.push(y.name if y.short < 0 else atoms[y.short])
+    return out

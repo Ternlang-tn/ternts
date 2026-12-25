@@ -1,5 +1,4 @@
 // The API of @swc/core, done by ternts: for tools that load SWC (Jest, NestJS's builder, unplugin-swc, swc-loader, ts-node ...).
-//   package.json: "@swc/core": "npm:@ternlang/swc-core"
 // Reads .swcrc files and options as SWC does. What ternts can't do (SWC plugins, minifying, ES5, the syntax tree) throws an
 // error that says so; nothing is left out in silence.
 'use strict';

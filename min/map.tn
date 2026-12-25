@@ -1,0 +1,191 @@
+# The source map of what print.tn wrote, from the places it marked: `"names":[...],"mappings":"..."`. Columns count UTF-16
+# units, as everyone's do.
+
+const DIGITS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+fn vlq(v: int, out: mut [str]):
+    x = v * 2 if v >= 0 else (0 - v) * 2 + 1
+    while true:
+        d = x & 31
+        x = x >> 5
+        if x > 0:
+            d = d | 32
+        out.push(DIGITS[d..d + 1])
+        if x == 0:
+            return
+
+struct Lines:                                    # where a text's lines start, and its columns
+    starts: [int]
+    units: [int]                                 # UTF-16 units before each 256th byte; [] when all is ASCII
+
+fn units_in(s: str, a: int, b: int) int:
+    n = 0
+    for i in a..b:
+        c = s.byte(i)
+        if c < 128 or c >= 0xC0:
+            n += 2 if c >= 0xF0 else 1
+    return n
+
+fn lines_of(s: str) Lines:
+    l = Lines([0], [])
+    plain = true
+    for i in 0..len(s):
+        c = s.byte(i)
+        if c == 10:
+            l.starts.push(i + 1)
+        elif c >= 128:
+            plain = false
+    if not plain:
+        n = 0
+        i = 0
+        while i <= len(s):
+            l.units.push(n)
+            n += units_in(s, i, min(i + 256, len(s)))
+            i += 256
+    return l
+
+fn line_at(l: Lines, at: int) int:               # the last line that starts at or before `at`
+    a = 0
+    b = len(l.starts)
+    while b - a > 1:
+        m = (a + b) / 2
+        if l.starts[m] <= at:
+            a = m
+        else:
+            b = m
+    return a
+
+fn column(s: str, l: Lines, line: int, at: int) int:
+    a = l.starts[line]
+    if len(l.units) == 0:
+        return at - a
+    return l.units[at / 256] + units_in(s, at / 256 * 256, at) - l.units[a / 256] - units_in(s, a / 256 * 256, a)
+
+struct Seg:
+    col, line, scol: int                         # line -1: from nowhere
+
+fn segments(s: str) [[Seg]]:                     # `mappings`, by line
+    out: [[Seg]] = []
+    row: [Seg] = []
+    col = 0
+    line = 0
+    scol = 0
+    i = 0
+    while i <= len(s):
+        c = s.byte(i) if i < len(s) else 59
+        if c == 59:
+            out.push(row)
+            row = []
+            col = 0
+            i += 1
+            continue
+        if c == 44:
+            i += 1
+            continue
+        v: [int] = []
+        while i < len(s) and s.byte(i) != 44 and s.byte(i) != 59:
+            x = 0
+            shift = 0
+            while i < len(s):
+                d = digit(s.byte(i))
+                i += 1
+                x = x | ((d & 31) << shift)
+                shift += 5
+                if d & 32 == 0:
+                    break
+            v.push(0 - (x >> 1) if x & 1 == 1 else x >> 1)
+        col += v[0]
+        if len(v) >= 4:
+            line += v[2]
+            scol += v[3]
+            row.push(Seg(col, line, scol))
+        else:
+            row.push(Seg(col, -1, 0))
+    return out
+
+fn digit(c: int) int:
+    if c >= 97:
+        return c - 71
+    if c >= 65:
+        return c - 65
+    if c >= 48:
+        return c + 4
+    return 62 if c == 43 else 63
+
+fn map_of(code: str, skip: int, marks: [int], src: str, inner: str, names: [str]) str:
+    l = lines_of(src)
+    segs = segments(inner) if inner != "" else []
+    out: [str] = []
+    used: [str] = []
+    at_name: {int: int} = {}
+    i = 0                                        # in the code, and its column
+    col = 0
+    pcol = 0
+    pline = 0
+    pscol = 0
+    pname = 0
+    first = true
+    k = 0
+    while k < len(marks):
+        to_ = marks[k] + skip
+        while i < to_:
+            c = code.byte(i)
+            if c == 10:
+                out.push(";")
+                first = true
+                col = 0
+                pcol = 0
+            elif c < 128 or c >= 0xC0:
+                col += 2 if c >= 0xF0 else 1
+            i += 1
+        at = min(marks[k + 1], len(src))
+        t = marks[k + 2]
+        k += 3
+        if k < len(marks) and marks[k] + skip == to_:        # (the last of those for one place)
+            continue
+        line = line_at(l, at)
+        scol = 0
+        if inner == "":
+            scol = column(src, l, line, at)
+        else:
+            if line >= len(segs):
+                continue
+            row = segs[line]
+            c = at - l.starts[line]
+            a = 0
+            b = len(row)
+            while a < b:
+                m = (a + b) / 2
+                if row[m].col <= c:
+                    a = m + 1
+                else:
+                    b = m
+            if a == 0 or row[a - 1].line < 0:
+                continue
+            line = row[a - 1].line
+            scol = row[a - 1].scol
+        if line == pline and scol == pscol and not first and t < 0:
+            continue
+        if not first:
+            out.push(",")
+        first = false
+        vlq(col - pcol, &out)
+        out.push("A")
+        vlq(line - pline, &out)
+        vlq(scol - pscol, &out)
+        pcol = col
+        pline = line
+        pscol = scol
+        if t >= 0:
+            if not (t in at_name):
+                at_name[t] = len(used)
+                used.push(names[t])
+            vlq(at_name[t] - pname, &out)
+            pname = at_name[t]
+    q: [str] = []
+    for w in used:
+        q.push(json_text(w))
+    return "\"names\":[" + ",".join(q) + "],\"mappings\":\"" + "".join(out) + "\""
+
+fn json_text(s: str) str:
+    return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""

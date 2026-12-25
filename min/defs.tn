@@ -1,0 +1,52 @@
+# Names replaced by what they stand for, with nothing else touched: SWC's optimizer.globals.
+
+# defs: a.b.c -> JavaScript; kinds: a global's name -> what `typeof` says of it.
+fn replaced(src: str, module: bool, defs: {str: str}, kinds: {str: str}) Min:
+    p = new_p(src, module)
+    root = program(&p)
+    if p.err != "":
+        return Min("", p.err, "")
+    _ = resolve(&p, root, false, ask())
+    no: {int: bool} = {}                         # what is assigned to, or part of something longer
+    short: {int: bool} = {}
+    for n in p.n:
+        if n.k == ASSIGN or n.k == UPDATE or (n.k == UNARY and n.t == W_DELETE):
+            no[n.a] = true
+        elif n.k == PROP and n.d & P_SHORT != 0:
+            short[n.b] = true
+    cuts: [(int, int, str)] = []
+    i = len(p.n) - 1
+    while i >= 0:                                # (what is longer comes later)
+        n = p.n[i]
+        x = i
+        i -= 1
+        if n.k == UNARY and n.t == W_TYPEOF and p.n[n.a].k == NAME and p.n[n.a].a < 0 and (p.names[p.n[n.a].t] in kinds):
+            t = p.names[p.n[n.a].t]
+            cuts.push((n.p, p.n[n.a].p + len(t), "\"" + kinds[t] + "\""))
+            no[n.a] = true
+            continue
+        if (n.k != NAME and n.k != MEMBER) or (x in no):
+            continue
+        s = dotted_name(p, x)
+        if s == "" or not (s in defs):
+            continue
+        r = x
+        while p.n[r].k == MEMBER:
+            r = p.n[r].a
+            no[r] = true
+        v = defs[s]
+        cuts.push((p.n[r].p, n.p + len(p.names[n.t]), s + ": " + v if x in short else v))
+    if len(cuts) == 0:
+        return Min(src, "", "")
+    cuts = cuts.sort_by(fn(c) c.0)
+    out: [str] = []
+    at = 0
+    for c in cuts:
+        a, b, s = c
+        if a < at:
+            continue
+        out.push(src[at..a])
+        out.push(s)
+        at = b
+    out.push(src[at..])
+    return Min("".join(out), "", "")

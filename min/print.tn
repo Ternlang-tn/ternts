@@ -1,0 +1,876 @@
+# The tree as text, as short as it can be written: brackets only where the grammar needs them.
+
+struct Out:
+    parts: [str]
+    len: int
+    last: int                                    # the byte written last
+    names: [int]
+    marks: [int]                                 # a source map's: where in the text, where in the source ...
+    marked: bool
+    noin: bool                                   # in a for's first part: `in` goes into brackets
+    legal: int                                   # how many comments are written
+    ascii: bool                                  # anything else is written as \uXXXX
+
+fn put(o: mut Out, s0: str):
+    s = ascii(s0) if o.ascii else s0
+    n = len(s)
+    if n == 0:
+        return
+    put_space(&o, s)
+    o.parts.push(s)
+    o.len += n
+    o.last = s.byte(n - 1)
+
+fn put_space(o: mut Out, s: str):
+    c = s.byte(0)
+    if (is_word(o.last) and is_word(c)) or (c == 43 and o.last == 43) or (c == 45 and o.last == 45) or (c == 47 and o.last == 47) or (o.last == 60 and c == 33):
+        o.parts.push(" ")
+        o.len += 1
+        o.last = 32
+
+fn put_as_is(o: mut Out, s0: str):               # with no space before it
+    s = ascii(s0) if o.ascii else s0
+    o.parts.push(s)
+    o.len += len(s)
+
+fn ascii(s: str) str:
+    i = 0
+    while i < len(s) and s.byte(i) < 128:
+        i += 1
+    if i == len(s):
+        return s
+    out: [str] = []
+    from_ = 0
+    while i < len(s):
+        c = s.byte(i)
+        if c < 128:
+            i += 1
+            continue
+        out.push(s[from_..i])
+        n = 4 if c >= 0xF0 else (3 if c >= 0xE0 else 2)
+        v = c & (7 if n == 4 else (15 if n == 3 else 31))
+        for k in 1..n:
+            v = v * 64 + ((s.byte(i + k) if i + k < len(s) else 0) & 63)
+        if v >= 0x10000:
+            out.push("\\u" + hex4(0xD800 + ((v - 0x10000) >> 10)))
+            v = 0xDC00 + ((v - 0x10000) & 1023)
+        out.push("\\u" + hex4(v))
+        i += n
+        from_ = i
+    out.push(s[from_..])
+    return "".join(out)
+
+fn hex4(v: int) str:
+    out = ""
+    for i in 0..4:
+        d = (v >> (12 - i * 4)) & 15
+        out += "0123456789abcdef"[d..d + 1]
+    return out
+
+fn mark(o: mut Out, at: int, name: int):         # name: the atom of what is renamed here, -1: nothing
+    if o.marked:
+        o.marks.push(o.len)
+        o.marks.push(at)
+        o.marks.push(name)
+
+const L_SEQ = 0                                  # how tightly things bind
+const L_ASSIGN = 1
+const L_COND = 2
+const L_BINARY = 2                               # + rank(), 3 .. 14
+const L_UNARY = 15
+const L_POSTFIX = 16
+const L_NEW = 17                                 # new x, without brackets
+const L_CALL = 18
+const L_MEMBER = 19
+
+fn level(p: P, x: int) int:
+    n = p.n[x]
+    match n.k:
+        SEQ:
+            return L_SEQ
+        ASSIGN | YIELD:
+            return L_ASSIGN
+        FUNC:
+            return L_ASSIGN if n.d & F_ARROW != 0 else L_MEMBER
+        COND:
+            return L_COND
+        BINARY:
+            return L_BINARY + rank(n.t)
+        UNARY | AWAIT | TRUE | FALSE:
+            return L_UNARY
+        UPDATE:
+            return L_UNARY if n.d == 1 else L_POSTFIX
+        CALL:
+            return L_CALL
+        PAREN:
+            return level(p, n.a)
+        _:
+            return L_MEMBER
+
+# Does its text start with something that means another thing at a statement's start (stmt), or after => (only `{`)?
+fn starts_badly(p: P, x0: int, stmt: bool) bool:
+    x = x0
+    while true:
+        n = p.n[x]
+        match n.k:
+            OBJECT:
+                return true
+            FUNC:
+                return stmt and n.d & F_ARROW == 0
+            CLASS:
+                return stmt
+            NAME:
+                return stmt and n.t == W_LET
+            BINARY | ASSIGN | COND | MEMBER | INDEX | CALL | TAGGED | PAREN:
+                y = n.a
+                if n.k == BINARY and level(p, y) < level(p, x):
+                    return false
+                if (n.k == COND or n.k == ASSIGN) and level(p, y) <= level(p, x):
+                    return false
+                if (n.k == MEMBER or n.k == INDEX or n.k == CALL or n.k == TAGGED) and level(p, y) < L_CALL:
+                    return false
+                x = y
+            UPDATE:
+                if n.d == 1:
+                    return false
+                x = n.a
+            SEQ:
+                x = p.ls[n.l][0]
+            _:
+                return false
+    return false
+
+fn show(p: P, o: mut Out, x: int, low: int):     # an expression, in brackets if it binds less than `low`
+    if level(p, x) < low or (o.noin and p.n[x].k == BINARY and p.n[x].t == W_IN):
+        was = o.noin
+        o.noin = false
+        put(&o, "(")
+        show_plain(p, &o, x, L_SEQ)
+        put(&o, ")")
+        o.noin = was
+    else:
+        show_plain(p, &o, x, low)
+
+fn show_list(p: P, o: mut Out, l: int):
+    was = o.noin
+    o.noin = false
+    for i, x in p.ls[l]:
+        if i > 0:
+            put(&o, ",")
+        if p.n[x].k != HOLE:
+            show(p, &o, x, L_ASSIGN)
+        elif i == len(p.ls[l]) - 1:
+            put(&o, ",")
+    o.noin = was
+
+fn show_op(p: P, o: mut Out, t: int):
+    if t == W_IN or t == W_INSTANCEOF:
+        put(&o, p.names[t])
+    else:
+        put(&o, p.names[t])
+
+# A string between the quotes that need fewer escapes. s: its text as written between quotes `was`.
+fn quoted(s: str, was: int) str:
+    if not s.contains("\\") and not s.contains("\"") and not s.contains("'"):
+        return "\"" + s + "\""
+    singles = 0
+    doubles = 0
+    i = 0
+    while i < len(s):
+        c = s.byte(i)
+        if c == 92:
+            i += 1
+            c = s.byte(i) if i < len(s) else 0
+        if c == 39:
+            singles += 1
+        elif c == 34:
+            doubles += 1
+        i += 1
+    q = 39 if doubles > singles else 34
+    out: [str] = [chr(q)]
+    i = 0
+    from_ = 0
+    while i < len(s):
+        c = s.byte(i)
+        if c == 92 and i + 1 < len(s):
+            d = s.byte(i + 1)
+            if (d == 39 or d == 34) and d != q:  # needn't be escaped
+                out.push(s[from_..i])
+                from_ = i + 1
+            elif d == 10 or (d == 13 and i + 2 < len(s) and s.byte(i + 2) != 10):      # a line that goes on
+                out.push(s[from_..i])
+                from_ = i + 2
+            i += 2
+            continue
+        if c == q:
+            out.push(s[from_..i])
+            out.push("\\")
+            from_ = i
+        i += 1
+    out.push(s[from_..])
+    out.push(chr(q))
+    return "".join(out)
+
+fn plain_number(s: str) bool:                    # digits only
+    for i in 0..len(s):
+        if s.byte(i) < 48 or s.byte(i) > 57:
+            return false
+    return len(s) > 0
+
+fn short_number(s0: str) str:
+    s = s0.replace("_", "") if s0.contains("_") else s0
+    if len(s) < 2:
+        return s
+    c = s.byte(1) | 32
+    if s.byte(0) == 48 and (c == 120 or c == 98 or c == 111 or (s.byte(1) >= 48 and s.byte(1) <= 57)):
+        if c == 120 and len(s) <= 12:            # hex: in tens if that's no longer
+            v = 0
+            for i in 2..len(s):
+                v = v * 16 + max(hex(s.byte(i)), 0)
+            d = short_number(str(v))
+            if len(d) <= len(s):
+                return d
+        return s
+    if s.contains("e") or s.contains("E"):
+        return s
+    if s.contains("."):
+        e = len(s)
+        while s.byte(e - 1) == 48:
+            e -= 1
+        if s.byte(e - 1) == 46:
+            e -= 1
+            return "0" if e == 0 else short_number(s[..e])
+        a = 0
+        while s.byte(a) == 48:
+            a += 1
+        s = s[a..e]
+        if s.byte(0) == 46:                      # .0001: 1e-4
+            z = 1
+            while s.byte(z) == 48:
+                z += 1
+            r = s[z..] + "e-" + str(len(s) - 1)
+            if len(r) < len(s):
+                return r
+        return s
+    e = len(s)
+    while e > 1 and s.byte(e - 1) == 48:
+        e -= 1
+    if len(s) - e >= 3:
+        return s[..e] + "e" + str(len(s) - e)
+    return s
+
+fn plain_key(s: str) bool:                       # may it be written without quotes?
+    if len(s) == 0 or (s.byte(0) >= 48 and s.byte(0) <= 57):
+        return false
+    for i in 0..len(s):
+        c = s.byte(i)
+        if not is_word(c) or c >= 128:
+            return false
+    return true
+
+fn show_key(p: P, o: mut Out, x: int, d: int, in_class: bool):
+    n = p.n[x]
+    if d & P_COMPUTED != 0:
+        put(&o, "[")
+        show(p, &o, x, L_ASSIGN)
+        put(&o, "]")
+    elif n.k == STR and not in_class and plain_key(p.names[n.t]):
+        put(&o, p.names[n.t])
+    elif n.k == STR and not in_class and plain_number(p.names[n.t]) and len(p.names[n.t]) < 16 and (len(p.names[n.t]) == 1 or p.names[n.t].byte(0) != 48):
+        put(&o, p.names[n.t])
+    else:
+        show(p, &o, x, L_MEMBER)
+
+fn name_of(p: P, o: Out, x: int) int:
+    y = p.n[x].a
+    return o.names[y] if y >= 0 else p.n[x].t
+
+fn show_params(p: P, o: mut Out, n: Node):
+    l = p.ls[n.l]
+    if n.d & F_ARROW != 0 and len(l) == 1 and p.n[l[0]].k == NAME:
+        show(p, &o, l[0], L_MEMBER)
+        return
+    put(&o, "(")
+    show_list(p, &o, n.l)
+    put(&o, ")")
+
+fn show_body(p: P, o: mut Out, x: int):
+    was = o.noin
+    o.noin = false
+    put(&o, "{")
+    show_statements(p, &o, p.ls[p.n[x].l], false)
+    put(&o, "}")
+    o.noin = was
+
+fn show_function(p: P, o: mut Out, n: Node):
+    if n.d & F_ASYNC != 0 and n.d & F_METHOD == 0:
+        put(&o, "async")
+    if n.d & F_ARROW != 0:
+        show_params(p, &o, n)
+        put(&o, "=>")
+        if n.d & F_EXPR == 0:
+            show_body(p, &o, n.c)
+        elif starts_badly(p, n.c, false) and level(p, n.c) >= L_ASSIGN:
+            put(&o, "(")
+            show(p, &o, n.c, L_SEQ)
+            put(&o, ")")
+        else:
+            show(p, &o, n.c, L_ASSIGN)
+        return
+    if n.d & F_METHOD == 0:
+        put(&o, "function")
+        if n.d & F_GEN != 0:
+            put(&o, "*")
+        if n.a >= 0:
+            show(p, &o, n.a, L_MEMBER)
+    show_params(p, &o, n)
+    show_body(p, &o, n.c)
+
+fn show_member(p: P, o: mut Out, x: int, in_class: bool):    # a property of an object or a class
+    n = p.n[x]
+    mark(&o, n.p, -1)
+    match n.k:
+        SPREAD:
+            show(p, &o, x, L_ASSIGN)
+        PROP:
+            k = p.n[n.a]
+            v = n.b
+            w = p.n[v].a if p.n[v].k == ASSIGN and n.d & P_SHORT != 0 else v
+            if (p.modern or n.d & P_SHORT != 0) and n.d & P_COMPUTED == 0 and p.n[w].k == NAME and (k.k == KEY or k.k == STR) and name_of(p, o, w) == k.t and (n.d & P_SHORT != 0 or p.names[k.t] != "__proto__"):
+                show(p, &o, v, L_ASSIGN)
+            elif n.d & P_SHORT != 0 and p.names[k.t] == "__proto__":     # (written out it would mean something else)
+                put(&o, "[\"__proto__\"]:")
+                show(p, &o, v, L_ASSIGN)
+            else:
+                show_key(p, &o, n.a, n.d, false)
+                put(&o, ":")
+                show(p, &o, v, L_ASSIGN)
+        METHOD:
+            if n.d & P_STATIC != 0:
+                put(&o, "static")
+            if n.d & P_GET != 0:
+                put(&o, "get")
+            if n.d & P_SET != 0:
+                put(&o, "set")
+            f = p.n[n.b]
+            if f.d & F_ASYNC != 0:
+                put(&o, "async")
+            if f.d & F_GEN != 0:
+                put(&o, "*")
+            show_key(p, &o, n.a, n.d, in_class)
+            show_function(p, &o, f)
+        FIELD:
+            if n.d & P_STATIC != 0:
+                put(&o, "static")
+            show_key(p, &o, n.a, n.d, true)
+            if n.b >= 0:
+                put(&o, "=")
+                show(p, &o, n.b, L_ASSIGN)
+        STATIC:
+            put(&o, "static")
+            show_body(p, &o, n.c)
+        _:
+            pass
+
+fn show_class(p: P, o: mut Out, n: Node):
+    put(&o, "class")
+    if n.a >= 0:
+        show(p, &o, n.a, L_MEMBER)
+    if n.b >= 0:
+        put(&o, "extends")
+        show(p, &o, n.b, L_CALL)
+    put(&o, "{")
+    l = p.ls[n.l]
+    for i, x in l:
+        show_member(p, &o, x, true)
+        if p.n[x].k == FIELD and i < len(l) - 1:
+            put(&o, ";")
+    put(&o, "}")
+
+fn show_plain(p: P, o: mut Out, x: int, low: int):
+    n = p.n[x]
+    match n.k:
+        NAME:
+            t = name_of(p, o, x)
+            s = p.names[t]
+            if o.marked:                         # (after the space that it may need before it)
+                put_space(&o, s)
+                mark(&o, n.p, n.t if t != n.t else -1)
+            put(&o, s)
+        KEY | PRIV | META | IMPORTF | QUASI:
+            put(&o, p.names[n.t])
+        REGEX:
+            put(&o, p.names[n.t])
+            o.last = 97                          # (a word after it would be its flags)
+        NUM:
+            put(&o, short_number(p.names[n.t]))
+        BIG:
+            put(&o, p.names[n.t].replace("_", ""))
+        STR:
+            s = quoted(p.names[n.t], n.a)        # (a page may have the script between tags)
+            put(&o, s.replace("</script", "<\\/script") if s.contains("</script") else s)
+        TPL:
+            show_template(p, &o, n)
+        THIS:
+            put(&o, "this")
+        SUPER:
+            put(&o, "super")
+        NULL:
+            put(&o, "null")
+        TRUE:
+            put(&o, "!0")
+        FALSE:
+            put(&o, "!1")
+        ARRAY:
+            put(&o, "[")
+            show_list(p, &o, n.l)
+            put(&o, "]")
+        OBJECT:
+            was = o.noin
+            o.noin = false
+            put(&o, "{")
+            for i, y in p.ls[n.l]:
+                if i > 0:
+                    put(&o, ",")
+                show_member(p, &o, y, false)
+            put(&o, "}")
+            o.noin = was
+        FUNC:
+            mark(&o, n.p, -1)
+            show_function(p, &o, n)
+        CLASS:
+            mark(&o, n.p, -1)
+            show_class(p, &o, n)
+        UNARY:
+            put(&o, p.names[n.t])
+            show(p, &o, n.a, L_UNARY)
+        UPDATE:
+            if n.d == 1:
+                put(&o, p.names[n.t])
+                show(p, &o, n.a, L_UNARY)
+            else:
+                show(p, &o, n.a, L_POSTFIX)
+                put(&o, p.names[n.t])
+        BINARY:
+            show_binary(p, &o, x)
+        ASSIGN:
+            mark(&o, n.p, -1)
+            show(p, &o, n.a, L_POSTFIX)
+            put(&o, p.names[n.t])
+            show(p, &o, n.b, L_ASSIGN)
+        COND:
+            show(p, &o, n.a, L_COND + 1)
+            put(&o, "?")
+            was = o.noin
+            o.noin = false
+            show(p, &o, n.b, L_ASSIGN)
+            o.noin = was
+            put(&o, ":")
+            show(p, &o, n.c, L_ASSIGN)
+        CALL:
+            if p.n[n.a].k == PAREN:
+                show_chain_end(p, &o, n.a)
+            else:
+                show(p, &o, n.a, L_CALL)
+            if n.d & C_CHAIN != 0:
+                put(&o, "?.")
+            mark(&o, n.p, -1)
+            put(&o, "(")
+            show_list(p, &o, n.l)
+            put(&o, ")")
+        NEW:
+            mark(&o, n.p, -1)
+            put(&o, "new")
+            if has_call(p, n.a):
+                put(&o, "(")
+                show(p, &o, n.a, L_SEQ)
+                put(&o, ")")
+            else:
+                show(p, &o, n.a, L_MEMBER)
+            if len(p.ls[n.l]) > 0 or low > L_NEW:
+                put(&o, "(")
+                show_list(p, &o, n.l)
+                put(&o, ")")
+        MEMBER:
+            show_object(p, &o, n.a)
+            if n.d & C_CHAIN != 0:
+                put(&o, "?.")
+            else:
+                put(&o, ".")
+            mark(&o, n.p, -1)
+            put_as_is(&o, p.names[n.t])
+            o.last = p.names[n.t].byte(len(p.names[n.t]) - 1)
+        INDEX:
+            show_object(p, &o, n.a)
+            if n.d & C_CHAIN != 0:
+                put(&o, "?.")
+            put(&o, "[")
+            was = o.noin
+            o.noin = false
+            show(p, &o, n.b, L_SEQ)
+            o.noin = was
+            put(&o, "]")
+        SEQ:
+            for i, y in p.ls[n.l]:
+                if i > 0:
+                    put(&o, ",")
+                show(p, &o, y, L_ASSIGN)
+        SPREAD:
+            put(&o, "...")
+            show(p, &o, n.a, L_ASSIGN)
+        YIELD:
+            put(&o, "yield")
+            if n.d == 1:
+                put(&o, "*")
+            if n.a >= 0:
+                show(p, &o, n.a, L_ASSIGN)
+        AWAIT:
+            put(&o, "await")
+            show(p, &o, n.a, L_UNARY)
+        TAGGED:
+            show_object(p, &o, n.a)
+            show(p, &o, n.b, L_MEMBER)
+        PAREN:
+            show(p, &o, n.a, low)
+        _:
+            pass
+
+fn show_chain_end(p: P, o: mut Out, x: int):
+    put(&o, "(")
+    show(p, &o, p.n[x].a, L_SEQ)
+    put(&o, ")")
+
+fn show_object(p: P, o: mut Out, x: int):        # what a property is taken from
+    n = p.n[x]
+    if n.k == PAREN:
+        show_chain_end(p, &o, x)
+    elif n.k == NUM:
+        s = short_number(p.names[n.t])
+        put(&o, s)
+        if plain_number(s):
+            put(&o, ".")
+    else:
+        show(p, &o, x, L_CALL)
+
+fn has_call(p: P, x0: int) bool:                 # would brackets after `new x` belong to a call in x?
+    x = x0
+    while true:
+        k = p.n[x].k
+        if k == CALL or k == IMPORTF or k == PAREN:
+            return true
+        if k != MEMBER and k != INDEX and k != TAGGED:
+            return level(p, x) < L_MEMBER
+        x = p.n[x].a
+    return false
+
+fn show_template(p: P, o: mut Out, n: Node):
+    put(&o, "`")
+    was = o.noin
+    o.noin = false
+    for i, y in p.ls[n.l]:
+        if i % 2 == 0:
+            put_as_is(&o, p.names[p.n[y].t])
+            o.last = 0
+        else:
+            put(&o, "${")
+            show(p, &o, y, L_SEQ)
+            put(&o, "}")
+    o.noin = was
+    o.last = 0
+    put(&o, "`")
+
+fn show_binary(p: P, o: mut Out, x: int):
+    n = p.n[x]
+    r = L_BINARY + rank(n.t)
+    left = r
+    right = r + 1
+    if n.t == X_POW:
+        left = L_POSTFIX
+        right = r
+    ka = p.n[n.a]
+    kb = p.n[n.b]
+    mixed_a = ka.k == BINARY and ((n.t == X_NULLISH and (ka.t == X_OR or ka.t == X_AND)) or ((n.t == X_OR or n.t == X_AND) and ka.t == X_NULLISH))
+    mixed_b = kb.k == BINARY and ((n.t == X_NULLISH and (kb.t == X_OR or kb.t == X_AND)) or ((n.t == X_OR or n.t == X_AND) and kb.t == X_NULLISH))
+    if (n.t == X_OR or n.t == X_AND) and kb.k == BINARY and kb.t == n.t:       # a && (b && c) is a && b && c
+        right = r
+    show(p, &o, n.a, L_MEMBER if mixed_a else left)
+    mark(&o, n.p, -1)
+    put(&o, p.names[n.t])
+    show(p, &o, n.b, L_MEMBER if mixed_b else right)
+
+# ------------------------------------------------ statements
+fn show_statements(p: P, o: mut Out, xs: [int], top: bool):
+    open_ = false                                # does what comes next need a ; before it?
+    for x in xs:
+        if open_:
+            put(&o, ";")
+        if top:
+            while o.legal < len(p.legal):
+                at, text = p.legal[o.legal]
+                if at > p.n[x].p:
+                    break
+                if o.len > 0:
+                    o.parts.push("\n")
+                    o.len += 1
+                o.parts.push(text + "\n")
+                o.len += len(text) + 1
+                o.last = 0
+                o.legal += 1
+        open_ = show_statement(p, &o, x)
+
+fn is_open_if(p: P, x0: int) bool:               # would an `else` after it be taken for its own?
+    x = x0
+    while x >= 0:
+        n = p.n[x]
+        match n.k:
+            IF:
+                if n.c < 0:
+                    return true
+                x = n.c
+            FOR | FORIN | FOROF | WHILE | WITH:
+                x = n.d
+            LABEL:
+                x = n.a
+            _:
+                return false
+    return false
+
+fn show_inner(p: P, o: mut Out, x: int) bool:    # the body of a loop or an if
+    if p.n[x].k == EMPTY or (p.n[x].k == BLOCK and len(p.ls[p.n[x].l]) == 0):
+        put(&o, ";")
+        return false
+    return show_statement(p, &o, x)
+
+# Gives whether it is to be followed by a `;`.
+fn show_statement(p: P, o: mut Out, x: int) bool:
+    n = p.n[x]
+    if n.k != BLOCK and n.k != EXPR:
+        mark(&o, n.p, -1)
+    match n.k:
+        EXPR:
+            if starts_badly(p, n.a, true) or p.n[n.a].k == STR:
+                put(&o, "(")
+                show(p, &o, n.a, L_SEQ)
+                put(&o, ")")
+            else:
+                show(p, &o, n.a, L_SEQ)
+            return true
+        VAR:
+            put(&o, ["var", "let", "const", "using", "await using"][n.d])
+            for i, y in p.ls[n.l]:
+                if i > 0:
+                    put(&o, ",")
+                show(p, &o, p.n[y].a, L_MEMBER)
+                if p.n[y].b >= 0:
+                    put(&o, "=")
+                    show(p, &o, p.n[y].b, L_ASSIGN)
+            return true
+        BLOCK:
+            put(&o, "{")
+            show_statements(p, &o, p.ls[n.l], false)
+            put(&o, "}")
+            return false
+        FUNC:
+            show_function(p, &o, n)
+            return false
+        CLASS:
+            show_class(p, &o, n)
+            return false
+        IF:
+            put(&o, "if(")
+            show(p, &o, n.a, L_SEQ)
+            put(&o, ")")
+            if n.c < 0:
+                return show_inner(p, &o, n.b)
+            if is_open_if(p, n.b):
+                put(&o, "{")
+                _ = show_statement(p, &o, n.b)
+                put(&o, "}")
+            elif show_inner(p, &o, n.b):
+                put(&o, ";")
+            put(&o, "else")
+            return show_inner(p, &o, n.c)
+        FOR:
+            put(&o, "for(")
+            o.noin = true
+            if n.a >= 0:
+                if p.n[n.a].k == VAR:
+                    _ = show_statement(p, &o, n.a)
+                else:
+                    show(p, &o, n.a, L_SEQ)
+            o.noin = false
+            put(&o, ";")
+            if n.b >= 0:
+                show(p, &o, n.b, L_SEQ)
+            put(&o, ";")
+            if n.c >= 0:
+                show(p, &o, n.c, L_SEQ)
+            put(&o, ")")
+            return show_inner(p, &o, n.d)
+        FORIN | FOROF:
+            put(&o, "for await(" if n.c == 1 and n.k == FOROF else "for(")
+            o.noin = true
+            if p.n[n.a].k == VAR:
+                _ = show_statement(p, &o, n.a)
+            elif n.k == FOROF and p.n[n.a].k == NAME and (name_of(p, o, n.a) == W_ASYNC or name_of(p, o, n.a) == W_LET):
+                put(&o, "(")
+                show(p, &o, n.a, L_SEQ)
+                put(&o, ")")
+            else:
+                show(p, &o, n.a, L_POSTFIX)
+            o.noin = false
+            put(&o, "in" if n.k == FORIN else "of")
+            show(p, &o, n.b, L_SEQ if n.k == FORIN else L_ASSIGN)
+            put(&o, ")")
+            return show_inner(p, &o, n.d)
+        WHILE | WITH:
+            put(&o, "while(" if n.k == WHILE else "with(")
+            show(p, &o, n.a, L_SEQ)
+            put(&o, ")")
+            return show_inner(p, &o, n.d)
+        DO:
+            put(&o, "do")
+            if show_inner(p, &o, n.d):
+                put(&o, ";")
+            put(&o, "while(")
+            show(p, &o, n.a, L_SEQ)
+            put(&o, ")")
+            return true
+        RETURN | THROW:
+            put(&o, "return" if n.k == RETURN else "throw")
+            if n.a >= 0:
+                show(p, &o, n.a, L_SEQ)
+            return true
+        BREAK | CONTINUE:
+            put(&o, "break" if n.k == BREAK else "continue")
+            if n.t >= 0:
+                put(&o, p.names[n.t])
+            return true
+        LABEL:
+            put(&o, p.names[n.t])
+            put(&o, ":")
+            return show_inner(p, &o, n.a)
+        SWITCH:
+            put(&o, "switch(")
+            show(p, &o, n.a, L_SEQ)
+            put(&o, "){")
+            open_ = false
+            for y in p.ls[n.l]:
+                if open_:
+                    put(&o, ";")
+                if p.n[y].a >= 0:
+                    put(&o, "case")
+                    show(p, &o, p.n[y].a, L_SEQ)
+                else:
+                    put(&o, "default")
+                put(&o, ":")
+                open_ = false
+                for z in p.ls[p.n[y].l]:
+                    if open_:
+                        put(&o, ";")
+                    open_ = show_statement(p, &o, z)
+            put(&o, "}")
+            return false
+        TRY:
+            put(&o, "try")
+            _ = show_statement(p, &o, n.a)
+            if n.c >= 0:
+                put(&o, "catch")
+                if n.b >= 0:
+                    put(&o, "(")
+                    show(p, &o, n.b, L_MEMBER)
+                    put(&o, ")")
+                _ = show_statement(p, &o, n.c)
+            if n.d >= 0:
+                put(&o, "finally")
+                _ = show_statement(p, &o, n.d)
+            return false
+        DEBUGGER:
+            put(&o, "debugger")
+            return true
+        DIRECTIVE:
+            q = chr(n.a)
+            put(&o, q + p.names[n.t] + q)
+            return true
+        IMPORT:
+            put(&o, "import")
+            if n.a >= 0:
+                show(p, &o, n.a, L_MEMBER)
+                if n.b >= 0 or n.l >= 0:
+                    put(&o, ",")
+            if n.b >= 0:
+                put(&o, "*as")
+                show(p, &o, n.b, L_MEMBER)
+            if n.l >= 0:
+                show_specs(p, &o, n.l, false)
+            if n.a >= 0 or n.b >= 0 or n.l >= 0:
+                put(&o, "from")
+            show_source(p, &o, n)
+            return true
+        EXPORT:
+            put(&o, "export")
+            show_specs(p, &o, n.l, true)
+            if n.t >= 0:
+                put(&o, "from")
+                show_source(p, &o, n)
+            return true
+        EXPORTALL:
+            put(&o, "export*")
+            if n.a >= 0:
+                put(&o, "as")
+                show(p, &o, n.a, L_MEMBER)
+            put(&o, "from")
+            show_source(p, &o, n)
+            return true
+        EXPORTDEF:
+            put(&o, "export default")
+            d = p.n[n.a]
+            if (d.k == FUNC or d.k == CLASS) and d.d & F_DECL != 0:
+                return show_statement(p, &o, n.a)
+            if starts_badly(p, n.a, true) and not starts_badly(p, n.a, false):
+                put(&o, "(")
+                show(p, &o, n.a, L_SEQ)
+                put(&o, ")")
+            else:
+                show(p, &o, n.a, L_ASSIGN)
+            return true
+        EXPORTDECL:
+            put(&o, "export")
+            return show_statement(p, &o, n.a)
+        EMPTY:
+            put(&o, ";")
+            return false
+        _:
+            return false
+
+fn show_source(p: P, o: mut Out, n: Node):
+    show(p, &o, n.t, L_MEMBER)
+    if n.d >= 0:
+        put(&o, p.names[n.d])
+
+fn show_specs(p: P, o: mut Out, l: int, out_: bool):         # a: this module's name, b: the other's
+    put(&o, "{")
+    for i, x in p.ls[l]:
+        if i > 0:
+            put(&o, ",")
+        a = p.n[x].a
+        b = p.n[x].b
+        ta = name_of(p, o, a) if p.n[a].k == NAME else p.n[a].t
+        same = ta == p.n[b].t and (p.n[a].k == STR) == (p.n[b].k == STR)
+        first = a if out_ else b
+        second = b if out_ else a
+        show(p, &o, first, L_MEMBER)
+        if not same:
+            put(&o, "as")
+            show(p, &o, second, L_MEMBER)
+    put(&o, "}")
+
+fn printed(p: P, root: int, names: [int], marked: bool, ascii: bool) Out:
+    o = Out([], 0, 0, names, [], marked, false, 0, ascii)
+    show_statements(p, &o, p.ls[p.n[root].l], true)
+    while o.legal < len(p.legal):
+        _, text = p.legal[o.legal]
+        o.parts.push("\n" + text)
+        o.len += len(text) + 1
+        o.legal += 1
+    return o

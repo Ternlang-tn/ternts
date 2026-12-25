@@ -1,6 +1,7 @@
 # ternts as a WebAssembly library that js/wasm.cjs loads in-process (Jest, Node hooks, Vite).
 #   tern build --lib --target wasm wasm.tn -o js/ternts.wasm
 import json
+import min
 import ts
 import tsconfig
 
@@ -14,10 +15,33 @@ export fn transpile(src: str, file: str, esm: bool, want_map: bool, options: str
         r.code = ts.renamed_imports(r.code, fn(spec) names.get(spec, ""))
     code = r.head + r.code
     m = ""
-    if want_map and r.err == "":
+    if r.err == "" and options.contains("\"$minify\":"):
+        a = min.ask()
+        match json.parse(options):
+            Ok(v):
+                _ = json.decode(json.dump(v.field("$minify")), &a)
+            Err(e):
+                pass
+        a.module = o.esm
+        a.whole = a.whole or r.head.contains("__esModule")
+        q = min.minify(code, a, want_map, ts.mappings_from(src, code, len(r.head)) if want_map else "")
+        r.err = q.err
+        code = q.code
+        if want_map:
+            m = ts.map_json(q.map, base_name(file), base_name(file))
+    elif want_map and r.err == "":
         name = base_name(file)
         m = ts.source_map_from(src, code, len(r.head), name, name)
     return f"{len(r.err)} {len(code)} {len(m)}\n" + r.err + code + m
+
+# JavaScript in fewer bytes. options: min.Ask's fields as JSON.
+export fn minify(src: str, file: str, want_map: bool, options: str) str:
+    a = min.ask()
+    if not json.decode(options, &a):
+        return "28 0 0\nthe options can't be read (1:1)"
+    q = min.minify(src, a, want_map, "")
+    m = ts.map_json(q.map, base_name(file), base_name(file)) if want_map and q.err == "" else ""
+    return f"{len(q.err)} {len(q.code)} {len(m)}\n" + q.err + q.code + m
 
 # options: the tsconfig's compilerOptions as JSON with `extends` merged (used when "$project"
 # is true), plus "$"-prefixed CLI flags that add to them.

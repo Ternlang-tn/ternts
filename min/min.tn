@@ -1,0 +1,61 @@
+# ternts' minifier: JavaScript in, the same program in fewer bytes out. parse.tn makes a tree of it, names.tn finds out what
+# each name means and gives short ones, squeeze.tn rewrites, print.tn writes, map.tn makes the source map.
+
+struct Ask:
+    module: bool                                 # an ES module: its top level is its own
+    whole: bool                                  # so is that of this script (or CommonJS module)
+    rename: bool
+    squeeze: bool                                # rewrite; without it only white space and comments go
+    defs: {str: str}                             # names (a.b.c) and the JavaScript they stand for
+    keep_fns: bool                               # functions' names
+    keep_classes: bool
+    keep_unused: bool
+    reserved: {str: bool}                        # names to leave alone
+    drop_console: bool
+    keep_debugger: bool
+    pure: {str: bool}                            # functions (a.b.c) that do nothing but return something
+    no_legal: bool                               # drop licence comments too
+    ascii: bool
+
+fn ask() Ask:                                    # what is usually wanted, for a module
+    return Ask(true, false, true, true, {}, false, false, false, {}, false, false, {}, false, false)
+
+struct Min:
+    code: str
+    err: str
+    map: str
+
+# inner: the `mappings` of src's own source map, when src was made from another source; "" when src is the source.
+fn minify(src: str, a: Ask, want_map: bool, inner: str) Min:
+    p = new_p(src, a.module)
+    root = program(&p)
+    if p.err != "":
+        return Min("", p.err, "")
+    m = resolve(&p, root, a.module or a.whole, a)
+    if a.squeeze:
+        for _ in 0..6:
+            squeeze(&p, &m, root)
+            again = m.more
+            m = resolve(&p, root, a.module or a.whole, a)
+            if not again:
+                break
+        if p.err != "":
+            return Min("", p.err, "")
+    names: [int] = []
+    if a.rename:
+        names = new_names(&p, &m)
+    else:
+        for y in m.y:
+            names.push(y.name)
+    if a.no_legal:
+        p.legal = []
+    o = printed(p, root, names, want_map, a.ascii)
+    head = ""
+    if src.starts_with("#!"):
+        k = src.find("\n")
+        head = src[..k + 1] if k >= 0 else src
+    code = head + "".join(o.parts)
+    map = ""
+    if want_map:
+        map = map_of(code, len(head), o.marks, src, inner, p.names)
+    return Min(code, "", map)

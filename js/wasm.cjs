@@ -65,12 +65,11 @@ function load() {
     m[b.length] = 0;
     return p;
   };
-  lib = {
-    // "<err bytes> <code bytes> <map bytes>\n" err code map, read by length
-    transpile(src, file, esm, map, options) {
-      const ps = [put(src), put(file), put(options)];
+  // "<err bytes> <code bytes> <map bytes>\n" err code map, read by length
+  const call = (texts, run) => {
+      const ps = texts.map(put);
       let r;
-      try { r = x.transpile(ps[0], ps[1], esm ? 1 : 0, map ? 1 : 0, ps[2]); }
+      try { r = run(ps); }
       finally { for (const p of ps) x.tern_free(p); }
       const err = x.tern_last_error();
       if (err) {
@@ -86,12 +85,32 @@ function load() {
       const body = Buffer.from(m.subarray(nl + 1, nl + 1 + e + c + s));   // a copy
       x.tern_free(r);
       return [body.toString('utf8', 0, e), body.toString('utf8', e, e + c), s ? body.toString('utf8', e + c) : ''];
-    },
+  };
+  lib = {
+    transpile: (src, file, esm, map, options) => call([src, file, options], (p) => x.transpile(p[0], p[1], esm ? 1 : 0, map ? 1 : 0, p[2])),
+    minify: (src, file, map, options) => call([src, file, options], (p) => x.minify(p[0], p[1], map ? 1 : 0, p[2])),
   };
   return lib;
 }
 
 const cache = new Map();
+
+// Strings cross into wasm NUL-terminated, so NULs are swapped for an unused character and back.
+function withoutNuls(src, run) {
+  if (!src.includes('\0')) return run(src);
+  let stand = null;
+  for (let k = 0xF0000; stand === null || src.includes(stand); k++) stand = String.fromCodePoint(k);
+  const r = run(src.split('\0').join(stand));
+  r[1] = r[1].split(stand).join('\0');
+  return r;
+}
+
+// JavaScript in fewer bytes. options: min/min.tn's Ask.
+function minify(src, file, { sourceMap = false, ...options } = {}) {
+  const [err, code, map] = withoutNuls(src, (text) => load().minify(text, file, sourceMap, JSON.stringify(options)));
+  if (err) throw new SyntaxError(`${file}:${err}`);
+  return { code, map: map ? JSON.parse(map) : null };
+}
 
 function transpiler(options = {}) {
   const co = options.compilerOptions || (options.project ? compilerOptions(options.project) : {});     // (given as they are: swc.cjs)
@@ -103,18 +122,12 @@ function transpiler(options = {}) {
   if (options.importMetaCjs) opts.$importMetaCjs = true;
   if (options.jestHoist) opts.$jestHoist = true;
   if (options.target) opts.$target = String(options.target);
+  if (options.minify) opts.$minify = options.minify;
   const json = JSON.stringify(opts);
   if (cache.has(json)) return cache.get(json);
   const t = {
     transform(src, file, { esm = false, sourceMap = false, rename = [] } = {}) {      // rename: [name, other name ...] of what is imported
-      // strings cross into wasm NUL-terminated, so swap NULs for an unused character and back
-      let stand = null;
-      if (src.includes('\0')) {
-        for (let k = 0xF0000; stand === null || src.includes(stand); k++) stand = String.fromCodePoint(k);
-        src = src.split('\0').join(stand);
-      }
-      let [err, code, map] = load().transpile(src, file, esm, sourceMap, rename.length ? `${json.slice(0, -1)}${json === '{}' ? '' : ','}"$rename":${JSON.stringify(rename)}}` : json);
-      if (stand) code = code.split(stand).join('\0');
+      let [err, code, map] = withoutNuls(src, (text) => load().transpile(text, file, esm, sourceMap, rename.length ? `${json.slice(0, -1)}${json === '{}' ? '' : ','}"$rename":${JSON.stringify(rename)}}` : json));
       if (err) throw new SyntaxError(`${file}:${err}`);
       let m = null;
       if (map) { m = JSON.parse(map); m.sources = [file]; m.file = path.basename(file); }
@@ -125,4 +138,4 @@ function transpiler(options = {}) {
   return t;
 }
 
-module.exports = { transpiler };
+module.exports = { transpiler, minify };

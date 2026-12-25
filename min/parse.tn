@@ -1,0 +1,1571 @@
+# JavaScript as a tree, for min.tn. Nodes are numbers (places in P.n) and lists are places in P.ls. A pattern is the array,
+# object or assignment it looks like, so what turns out to be an arrow's parameters needn't be read again.
+
+const T_END = 0
+const T_NAME = 1                     # v: atom; a word of WORDS below RESERVED is reserved
+const T_NUM = 2
+const T_BIG = 3
+const T_STR = 4
+const T_TPL = 5
+const T_OP = 6                       # v: atom
+const T_PRIV = 7
+
+const NAME = 1                       # t: atom, a: symbol, or -1 for a global
+const NUM = 2                        # t: as written
+const STR = 3                        # t: what is between the quotes, as written; a: the quote
+const TPL = 4                        # l: QUASI, expression, QUASI ...
+const QUASI = 5
+const REGEX = 6
+const BIG = 7
+const THIS = 8
+const SUPER = 9
+const NULL = 10
+const TRUE = 11
+const FALSE = 12
+const ARRAY = 13                     # l
+const HOLE = 14
+const OBJECT = 15                    # l: PROP, METHOD, SPREAD
+const PROP = 16                      # a: key, b: value, d: P_
+const METHOD = 17                    # a: key, b: FUNC, d: P_
+const FUNC = 18                      # a: NAME or -1, l: parameters, c: BLOCK or an arrow's expression, d: F_
+const CLASS = 19                     # a: NAME or -1, b: what it extends or -1, l: METHOD, FIELD, STATIC; d: F_DECL
+const FIELD = 20                     # a: key, b: value or -1, d: P_
+const STATIC = 21                    # c: BLOCK
+const UNARY = 22                     # t: operator, a
+const UPDATE = 23                    # t, a, d: 1 for ++x
+const BINARY = 24                    # t, a, b (also && || ??)
+const ASSIGN = 25                    # t, a, b; in a pattern: a default
+const COND = 26                      # a, b, c
+const CALL = 27                      # a, l, d: C_
+const NEW = 28                       # a, l, d: C_
+const MEMBER = 29                    # a, t: the name (#name too), d: C_CHAIN
+const INDEX = 30                     # a, b, d: C_CHAIN
+const SEQ = 31                       # l
+const SPREAD = 32                    # a
+const YIELD = 33                     # a or -1, d: 1 for yield*
+const AWAIT = 34                     # a
+const TAGGED = 35                    # a, b: TPL, d: C_CHAIN
+const IMPORTF = 36                   # import, that is called (t: or the likes of import.meta)
+const META = 37                      # t: new.target, import.meta
+const PRIV = 38                      # #x in y
+const PAREN = 39                     # a: an optional chain that ends here: (a?.b).c
+const KEY = 40                       # t: a property's plain name
+
+const VAR = 50                       # l: DECL, d: V_
+const DECL = 51                      # a: NAME or pattern, b: value or -1
+const EXPR = 52                      # a
+const BLOCK = 53                     # l
+const IF = 54                        # a, b, c or -1
+const FOR = 55                       # a, b, c (or -1), d: body
+const FORIN = 56                     # a: VAR or a target, b, d: body
+const FOROF = 57                     # the same; c: 1 for await
+const WHILE = 58                     # a, d: body
+const DO = 59                        # a, d: body
+const RETURN = 60                    # a or -1
+const THROW = 61
+const BREAK = 62                     # t: label or -1
+const CONTINUE = 63
+const LABEL = 64                     # t, a
+const SWITCH = 65                    # a, l: CASE
+const CASE = 66                      # a or -1, l
+const TRY = 67                       # a: BLOCK, b: catch's parameter or -1, c: its BLOCK or -1, d: finally's or -1
+const EMPTY = 68
+const DEBUGGER = 69
+const WITH = 70                      # a, d: body
+const DIRECTIVE = 71                 # t, a: as STR
+const IMPORT = 72                    # a: default's NAME or -1, b: namespace's or -1, l: SPEC or -1, t: source (atom as written), d: attributes (atom) or -1
+const SPEC = 73                      # a: local NAME (or KEY when it is another module's), b: the other name: KEY or STR
+const EXPORT = 74                    # l: SPEC, t: source or -1, d: attributes
+const EXPORTALL = 75                 # a: KEY, STR or -1; t, d
+const EXPORTDEF = 76                 # a: FUNC, CLASS or an expression
+const EXPORTDECL = 77                # a: VAR, FUNC, CLASS
+
+const P_COMPUTED = 1
+const P_SHORT = 2
+const P_STATIC = 4
+const P_GET = 8
+const P_SET = 16
+const F_ASYNC = 1
+const F_GEN = 2
+const F_ARROW = 4
+const F_EXPR = 8                     # an arrow with an expression
+const F_DECL = 16
+const F_METHOD = 32
+const C_CHAIN = 1                    # ?. before it
+const C_PURE = 2                     # /*#__PURE__*/ before it
+const V_VAR = 0
+const V_LET = 1
+const V_CONST = 2
+const V_USING = 3
+const V_AWAITUSING = 4
+
+struct Node:
+    k, t, a, b, c, d, l, p: int      # p: its place in the source
+
+struct P:
+    src: str
+    size: int
+    i: int                           # where the next token is looked for
+    k, v, a, b, end: int             # the token: from a to b; end: where the one before ended
+    nl: bool
+    esc: bool                                    # a name written with escapes: no keyword
+    names: [str]
+    at: {str: int}
+    ops: {int: int}
+    n: [Node]
+    ls: [[int]]
+    err: str
+    fa, fg, fn_, noin, module: bool  # in an async function, a generator, a function; for (x in ...)'s start
+    pure: bool
+    legal: [(int, str)]              # comments to keep
+    modern: bool                     # it has syntax of ES2015 or later already
+
+fn new_p(src: str, module: bool) P:
+    p = P(src, len(src), 0, 0, 0, 0, 0, 0, false, false, [], {}, {}, [], [], "", false, false, false, false, module, false, [], module)
+    for w in WORDS.split(" "):
+        _ = atom(&p, w)
+    for w in OPS.split(" "):
+        v = 0
+        for i in 0..len(w):
+            v = (v << 8) | w.byte(i)
+        p.ops[v] = atom(&p, w)
+    return p
+
+fn atom(p: mut P, s: str) int:
+    v = p.at.get(s, -1)
+    if v >= 0:
+        return v
+    p.names.push(s)
+    p.at[s] = len(p.names) - 1
+    return len(p.names) - 1
+
+fn fail(p: mut P, msg: str, at: int):
+    if p.err == "":
+        line = 1
+        col = 1
+        for i in 0..min(at, p.size):
+            col += 1
+            if p.src.byte(i) == 10:
+                line += 1
+                col = 1
+        p.err = f"{line}:{col}: {msg}"
+    p.k = T_END
+    p.v = -1
+    p.i = p.size
+
+fn unexpected(p: mut P):
+    if p.k == T_END:
+        last = p.size
+        fail(&p, "the source ends too early", last)
+    else:
+        here = p.a
+        fail(&p, "unexpected " + p.src[p.a..min(p.b, p.a + 30)], here)
+
+fn node(p: mut P, k: int, t: int, a: int, b: int, c: int, d: int, l: int, at: int) int:
+    p.n.push(Node(k, t, a, b, c, d, l, at))
+    return len(p.n) - 1
+
+fn list(p: mut P, xs: [int]) int:
+    p.ls.push(xs)
+    return len(p.ls) - 1
+
+fn ch(p: P, i: int) int:
+    return p.src.byte(i) if i < p.size else 0
+
+fn is_word(c: int) bool:
+    return (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 36 or c == 95 or c >= 128
+
+# ------------------------------------------------ tokens
+fn space(p: mut P):                              # whitespace and comments
+    while p.i < p.size:
+        c = p.src.byte(p.i)
+        if c == 10 or c == 13:
+            p.nl = true
+            p.i += 1
+        elif c == 32 or c == 9 or c == 11 or c == 12:
+            p.i += 1
+        elif c == 47 and ch(p, p.i + 1) == 47:
+            while p.i < p.size and p.src.byte(p.i) != 10 and p.src.byte(p.i) != 13 and not line_sep(p, p.i):
+                p.i += 1
+        elif c == 47 and ch(p, p.i + 1) == 42:
+            a = p.i
+            p.i += 2
+            while p.i < p.size and not (p.src.byte(p.i) == 42 and ch(p, p.i + 1) == 47):
+                if p.src.byte(p.i) == 10 or p.src.byte(p.i) == 13 or line_sep(p, p.i):
+                    p.nl = true
+                p.i += 1
+            p.i += 2
+            if p.i > p.size:
+                fail(&p, "a comment that doesn't end", a)
+                return
+            if p.i - a < 40 and p.src[a..p.i].contains("__PURE__"):
+                p.pure = true
+            elif ch(p, a + 2) == 33 or is_legal(p, a, p.i):
+                p.legal.push((a, p.src[a..p.i]))
+        elif c >= 128 and blank(p, p.i) > 0:
+            p.nl = p.nl or line_sep(p, p.i)
+            p.i += blank(p, p.i)
+        else:
+            return
+
+fn blank(p: P, i: int) int:                      # how long the white space beyond ASCII is that starts at i
+    c = p.src.byte(i)
+    d = ch(p, i + 1)
+    e = ch(p, i + 2)
+    if c == 0xC2 and d == 0xA0:
+        return 2
+    if (c == 0xEF and d == 0xBB and e == 0xBF) or (c == 0xE2 and d == 0x80 and (e <= 0x8A or e == 0xA8 or e == 0xA9 or e == 0xAF)) or (c == 0xE3 and d == 0x80 and e == 0x80) or (c == 0xE1 and d == 0x9A and e == 0x80) or (c == 0xE2 and d == 0x81 and e == 0x9F):
+        return 3
+    return 0
+
+fn line_sep(p: P, i: int) bool:                  # U+2028, U+2029
+    return p.src.byte(i) == 0xE2 and ch(p, i + 1) == 0x80 and (ch(p, i + 2) == 0xA8 or ch(p, i + 2) == 0xA9)
+
+fn is_legal(p: P, a: int, b: int) bool:
+    k = a
+    while k < b:
+        if p.src.byte(k) == 64:
+            s = p.src[k..min(k + 9, b)]
+            if s.starts_with("@license") or s.starts_with("@preserve") or s.starts_with("@cc_on"):
+                return true
+        k += 1
+    return false
+
+fn next(p: mut P):
+    if p.err != "":
+        return
+    p.end = p.b
+    p.nl = false
+    p.pure = false
+    space(&p)
+    if p.err != "":
+        return
+    p.a = p.i
+    if p.i >= p.size:
+        p.k = T_END
+        p.v = -1
+        p.b = p.i
+        return
+    c = p.src.byte(p.i)
+    if (c >= 48 and c <= 57) or (c == 46 and ch(p, p.i + 1) >= 48 and ch(p, p.i + 1) <= 57):
+        number(&p)
+    elif is_word(c) or c == 92:
+        p.k = T_NAME
+        word(&p)
+    elif c == 34 or c == 39:
+        p.k = T_STR
+        i = p.i + 1
+        while i < p.size and p.src.byte(i) != c:
+            if p.src.byte(i) == 92:
+                i += 2 if ch(p, i + 1) == 13 and ch(p, i + 2) == 10 else 1
+            elif p.src.byte(i) == 10 or p.src.byte(i) == 13:
+                break
+            i += 1
+        if ch(p, i) != c:
+            here = p.a
+            fail(&p, "a string that doesn't end", here)
+            return
+        p.i = i + 1
+    elif c == 96:
+        p.k = T_TPL
+        p.i += 1
+    elif c == 35 and (is_word(ch(p, p.i + 1)) or ch(p, p.i + 1) == 92):
+        p.i += 1
+        word(&p)
+        p.v = atom(&p, "#" + p.names[p.v])
+        p.k = T_PRIV
+    elif c == 35 and p.i == 0 and ch(p, 1) == 33:        # (#!: kept by the caller)
+        while p.i < p.size and p.src.byte(p.i) != 10:
+            p.i += 1
+        next(&p)
+        return
+    else:
+        p.k = T_OP
+        v = c
+        best = p.ops.get(v, -1)
+        took = 1
+        for j in 1..4:
+            d = ch(p, p.i + j)
+            if d < 33 or d > 126 or is_word(d):
+                break
+            v = (v << 8) | d
+            o = p.ops.get(v, -1)
+            if o >= 0:
+                best = o
+                took = j + 1
+        if best == X_QDOT and ch(p, p.i + 2) >= 48 and ch(p, p.i + 2) <= 57:      # a?.5:1
+            best = X_Q
+            took = 1
+        if best < 0:
+            here_ = p.i
+            fail(&p, "unexpected character", here_)
+            return
+        p.v = best
+        p.i += took
+    p.b = p.i
+
+fn word(p: mut P):
+    a = p.i
+    esc = false
+    while p.i < p.size:
+        c = p.src.byte(p.i)
+        if c == 92:
+            esc = true
+            p.i += 2
+            if ch(p, p.i) == 123:
+                while p.i < p.size and p.src.byte(p.i) != 125:
+                    p.i += 1
+        elif not is_word(c) or (c >= 128 and blank(p, p.i) > 0):
+            break
+        p.i += 1
+    s = p.src[a..min(p.i, p.size)]
+    if esc:
+        s = unescaped(&p, s, a)
+    p.v = atom(&p, s)
+    p.esc = esc
+
+fn unescaped(p: mut P, s: str, at: int) str:
+    out = ""
+    i = 0
+    while i < len(s):
+        if s.byte(i) != 92:
+            out += s[i..i + 1]
+            i += 1
+            continue
+        i += 2
+        v = 0
+        n = 4
+        if i < len(s) and s.byte(i) == 123:
+            i += 1
+            n = 9
+        while n > 0 and i < len(s) and s.byte(i) != 125:
+            h = hex(s.byte(i))
+            if h < 0:
+                fail(&p, "a bad escape in a name", at)
+                return "x"
+            v = v * 16 + h
+            i += 1
+            n -= 1
+        if i < len(s) and s.byte(i) == 125:
+            i += 1
+        out += utf8(v)
+    return out
+
+fn hex(c: int) int:
+    if c >= 48 and c <= 57:
+        return c - 48
+    if c >= 97 and c <= 102:
+        return c - 87
+    if c >= 65 and c <= 70:
+        return c - 55
+    return -1
+
+fn utf8(v: int) str:
+    if v < 0x80:
+        return chr(v)
+    if v < 0x800:
+        return chr(0xC0 | (v >> 6)) + chr(0x80 | (v & 63))
+    if v < 0x10000:
+        return chr(0xE0 | (v >> 12)) + chr(0x80 | ((v >> 6) & 63)) + chr(0x80 | (v & 63))
+    return chr(0xF0 | (v >> 18)) + chr(0x80 | ((v >> 12) & 63)) + chr(0x80 | ((v >> 6) & 63)) + chr(0x80 | (v & 63))
+
+fn number(p: mut P):
+    p.k = T_NUM
+    i = p.i
+    c1 = ch(p, i + 1) | 32
+    if p.src.byte(i) == 48 and (c1 == 120 or c1 == 111 or c1 == 98):
+        i += 2
+        while hex(ch(p, i)) >= 0 or ch(p, i) == 95:
+            i += 1
+    else:
+        while (ch(p, i) >= 48 and ch(p, i) <= 57) or ch(p, i) == 95:
+            i += 1
+        old = p.src.byte(p.i) == 48 and i - p.i > 1       # 017
+        if ch(p, i) == 46 and not old:
+            i += 1
+            while (ch(p, i) >= 48 and ch(p, i) <= 57) or ch(p, i) == 95:
+                i += 1
+        if ch(p, i) | 32 == 101:
+            i += 1
+            if ch(p, i) == 43 or ch(p, i) == 45:
+                i += 1
+            while (ch(p, i) >= 48 and ch(p, i) <= 57) or ch(p, i) == 95:
+                i += 1
+    if ch(p, i) == 110:
+        p.k = T_BIG
+        i += 1
+    if is_word(ch(p, i)) and ch(p, i) < 128:
+        here_ = p.i
+        fail(&p, "a bad number", here_)
+        return
+    p.i = i
+
+fn op(p: P, v: int) bool:
+    return p.k == T_OP and p.v == v
+
+fn is_(p: P, v: int) bool:
+    return p.k == T_NAME and p.v == v and not p.esc
+
+fn got(p: mut P, v: int) bool:
+    if p.k == T_OP and p.v == v:
+        next(&p)
+        return true
+    return false
+
+fn want(p: mut P, v: int):
+    if p.k == T_OP and p.v == v:
+        next(&p)
+    else:
+        unexpected(&p)
+
+fn semi(p: mut P):
+    if op(p, X_SEMI):
+        next(&p)
+    elif not (op(p, X_RB) or p.k == T_END or p.nl):
+        unexpected(&p)
+
+# What comes after the token at hand, without taking it: its first byte, and whether a newline is before it.
+fn peek(p: P) (int, int, bool):
+    q = p.i
+    nl = false
+    while q < p.size:
+        c = p.src.byte(q)
+        if c == 10 or c == 13:
+            nl = true
+            q += 1
+        elif c == 32 or c == 9:
+            q += 1
+        elif c == 47 and ch(p, q + 1) == 47:
+            while q < p.size and p.src.byte(q) != 10:
+                q += 1
+        elif c == 47 and ch(p, q + 1) == 42:
+            q += 2
+            while q < p.size and not (p.src.byte(q) == 42 and ch(p, q + 1) == 47):
+                if p.src.byte(q) == 10:
+                    nl = true
+                q += 1
+            q += 2
+        elif c >= 128 and blank(p, q) > 0:
+            nl = nl or line_sep(p, q)
+            q += blank(p, q)
+        else:
+            return c, q, nl
+    return 0, q, nl
+
+fn peek_word(p: P, at: int) str:
+    e = at
+    while e < p.size and is_word(p.src.byte(e)):
+        e += 1
+    return p.src[at..e]
+
+# ------------------------------------------------ expressions
+fn name(p: mut P) int:                           # one that is declared or used
+    if p.k != T_NAME or p.v < RESERVED:
+        unexpected(&p)
+        here = p.a
+        return node(&p, NAME, 0, -1, 0, 0, 0, -1, here)
+    here = p.a
+    what = p.v
+    x = node(&p, NAME, what, -1, 0, 0, 0, -1, here)
+    next(&p)
+    return x
+
+fn str_node(p: mut P) int:
+    here = p.a
+    x = node(&p, STR, 0, p.src.byte(here), 0, 0, 0, -1, here)
+    p.n[x].t = atom(&p, p.src[p.a + 1..p.b - 1])
+    next(&p)
+    return x
+
+fn expr(p: mut P) int:
+    at = p.a
+    x = assign(&p)
+    if not op(p, X_COMMA):
+        return x
+    xs = [x]
+    while got(&p, X_COMMA):
+        xs.push(assign(&p))
+    l = list(&p, xs)
+    return node(&p, SEQ, 0, 0, 0, 0, 0, l, at)
+
+fn expr_in(p: mut P) int:                        # inside brackets, where `in` means what it says
+    was = p.noin
+    p.noin = false
+    x = expr(&p)
+    p.noin = was
+    return x
+
+fn assign_in(p: mut P) int:
+    was = p.noin
+    p.noin = false
+    x = assign(&p)
+    p.noin = was
+    return x
+
+fn assign(p: mut P) int:
+    at = p.a
+    if p.k == T_NAME and p.v == W_YIELD and p.fg:
+        next(&p)
+        if p.nl or p.k == T_END or op(p, X_RP) or op(p, X_RS) or op(p, X_RB) or op(p, X_COMMA) or op(p, X_SEMI) or op(p, X_COLON) or is_(p, W_IN):
+            return node(&p, YIELD, 0, -1, 0, 0, 0, -1, at)
+        star = got(&p, X_MUL)
+        x = assign(&p)
+        return node(&p, YIELD, 0, x, 0, 0, 1 if star else 0, -1, at)
+    x = cond(&p)
+    if p.k != T_OP:
+        return x
+    if p.v == X_ARROW and not p.nl and p.n[x].k == NAME and at == p.n[x].p:
+        l = list(&p, [x])
+        return arrow(&p, l, 0, at)
+    if p.v >= X_SET and p.v <= X_NULLSET:
+        k = p.n[x].k
+        if not (k == NAME or k == MEMBER or k == INDEX or ((k == ARRAY or k == OBJECT) and p.v == X_SET)):
+            unexpected(&p)
+            return x
+        t = p.v
+        next(&p)
+        y = assign(&p)
+        return node(&p, ASSIGN, t, x, y, 0, 0, -1, at)
+    return x
+
+fn cond(p: mut P) int:
+    at = p.a
+    x = binary(&p, 1)
+    if not op(p, X_Q):
+        return x
+    next(&p)
+    a = assign_in(&p)
+    want(&p, X_COLON)
+    b = assign(&p)
+    return node(&p, COND, 0, x, a, b, 0, -1, at)
+
+fn rank(v: int) int:                             # of a binary operator: 0 is none
+    match v:
+        X_NULLISH:
+            return 1
+        X_OR:
+            return 2
+        X_AND:
+            return 3
+        X_BOR:
+            return 4
+        X_XOR:
+            return 5
+        X_BAND:
+            return 6
+        X_EQ | X_NE | X_EQ3 | X_NE3:
+            return 7
+        X_LT | X_GT | X_LE | X_GE | W_IN | W_INSTANCEOF:
+            return 8
+        X_SHL | X_SHR | X_USHR:
+            return 9
+        X_ADD | X_SUB:
+            return 10
+        X_MUL | X_DIV | X_MOD:
+            return 11
+        X_POW:
+            return 12
+        _:
+            return 0
+
+fn binary(p: mut P, low: int) int:
+    at = p.a
+    x = unary(&p)
+    while p.k == T_OP or (p.k == T_NAME and (p.v == W_INSTANCEOF or (p.v == W_IN and not p.noin))):
+        r = rank(p.v)
+        if r == 0 or r < low:
+            break
+        t = p.v
+        next(&p)
+        y = binary(&p, r if t == X_POW else r + 1)
+        x = node(&p, BINARY, t, x, y, 0, 0, -1, at)
+    return x
+
+fn unary(p: mut P) int:
+    at = p.a
+    if p.k == T_OP:
+        if p.v == X_NOT or p.v == X_SUB or p.v == X_ADD or p.v == X_TILDE:
+            t = p.v
+            next(&p)
+            x = unary(&p)
+            return node(&p, UNARY, t, x, 0, 0, 0, -1, at)
+        if p.v == X_INC or p.v == X_DEC:
+            t = p.v
+            next(&p)
+            x = unary(&p)
+            return node(&p, UPDATE, t, x, 0, 0, 1, -1, at)
+    elif p.k == T_NAME:
+        if p.v == W_TYPEOF or p.v == W_VOID or p.v == W_DELETE:
+            t = p.v
+            next(&p)
+            x = unary(&p)
+            return node(&p, UNARY, t, x, 0, 0, 0, -1, at)
+        if p.v == W_AWAIT and (p.fa or (p.module and not p.fn_)):
+            next(&p)
+            x = unary(&p)
+            return node(&p, AWAIT, 0, x, 0, 0, 0, -1, at)
+    pure = p.pure
+    x = reach(&p, true)
+    if pure and (p.n[x].k == CALL or p.n[x].k == NEW):
+        p.n[x].d = p.n[x].d | C_PURE
+    if p.k == T_OP and (p.v == X_INC or p.v == X_DEC) and not p.nl:
+        t = p.v
+        next(&p)
+        return node(&p, UPDATE, t, x, 0, 0, 0, -1, at)
+    return x
+
+fn args(p: mut P) int:                           # after the "("
+    was = p.noin
+    p.noin = false
+    xs: [int] = []
+    while not op(p, X_RP) and p.err == "":
+        xs.push(spread(&p))
+        if not op(p, X_RP):
+            want(&p, X_COMMA)
+    p.noin = was
+    want(&p, X_RP)
+    return list(&p, xs)
+
+fn spread(p: mut P) int:
+    if op(p, X_DOTS):
+        at = p.a
+        next(&p)
+        x = assign(&p)
+        return node(&p, SPREAD, 0, x, 0, 0, 0, -1, at)
+    return assign(&p)
+
+fn reach(p: mut P, calls: bool) int:             # a primary and what is reached from it
+    at = p.a
+    asy = is_(p, W_ASYNC)
+    x = primary(&p)
+    while p.err == "":
+        if p.k == T_TPL:
+            y = template(&p)
+            x = node(&p, TAGGED, 0, x, y, 0, 0, -1, at)
+            continue
+        if p.k != T_OP:
+            break
+        if p.v == X_DOT:
+            next(&p)
+            x = dotted(&p, x, 0, at)
+        elif p.v == X_LS:
+            next(&p)
+            y = expr_in(&p)
+            want(&p, X_RS)
+            x = node(&p, INDEX, 0, x, y, 0, 0, -1, at)
+        elif p.v == X_LP and calls:
+            next(&p)
+            l = args(&p)
+            if asy and op(p, X_ARROW) and not p.nl and p.n[x].k == NAME:
+                return arrow(&p, l, F_ASYNC, at)
+            x = node(&p, CALL, 0, x, 0, 0, 0, l, at)
+        elif p.v == X_QDOT and calls:
+            next(&p)
+            if got(&p, X_LP):
+                l = args(&p)
+                x = node(&p, CALL, 0, x, 0, 0, C_CHAIN, l, at)
+            elif got(&p, X_LS):
+                y = expr_in(&p)
+                want(&p, X_RS)
+                x = node(&p, INDEX, 0, x, y, 0, C_CHAIN, -1, at)
+            else:
+                x = dotted(&p, x, C_CHAIN, at)
+        else:
+            break
+    return x
+
+fn dotted(p: mut P, x: int, d: int, at: int) int:
+    if p.k != T_NAME and p.k != T_PRIV:
+        unexpected(&p)
+        return x
+    here = p.a
+    what = p.v
+    y = node(&p, MEMBER, what, x, 0, 0, d, -1, here)
+    next(&p)
+    return y
+
+fn chained(p: P, x0: int) bool:                  # is there a ?. on its way?
+    x = x0
+    while true:
+        k = p.n[x].k
+        if k != MEMBER and k != INDEX and k != CALL and k != TAGGED:
+            return false
+        if p.n[x].d & C_CHAIN != 0:
+            return true
+        x = p.n[x].a
+    return false
+
+fn arrow_after(p: P, at: int) bool:
+    e = at
+    while ch(p, e) == 32:
+        e += 1
+    return ch(p, e) == 61 and ch(p, e + 1) == 62
+
+fn primary(p: mut P) int:
+    at = p.a
+    kind_ = p.k
+    match kind_:
+        T_NAME:
+            v = p.v
+            match v:
+                W_FUNCTION:
+                    return function(&p, 0, at, false)
+                W_CLASS:
+                    return class_(&p, false)
+                W_THIS:
+                    next(&p)
+                    return node(&p, THIS, 0, 0, 0, 0, 0, -1, at)
+                W_SUPER:
+                    next(&p)
+                    return node(&p, SUPER, 0, 0, 0, 0, 0, -1, at)
+                W_NULL:
+                    next(&p)
+                    return node(&p, NULL, 0, 0, 0, 0, 0, -1, at)
+                W_TRUE:
+                    next(&p)
+                    return node(&p, TRUE, 0, 0, 0, 0, 0, -1, at)
+                W_FALSE:
+                    next(&p)
+                    return node(&p, FALSE, 0, 0, 0, 0, 0, -1, at)
+                W_NEW:
+                    return new_(&p)
+                W_IMPORT:
+                    next(&p)
+                    if got(&p, X_DOT):
+                        t = atom(&p, "import." + p.names[max(p.v, 0)])
+                        next(&p)
+                        return node(&p, META if p.names[t] == "import.meta" else IMPORTF, t, 0, 0, 0, 0, -1, at)
+                    t = atom(&p, "import")
+                    return node(&p, IMPORTF, t, 0, 0, 0, 0, -1, at)
+                W_ASYNC:
+                    c, q, nl = peek(p)
+                    if not nl and is_word(c):
+                        w = peek_word(p, q)
+                        if w == "function":
+                            next(&p)
+                            return function(&p, F_ASYNC, at, false)
+                        if w != "in" and w != "instanceof" and (w != "of" or arrow_after(p, q + 2)):
+                            next(&p)
+                            x = name(&p)
+                            l = list(&p, [x])
+                            if not op(p, X_ARROW):
+                                unexpected(&p)
+                            return arrow(&p, l, F_ASYNC, at)
+                _:
+                    pass
+            return name(&p)
+        T_NUM | T_BIG:
+            t = atom(&p, p.src[p.a..p.b])
+            k = NUM if p.k == T_NUM else BIG
+            next(&p)
+            return node(&p, k, t, 0, 0, 0, 0, -1, at)
+        T_STR:
+            return str_node(&p)
+        T_TPL:
+            return template(&p)
+        T_PRIV:
+            t = p.v
+            next(&p)
+            return node(&p, PRIV, t, 0, 0, 0, 0, -1, at)
+        T_OP:
+            word_ = p.v
+            match word_:
+                X_LP:
+                    return paren(&p)
+                X_LS:
+                    return array(&p)
+                X_LB:
+                    return object(&p)
+                X_DIV | X_DIVSET:
+                    return regex(&p)
+                _:
+                    pass
+        _:
+            pass
+    unexpected(&p)
+    return node(&p, NULL, 0, 0, 0, 0, 0, -1, at)
+
+fn regex(p: mut P) int:
+    at = p.a
+    i = p.a + 1
+    in_set = false
+    while i < p.size:
+        c = p.src.byte(i)
+        if c == 10 or c == 13:
+            break
+        if c == 92:
+            i += 1
+        elif c == 91:
+            in_set = true
+        elif c == 93:
+            in_set = false
+        elif c == 47 and not in_set:
+            break
+        i += 1
+    if ch(p, i) != 47:
+        fail(&p, "a regular expression that doesn't end", at)
+        return at * 0
+    i += 1
+    while is_word(ch(p, i)):
+        i += 1
+    p.i = i
+    p.b = i
+    t = atom(&p, p.src[at..i])
+    next(&p)
+    return node(&p, REGEX, t, 0, 0, 0, 0, -1, at)
+
+fn template(p: mut P) int:                       # from the backtick
+    p.modern = true
+    at = p.a
+    xs: [int] = []
+    i = p.a + 1
+    while true:
+        a = i
+        while i < p.size and p.src.byte(i) != 96 and not (p.src.byte(i) == 36 and ch(p, i + 1) == 123):
+            if p.src.byte(i) == 92:
+                i += 1
+            i += 1
+        if i >= p.size:
+            fail(&p, "a template that doesn't end", at)
+            break
+        t = atom(&p, p.src[a..i])
+        xs.push(node(&p, QUASI, t, 0, 0, 0, 0, -1, a))
+        if p.src.byte(i) == 96:
+            p.i = i + 1
+            p.b = p.i
+            next(&p)
+            break
+        p.i = i + 2
+        next(&p)
+        xs.push(expr_in(&p))
+        if not op(p, X_RB):
+            unexpected(&p)
+            break
+        i = p.a + 1
+    l = list(&p, xs)
+    return node(&p, TPL, 0, 0, 0, 0, 0, l, at)
+
+fn new_(p: mut P) int:
+    at = p.a
+    pure = p.pure
+    next(&p)
+    if got(&p, X_DOT):
+        next(&p)
+        t = atom(&p, "new.target")
+        return node(&p, META, t, 0, 0, 0, 0, -1, at)
+    x = new_(&p) if is_(p, W_NEW) else reach(&p, false)
+    if p.n[x].k == NEW:                          # (new new X()().y)
+        while op(p, X_DOT) or op(p, X_LS):
+            if got(&p, X_DOT):
+                x = dotted(&p, x, 0, at)
+            else:
+                next(&p)
+                y = expr_in(&p)
+                want(&p, X_RS)
+                x = node(&p, INDEX, 0, x, y, 0, 0, -1, at)
+    l = -1
+    if got(&p, X_LP):
+        l = args(&p)
+    else:
+        l = list(&p, [])
+    return node(&p, NEW, 0, x, 0, 0, C_PURE if pure else 0, l, at)
+
+fn paren(p: mut P) int:                          # (a), (a, b), or an arrow's parameters
+    at = p.a
+    next(&p)
+    was = p.noin
+    p.noin = false
+    xs: [int] = []
+    only = false                                 # it can only be parameters
+    while not op(p, X_RP) and p.err == "":
+        only = only or op(p, X_DOTS)
+        xs.push(spread(&p))
+        if not op(p, X_RP):
+            want(&p, X_COMMA)
+            only = only or op(p, X_RP)
+    p.noin = was
+    want(&p, X_RP)
+    if op(p, X_ARROW) and not p.nl:
+        l = list(&p, xs)
+        return arrow(&p, l, 0, at)
+    if only or len(xs) == 0:
+        unexpected(&p)
+        return node(&p, NULL, 0, 0, 0, 0, 0, -1, at)
+    if len(xs) == 1:
+        if chained(p, xs[0]):
+            return node(&p, PAREN, 0, xs[0], 0, 0, 0, -1, at)
+        if p.n[xs[0]].k == NAME:                 # (so that `(a) => ` and `(a)` aren't taken for `a =>`)
+            return xs[0]
+        return xs[0]
+    l = list(&p, xs)
+    return node(&p, SEQ, 0, 0, 0, 0, 0, l, at)
+
+fn arrow(p: mut P, l: int, d: int, at: int) int: # from the =>
+    p.modern = true
+    fa = p.fa
+    fg = p.fg
+    in_fn = p.fn_
+    p.fa = d & F_ASYNC != 0
+    p.fg = false
+    next(&p)
+    body = -1
+    f = d | F_ARROW
+    if op(p, X_LB):
+        p.fn_ = true
+        was = p.noin
+        p.noin = false
+        body = body_(&p)
+        p.noin = was
+    else:
+        if p.fa or in_fn or not p.module:
+            p.fn_ = true
+        body = assign(&p)
+        f = f | F_EXPR
+    p.fa = fa
+    p.fg = fg
+    p.fn_ = in_fn
+    return node(&p, FUNC, 0, -1, 0, body, f, l, at)
+
+fn array(p: mut P) int:
+    at = p.a
+    next(&p)
+    was = p.noin
+    p.noin = false
+    xs: [int] = []
+    while not op(p, X_RS) and p.err == "":
+        if op(p, X_COMMA):
+            here = p.a
+            xs.push(node(&p, HOLE, 0, 0, 0, 0, 0, -1, here))
+            next(&p)
+            continue
+        xs.push(spread(&p))
+        if not op(p, X_RS):
+            want(&p, X_COMMA)
+    p.noin = was
+    want(&p, X_RS)
+    l = list(&p, xs)
+    return node(&p, ARRAY, 0, 0, 0, 0, 0, l, at)
+
+# A property's name; d gets P_COMPUTED for [x].
+fn key(p: mut P, d: mut int) int:
+    at = p.a
+    kind_ = p.k
+    match kind_:
+        T_NAME | T_PRIV:
+            k = KEY if p.k == T_NAME else PRIV
+            t = p.v
+            next(&p)
+            return node(&p, k, t, 0, 0, 0, 0, -1, at)
+        T_STR:
+            return str_node(&p)
+        T_NUM | T_BIG:
+            t = atom(&p, p.src[p.a..p.b])
+            k = NUM if p.k == T_NUM else BIG
+            next(&p)
+            return node(&p, k, t, 0, 0, 0, 0, -1, at)
+        _:
+            pass
+    if got(&p, X_LS):
+        d = d | P_COMPUTED
+        x = assign_in(&p)
+        want(&p, X_RS)
+        return x
+    unexpected(&p)
+    return node(&p, KEY, 0, 0, 0, 0, 0, -1, at)
+
+fn names_itself(p: P) bool:                      # after `get`, `static` ...: was that the name?
+    return p.k == T_END or (p.k == T_OP and (p.v == X_LP or p.v == X_COLON or p.v == X_COMMA or p.v == X_RB or p.v == X_SET or p.v == X_SEMI))
+
+fn object(p: mut P) int:
+    at = p.a
+    next(&p)
+    was = p.noin
+    p.noin = false
+    xs: [int] = []
+    while not op(p, X_RB) and p.err == "":
+        xs.push(property(&p))
+        if not op(p, X_RB):
+            want(&p, X_COMMA)
+    p.noin = was
+    want(&p, X_RB)
+    l = list(&p, xs)
+    return node(&p, OBJECT, 0, 0, 0, 0, 0, l, at)
+
+fn property(p: mut P) int:
+    at = p.a
+    if op(p, X_DOTS):
+        return spread(&p)
+    f = F_METHOD
+    d = 0
+    k = -1
+    if p.k == T_NAME and not p.esc and (p.v == W_ASYNC or p.v == W_GET or p.v == W_SET):
+        v = p.v
+        next(&p)
+        if names_itself(p):
+            k = node(&p, KEY, v, 0, 0, 0, 0, -1, at)
+        elif v == W_ASYNC:
+            f = f | F_ASYNC
+        else:
+            d = P_GET if v == W_GET else P_SET
+    if k < 0:
+        if got(&p, X_MUL):
+            f = f | F_GEN
+        k = key(&p, &d)
+    if op(p, X_LP):
+        x = method(&p, f)
+        return node(&p, METHOD, 0, k, x, 0, d, -1, at)
+    if got(&p, X_COLON):
+        x = assign(&p)
+        return node(&p, PROP, 0, k, x, 0, d, -1, at)
+    if p.n[k].k != KEY or f != F_METHOD or d != 0 or p.n[k].t < RESERVED:
+        unexpected(&p)
+        return k
+    t = p.n[k].t
+    x = node(&p, NAME, t, -1, 0, 0, 0, -1, at)
+    if op(p, X_SET):                             # ({a = 1}) = ...
+        next(&p)
+        y = assign(&p)
+        x = node(&p, ASSIGN, X_SET, x, y, 0, 0, -1, at)
+    return node(&p, PROP, 0, k, x, 0, P_SHORT, -1, at)
+
+fn method(p: mut P, f: int) int:                 # from its "("
+    at = p.a
+    return rest_of_function(&p, -1, f, at)
+
+fn function(p: mut P, f: int, at: int, decl: bool) int:      # from `function`
+    next(&p)
+    d = f | (F_DECL if decl else 0)
+    if got(&p, X_MUL):
+        d = d | F_GEN
+    n = -1
+    if p.k == T_NAME and not op(p, X_LP):
+        n = name(&p)
+    return rest_of_function(&p, n, d, at)
+
+fn rest_of_function(p: mut P, n: int, d: int, at: int) int:
+    fa = p.fa
+    fg = p.fg
+    in_fn = p.fn_
+    was = p.noin
+    p.noin = false
+    p.fa = d & F_ASYNC != 0
+    p.fg = d & F_GEN != 0
+    p.fn_ = true
+    want(&p, X_LP)
+    l = args(&p)
+    body = body_(&p)
+    p.fa = fa
+    p.fg = fg
+    p.fn_ = in_fn
+    p.noin = was
+    return node(&p, FUNC, 0, n, 0, body, d, l, at)
+
+fn body_(p: mut P) int:                          # { with directives }
+    at = p.a
+    want(&p, X_LB)
+    xs: [int] = []
+    directives(&p, &xs)
+    while not op(p, X_RB) and p.err == "":
+        xs.push(statement(&p))
+    want_after_body(&p)
+    l = list(&p, xs)
+    return node(&p, BLOCK, 0, 0, 0, 0, 0, l, at)
+
+fn want_after_body(p: mut P):
+    want(&p, X_RB)
+
+fn directives(p: mut P, xs: mut [int]):
+    while p.k == T_STR:
+        c, q, nl = peek(p)
+        if not (c == 59 or c == 125 or c == 0 or (nl and not (c == 46 or c == 40 or c == 91 or c == 44 or c == 43 or c == 45 or c == 42 or c == 47 or c == 63 or c == 61 or c == 38 or c == 124 or c == 94 or c == 37 or c == 60 or c == 62 or c == 96 or c == 33 or peek_word(p, q) == "in" or peek_word(p, q) == "instanceof"))):
+            return
+        x = str_node(&p)
+        p.n[x].k = DIRECTIVE
+        semi(&p)
+        xs.push(x)
+
+fn class_(p: mut P, decl: bool) int:
+    p.modern = true
+    at = p.a
+    next(&p)
+    n = -1
+    if p.k == T_NAME and p.v != W_EXTENDS:
+        n = name(&p)
+    sup = -1
+    if is_(p, W_EXTENDS):
+        next(&p)
+        sup = reach(&p, true)
+    was = p.noin
+    p.noin = false
+    want(&p, X_LB)
+    xs: [int] = []
+    while not op(p, X_RB) and p.err == "":
+        if got(&p, X_SEMI):
+            continue
+        xs.push(member(&p))
+    p.noin = was
+    want(&p, X_RB)
+    l = list(&p, xs)
+    return node(&p, CLASS, 0, n, sup, 0, F_DECL if decl else 0, l, at)
+
+fn member(p: mut P) int:
+    at = p.a
+    d = 0
+    f = F_METHOD
+    k = -1
+    if op(p, X_AT):
+        here = p.a
+        fail(&p, "decorators are to be compiled first", here)
+        return at * 0
+    if is_(p, W_STATIC):
+        next(&p)
+        if op(p, X_LB):
+            fa = p.fa
+            fg = p.fg
+            in_fn = p.fn_
+            p.fa = false
+            p.fg = false
+            p.fn_ = true
+            b = body_(&p)
+            p.fa = fa
+            p.fg = fg
+            p.fn_ = in_fn
+            return node(&p, STATIC, 0, 0, 0, b, 0, -1, at)
+        if names_itself(p):
+            k = node(&p, KEY, W_STATIC, 0, 0, 0, 0, -1, at)
+        else:
+            d = P_STATIC
+    if k < 0 and p.k == T_NAME and not p.esc and (p.v == W_ASYNC or p.v == W_GET or p.v == W_SET):
+        v = p.v
+        kat = p.a
+        next(&p)
+        if names_itself(p) or (p.nl and (v == W_ASYNC or op(p, X_MUL))):
+            k = node(&p, KEY, v, 0, 0, 0, 0, -1, kat)
+        elif v == W_ASYNC:
+            f = f | F_ASYNC
+        else:
+            d = d | (P_GET if v == W_GET else P_SET)
+    if k < 0:
+        if got(&p, X_MUL):
+            f = f | F_GEN
+        k = key(&p, &d)
+    if op(p, X_LP):
+        x = method(&p, f)
+        return node(&p, METHOD, 0, k, x, 0, d, -1, at)
+    v = -1
+    if got(&p, X_SET):
+        fa = p.fa
+        fg = p.fg
+        in_fn = p.fn_
+        p.fa = false
+        p.fg = false
+        p.fn_ = true
+        v = assign(&p)
+        p.fa = fa
+        p.fg = fg
+        p.fn_ = in_fn
+    semi(&p)
+    return node(&p, FIELD, 0, k, v, 0, d, -1, at)
+
+# ------------------------------------------------ statements
+fn block(p: mut P) int:
+    at = p.a
+    want(&p, X_LB)
+    xs: [int] = []
+    while not op(p, X_RB) and p.err == "":
+        xs.push(statement(&p))
+    want(&p, X_RB)
+    l = list(&p, xs)
+    return node(&p, BLOCK, 0, 0, 0, 0, 0, l, at)
+
+fn vars(p: mut P, kind: int, at: int) int:       # after `var`
+    p.modern = p.modern or kind != V_VAR
+    xs: [int] = []
+    while p.err == "":
+        a = p.a
+        t = reach(&p, false) if op(p, X_LS) or op(p, X_LB) else name(&p)
+        v = -1
+        if got(&p, X_SET):
+            v = assign(&p)
+        xs.push(node(&p, DECL, 0, t, v, 0, 0, -1, a))
+        if not got(&p, X_COMMA):
+            break
+    l = list(&p, xs)
+    return node(&p, VAR, 0, 0, 0, 0, kind, l, at)
+
+fn named_of(p: P, at: int, wait: bool) bool:                 # `using of = x`, `await using of of xs`: something is called `of`
+    e = at
+    while ch(p, e) == 32:
+        e += 1
+    return (ch(p, e) == 61 and ch(p, e + 1) != 62) or (wait and peek_word(p, e) == "of")
+
+# The kind of declaration that starts here, or -1.
+fn declares(p: P) int:
+    if p.k != T_NAME:
+        return -1
+    if p.v == W_VAR:
+        return V_VAR
+    if p.v == W_CONST:
+        return V_CONST
+    if p.v != W_LET and p.v != W_USING and p.v != W_AWAIT:
+        return -1
+    c, q, nl = peek(p)
+    w = peek_word(p, q)
+    if p.v == W_LET:
+        return V_LET if c == 91 or c == 123 or c == 92 or (is_word(c) and w != "in" and w != "instanceof" and w != "of") else -1
+    if p.v == W_USING:
+        return V_USING if not nl and is_word(c) and w != "in" and w != "instanceof" and (w != "of" or named_of(p, q + 2, false)) else -1
+    if w == "using" and not nl and (p.fa or (p.module and not p.fn_)):
+        e = q + 5
+        while ch(p, e) == 32:
+            e += 1
+        w = peek_word(p, e)
+        return V_AWAITUSING if w != "" and w != "in" and w != "instanceof" and (w != "of" or named_of(p, e + 2, true)) else -1
+    return -1
+
+fn declaration(p: mut P, kind: int) int:
+    at = p.a
+    next(&p)
+    if kind == V_AWAITUSING:
+        next(&p)
+    return vars(&p, kind, at)
+
+fn paren_expr(p: mut P) int:
+    want(&p, X_LP)
+    x = expr_in(&p)
+    want(&p, X_RP)
+    return x
+
+fn label(p: mut P) int:
+    t = -1
+    if p.k == T_NAME and not p.nl and p.v >= RESERVED:
+        t = p.v
+        next(&p)
+    semi(&p)
+    return t
+
+fn inner(p: mut P) int:                          # a statement that can't be a declaration: `let` before a new line is a name
+    if is_(p, W_LET):
+        c, q, nl = peek(p)
+        if nl and c != 91:
+            at = p.a
+            x = name(&p)
+            return node(&p, EXPR, 0, x, 0, 0, 0, -1, at)
+    return statement(&p)
+
+fn statement(p: mut P) int:
+    at = p.a
+    if p.k == T_OP:
+        if p.v == X_LB:
+            return block(&p)
+        if p.v == X_SEMI:
+            next(&p)
+            return node(&p, EMPTY, 0, 0, 0, 0, 0, -1, at)
+    if p.k == T_NAME:
+        kind = declares(p)
+        if kind >= 0:
+            x = declaration(&p, kind)
+            semi(&p)
+            return x
+        word_ = p.v
+        match word_:
+            W_FUNCTION:
+                return function(&p, 0, at, true)
+            W_ASYNC:
+                c, q, nl = peek(p)
+                if not nl and c == 102 and peek_word(p, q) == "function":
+                    next(&p)
+                    return function(&p, F_ASYNC, at, true)
+            W_CLASS:
+                return class_(&p, true)
+            W_IF:
+                next(&p)
+                a = paren_expr(&p)
+                b = inner(&p)
+                c = -1
+                if is_(p, W_ELSE):
+                    next(&p)
+                    c = inner(&p)
+                return node(&p, IF, 0, a, b, c, 0, -1, at)
+            W_FOR:
+                return for_(&p)
+            W_WHILE:
+                next(&p)
+                a = paren_expr(&p)
+                b = inner(&p)
+                return node(&p, WHILE, 0, a, 0, 0, b, -1, at)
+            W_DO:
+                next(&p)
+                b = inner(&p)
+                if not is_(p, W_WHILE):
+                    unexpected(&p)
+                next(&p)
+                a = paren_expr(&p)
+                _ = got(&p, X_SEMI)
+                return node(&p, DO, 0, a, 0, 0, b, -1, at)
+            W_RETURN:
+                next(&p)
+                a = -1
+                if not (op(p, X_SEMI) or op(p, X_RB) or p.nl or p.k == T_END):
+                    a = expr(&p)
+                semi(&p)
+                return node(&p, RETURN, 0, a, 0, 0, 0, -1, at)
+            W_THROW:
+                next(&p)
+                a = expr(&p)
+                semi(&p)
+                return node(&p, THROW, 0, a, 0, 0, 0, -1, at)
+            W_BREAK:
+                next(&p)
+                t = label(&p)
+                return node(&p, BREAK, t, 0, 0, 0, 0, -1, at)
+            W_CONTINUE:
+                next(&p)
+                t = label(&p)
+                return node(&p, CONTINUE, t, 0, 0, 0, 0, -1, at)
+            W_SWITCH:
+                return switch_(&p)
+            W_TRY:
+                next(&p)
+                a = block(&p)
+                b = -1
+                c = -1
+                d = -1
+                if is_(p, W_CATCH):
+                    next(&p)
+                    if got(&p, X_LP):
+                        b = primary(&p) if op(p, X_LS) or op(p, X_LB) else name(&p)
+                        want(&p, X_RP)
+                    c = block(&p)
+                if is_(p, W_FINALLY):
+                    next(&p)
+                    d = block(&p)
+                if c < 0 and d < 0:
+                    unexpected(&p)
+                return node(&p, TRY, 0, a, b, c, d, -1, at)
+            W_DEBUGGER:
+                next(&p)
+                semi(&p)
+                return node(&p, DEBUGGER, 0, 0, 0, 0, 0, -1, at)
+            W_WITH:
+                next(&p)
+                a = paren_expr(&p)
+                b = inner(&p)
+                return node(&p, WITH, 0, a, 0, 0, b, -1, at)
+            W_IMPORT:
+                c, q, nl = peek(p)
+                if c != 40 and c != 46:
+                    return import_(&p)
+            W_EXPORT:
+                return export_(&p)
+            _:
+                pass
+    x = expr(&p)
+    if p.n[x].k == NAME and op(p, X_COLON) and p.n[x].p == at:
+        next(&p)
+        s = inner(&p)
+        t = p.n[x].t
+        return node(&p, LABEL, t, s, 0, 0, 0, -1, at)
+    semi(&p)
+    return node(&p, EXPR, 0, x, 0, 0, 0, -1, at)
+
+fn for_(p: mut P) int:
+    at = p.a
+    next(&p)
+    wait = 0
+    if is_(p, W_AWAIT):
+        next(&p)
+        wait = 1
+    want(&p, X_LP)
+    a = -1
+    was = p.noin
+    p.noin = true
+    kind = declares(p)
+    if kind >= 0:
+        a = declaration(&p, kind)
+    elif not op(p, X_SEMI):
+        a = expr(&p)
+    p.noin = was
+    if a >= 0 and (is_(p, W_OF) or is_(p, W_IN)):
+        of = p.v == W_OF
+        next(&p)
+        b = assign_in(&p) if of else expr_in(&p)
+        want(&p, X_RP)
+        s = inner(&p)
+        return node(&p, FOROF if of else FORIN, 0, a, b, wait, s, -1, at)
+    want(&p, X_SEMI)
+    b = -1 if op(p, X_SEMI) else expr_in(&p)
+    want(&p, X_SEMI)
+    c = -1 if op(p, X_RP) else expr_in(&p)
+    want(&p, X_RP)
+    s = inner(&p)
+    return node(&p, FOR, 0, a, b, c, s, -1, at)
+
+fn switch_(p: mut P) int:
+    at = p.a
+    next(&p)
+    a = paren_expr(&p)
+    want(&p, X_LB)
+    xs: [int] = []
+    while not op(p, X_RB) and p.err == "":
+        c = p.a
+        t = -1
+        if is_(p, W_CASE):
+            next(&p)
+            t = expr_in(&p)
+        elif is_(p, W_DEFAULT):
+            next(&p)
+        else:
+            unexpected(&p)
+        want(&p, X_COLON)
+        ys: [int] = []
+        while not (op(p, X_RB) or is_(p, W_CASE) or is_(p, W_DEFAULT)) and p.err == "":
+            ys.push(statement(&p))
+        l = list(&p, ys)
+        xs.push(node(&p, CASE, 0, t, 0, 0, 0, l, c))
+    want(&p, X_RB)
+    l = list(&p, xs)
+    return node(&p, SWITCH, 0, a, 0, 0, 0, l, at)
+
+fn source(p: mut P, d: mut int) int:             # 'x' with { ... }: the text, as an STR's node
+    if p.k != T_STR:
+        unexpected(&p)
+        return -1
+    x = str_node(&p)
+    if p.k == T_NAME and (p.v == W_WITH or p.names[p.v] == "assert") and not (p.nl and p.v != W_WITH):
+        a = p.a
+        next(&p)
+        _ = object(&p)
+        d = atom(&p, p.src[a..p.end])
+    return x
+
+fn module_name(p: mut P) int:                    # a name, or a string for one
+    if p.k == T_STR:
+        return str_node(&p)
+    if p.k != T_NAME:
+        unexpected(&p)
+        here = p.a
+        return node(&p, KEY, 0, 0, 0, 0, 0, -1, here)
+    here = p.a
+    what = p.v
+    x = node(&p, KEY, what, 0, 0, 0, 0, -1, here)
+    next(&p)
+    return x
+
+fn import_(p: mut P) int:
+    at = p.a
+    next(&p)
+    d = -1
+    if p.k == T_STR:
+        s = source(&p, &d)
+        semi(&p)
+        return node(&p, IMPORT, s, -1, -1, 0, d, -1, at)
+    a = -1
+    b = -1
+    l = -1
+    if p.k == T_NAME:
+        a = name(&p)
+        if p.k == T_NAME and not is_(p, W_FROM):
+            fail(&p, "import " + p.names[p.n[a].t] + " isn't supported", at)
+        if op(p, X_COMMA):
+            next(&p)
+    if got(&p, X_MUL):
+        next(&p)                                 # as
+        b = name(&p)
+    elif got(&p, X_LB):
+        xs: [int] = []
+        while not op(p, X_RB) and p.err == "":
+            s = p.a
+            m = module_name(&p)
+            local = -1
+            if is_(p, W_AS):
+                next(&p)
+                local = name(&p)
+            else:
+                t = p.n[m].t
+                local = node(&p, NAME, t, -1, 0, 0, 0, -1, s)
+            xs.push(node(&p, SPEC, 0, local, m, 0, 0, -1, s))
+            if not op(p, X_RB):
+                want(&p, X_COMMA)
+        want(&p, X_RB)
+        l = list(&p, xs)
+    if not is_(p, W_FROM):
+        unexpected(&p)
+    next(&p)
+    s = source(&p, &d)
+    semi(&p)
+    return node(&p, IMPORT, s, a, b, 0, d, l, at)
+
+fn export_(p: mut P) int:
+    at = p.a
+    next(&p)
+    d = -1
+    if is_(p, W_DEFAULT):
+        next(&p)
+        x = -1
+        if is_(p, W_FUNCTION):
+            here = p.a
+            x = function(&p, 0, here, true)
+        elif is_(p, W_CLASS):
+            x = class_(&p, true)
+        else:
+            if is_(p, W_ASYNC):
+                c, q, nl = peek(p)
+                if not nl and peek_word(p, q) == "function":
+                    a = p.a
+                    next(&p)
+                    x = function(&p, F_ASYNC, a, true)
+            if x < 0:
+                x = assign(&p)
+                semi(&p)
+        return node(&p, EXPORTDEF, 0, x, 0, 0, 0, -1, at)
+    if got(&p, X_MUL):
+        a = -1
+        if is_(p, W_AS):
+            next(&p)
+            a = module_name(&p)
+        next(&p)                                 # from
+        s = source(&p, &d)
+        semi(&p)
+        return node(&p, EXPORTALL, s, a, 0, 0, d, -1, at)
+    if got(&p, X_LB):
+        xs: [int] = []
+        while not op(p, X_RB) and p.err == "":
+            s = p.a
+            m = module_name(&p)
+            o = m
+            if is_(p, W_AS):
+                next(&p)
+                o = module_name(&p)
+            xs.push(node(&p, SPEC, 0, m, o, 0, 0, -1, s))
+            if not op(p, X_RB):
+                want(&p, X_COMMA)
+        want(&p, X_RB)
+        s = -1
+        if is_(p, W_FROM):
+            next(&p)
+            s = source(&p, &d)
+        else:                                    # names of this module
+            for x in xs:
+                m = p.n[x].a
+                t = p.n[m].t
+                q = p.n[m].p
+                y = node(&p, NAME, t, -1, 0, 0, 0, -1, q)
+                p.n[x].a = y
+        semi(&p)
+        l = list(&p, xs)
+        return node(&p, EXPORT, s, 0, 0, 0, d, l, at)
+    x = statement(&p)
+    k = p.n[x].k
+    if k != VAR and k != FUNC and k != CLASS:
+        unexpected(&p)
+    return node(&p, EXPORTDECL, 0, x, 0, 0, 0, -1, at)
+
+fn program(p: mut P) int:                        # a BLOCK
+    next(&p)
+    xs: [int] = []
+    directives(&p, &xs)
+    while p.k != T_END and p.err == "":
+        xs.push(statement(&p))
+    l = list(&p, xs)
+    return node(&p, BLOCK, 0, 0, 0, 0, 0, l, 0)

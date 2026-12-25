@@ -100,6 +100,12 @@ fn source_map(src: str, out: str, file: str, source: str) str:
 # The same, with out[..skip] (ternts' prologue: helpers, exports list) left unmapped:
 # pass len(output.head).
 fn source_map_from(src: str, out: str, skip: int, file: str, source: str) str:
+    return map_json("\"names\":[],\"mappings\":\"" + mappings_from(src, out, skip) + "\"", file, source)
+
+fn map_json(rest: str, file: str, source: str) str:          # rest: names and mappings
+    return "{\"version\":3,\"file\":" + json_quote(file) + ",\"sources\":[" + json_quote(source) + "]," + rest + "}"
+
+fn mappings_from(src: str, out: str, skip: int) str:
     starts = line_starts(src)
     idx = line_index(src, starts)
     mappings = ""
@@ -200,7 +206,7 @@ fn source_map_from(src: str, out: str, skip: int, file: str, source: str) str:
                     sp = f + (w - t)
             t = w
         k = e + 1
-    return "{\"version\":3,\"file\":" + json_quote(file) + ",\"sources\":[" + json_quote(source) + "],\"names\":[],\"mappings\":\"" + mappings + "\"}"
+    return mappings
 
 # Where each source line's first 8 bytes (from its first non-blank) occur: key -> positions.
 fn line_index(src: str, starts: [int]) {str: [int]}:

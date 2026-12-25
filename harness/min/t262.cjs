@@ -1,0 +1,13 @@
+// t262.cjs ROOT PART OF: language tests that pass wrapped in a function; do they still, minified?
+const fs=require('fs'),path=require('path'),vm=require('vm'),cp=require('child_process'); const [,,T,part,of]=process.argv; const D=__dirname+'/t262-'+part; fs.rmSync(D,{recursive:true,force:true}); fs.mkdirSync(D);
+const all=[]; (function go(d){for(const e of fs.readdirSync(d,{withFileTypes:true})){const p=d+'/'+e.name; if(e.isDirectory()) go(p); else if(e.name.endsWith('.js')&&!e.name.includes('_FIXTURE')) all.push(p)}})(T+'/test/language'); 
+const H={}; const inc=n=>H[n]??=new vm.Script(fs.readFileSync(T+'/harness/'+n,'utf8'),{filename:n});
+const run=(code,incs,async,ctxOnly)=>new Promise(res=>{ let done=false; const fin=v=>{if(!done){done=true;res(v)}}; const c=vm.createContext({print(){},console:{log(){}}}); c.$262={global:vm.runInContext('this',c),evalScript:s=>vm.runInContext(s,c),createRealm(){throw 1},gc(){},detachArrayBuffer(){}}; c.$DONE=e=>fin(e?'E '+(e.name||e)+(e.message||''):'ok');
+ try{ for(const i of ['assert.js','sta.js',...incs]) inc(i).runInContext(c); vm.runInContext(code,c,{timeout:2000}); if(!async) return fin('ok'); setTimeout(()=>fin('timeout'),300) }catch(e){ fin('E '+(e&&e.name)+' '+(e&&e.message)) } });
+process.on('unhandledRejection',()=>{}); process.on('uncaughtException',()=>{});
+(async()=>{ const jobs=[]; for(let i=+part;i<all.length;i+=+of){ const f=all[i], s=fs.readFileSync(f,'utf8'); const m=/\/\*---([\s\S]*?)---\*\//.exec(s); if(!m||/^negative:/m.test(m[1])||/flags:.*(module|raw|CanBlock)/.test(m[1])) continue;
+ const incs=(/includes:\s*\[(.*?)\]/.exec(m[1])||[,''])[1].split(',').map(x=>x.trim()).filter(Boolean); const async=/flags:.*async/.test(m[1]); const body=s.replace(m[0],'').replace(/^\/\/.*$/gm,''); const w=(/onlyStrict/.test(m[1])?'"use strict";':'')+'(function(){'+body+'\n})();';
+ if(await run(w,incs,async)!=='ok') continue; const a=D+'/'+i+'.js'; fs.writeFileSync(a,w); jobs.push([f,a,a+'.o',incs,async]) }
+ fs.writeFileSync(D+'/l',jobs.map(j=>j[1]+'\t'+j[2]).join('\n')); const r=cp.spawnSync(__dirname+'/mc',[process.env.FL||'wrs',D+'/l'],{encoding:'utf8',maxBuffer:1e9}); const errs=r.stdout.split('\n').filter(Boolean); let bad=0;
+ for(const j of jobs){ if(!fs.existsSync(j[2])) {bad++;console.log('PARSE',j[0].slice(T.length+15),(errs.find(e=>e.includes(j[1]+':'))||'').slice(-90)); continue} const v=await run(fs.readFileSync(j[2],'utf8'),j[3],j[4]); if(v!=='ok'){bad++;console.log('BAD',j[0].slice(T.length+15),j[2].slice(D.length+1),v.slice(0,110).replace(/\n/g,' '))} }
+ console.log('TOTAL',jobs.length,'bad',bad,'status',r.status); process.exit(0) })();

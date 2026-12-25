@@ -1,0 +1,11 @@
+const fs=require('fs'),cp=require('child_process'),zlib=require('zlib'),path=require('path');
+const [,,E,A,SW]=process.argv; const esb=require(A+'/esbuild@0.21.5/node_modules/esbuild'), ter=require(A+'/terser@5.39.0/node_modules/terser'), swc=require(SW);
+const gz=s=>zlib.gzipSync(s,{level:9}).length, k=n=>(n/1000).toFixed(1).padStart(8);
+(async()=>{ const out=[]; for(const f of process.argv.slice(5)){ const p=path.join(E,f), s=fs.readFileSync(p,'utf8'); const row={};
+ const t=async(n,g)=>{ const a=performance.now(); let c; try{c=await g()}catch(e){row[n]='FAIL '+String(e.message||e).slice(0,80);return} row[n]=k(c.length)+' kB'+k(gz(c))+' gz'+(performance.now()-a).toFixed(0).padStart(7)+' ms' };
+ console.log(f, k(s.length)); fs.writeFileSync('l1',p+'\t'+__dirname+'/one.js');
+ await t('ternts',()=>{const r=cp.spawnSync(__dirname+'/mc',['wrsd','l1'],{encoding:'utf8'}); if(r.stdout||r.status) throw Error(r.stdout+r.status); return fs.readFileSync('one.js','utf8')});
+ await t('swc',()=>swc.minifySync(s,{compress:{global_defs:{'process.env.NODE_ENV':'production'}},mangle:{toplevel:true},module:false}).code);
+ await t('esbuild',()=>esb.transformSync(s,{minify:true,format:'cjs',define:{'process.env.NODE_ENV':'"production"'}}).code);
+ if(s.length<3e6) await t('terser',async()=>(await ter.minify(s,{compress:{global_defs:{'process.env.NODE_ENV':'production'}},mangle:{toplevel:true}})).code);
+ for(const n in row) console.log('  ',n.padEnd(8),row[n]) } })();
