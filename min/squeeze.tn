@@ -50,6 +50,8 @@ fn join(p: mut P, m: mut Names, a0: int, b: int) int:
         n = p.n[e]
         if (n.k != ASSIGN and n.k != UPDATE) or p.n[n.a].k != NAME or p.n[n.a].a < 0:
             break
+        if m.y[p.n[n.a].a].kind == S_SELF:       # (a function's own name can't be changed: nothing happens)
+            break
         if n.k == UPDATE:
             p.n[e].d = 1                         # (x++, x is ++x)
         y = p.n[n.a].a
@@ -805,6 +807,10 @@ fn ex(p: mut P, m: mut Names, x: int) int:
                 a = mk_seq(&p, z, a)
             p.n[x].a = a
             all_of(&p, &m, n.l)
+            if m.apart and n.k == CALL and n.d == 0 and m.withs == 0:
+                y = inlined(&p, &m, x)
+                if y >= 0:
+                    return y
             if n.k == NEW and p.n[a].k == NAME and p.n[a].a < 0 and m.withs == 0 and same_without_new(p.names[p.n[a].t]):
                 p.n[x].k = CALL
         MEMBER:
@@ -868,6 +874,16 @@ fn gone(p: P, m: Names, x: int) bool:            # a name that nobody uses
     return y >= 0 and m.y[y].uses == 0 and not m.y[y].keep and not (m.y[y].stay and m.y[y].kind == S_SELF) and not m.ask.keep_unused
 
 fn function_(p: mut P, m: mut Names, x: int):
+    if p.n[x].d & F_DONE != 0:
+        return
+    more = m.more
+    m.more = false
+    squeeze_function(&p, &m, x)
+    if not m.more:
+        p.n[x].d = p.n[x].d | F_DONE
+    m.more = m.more or more
+
+fn squeeze_function(p: mut P, m: mut Names, x: int):
     n = p.n[x]
     if n.a >= 0 and n.d & F_DECL == 0 and gone(p, m, n.a):
         p.n[x].a = -1
@@ -925,7 +941,7 @@ fn pattern_names(p: P, x: int, names: mut [int]):
     n = p.n[x]
     match n.k:
         NAME:
-            names.push(n.t)
+            names.push(x)
         ARRAY | OBJECT:
             for y in p.ls[n.l]:
                 pattern_names(p, y, &names)
@@ -965,7 +981,7 @@ fn lost(p: P, x: int, strict: bool, names: mut [int]):
             lost(p, n.d, strict, &names)
         FUNC:
             if not strict and n.a >= 0:
-                names.push(p.n[n.a].t)
+                names.push(n.a)
         _:
             pass
 
@@ -978,10 +994,14 @@ fn drop(p: mut P, m: mut Names, x: int, out: mut [int]):     # code that never r
     if len(names) == 0:
         return
     ds: [int] = []
-    for i, t in names:
-        if t in names[..i]:
+    had: [int] = []
+    for y in names:
+        t = p.n[y].t
+        if t in had:
             continue
-        a = node(&p, NAME, t, -1, 0, 0, 0, -1, 0)
+        had.push(t)
+        z = p.n[y].a
+        a = node(&p, NAME, t, z, 0, 0, 0, -1, 0)
         ds.push(node(&p, DECL, 0, a, -1, 0, 0, -1, 0))
     l = list(&p, ds)
     out.push(node(&p, VAR, 0, 0, 0, 0, V_VAR, l, 0))

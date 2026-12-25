@@ -1,0 +1,282 @@
+# f(x) as what f does with x: `function open(b) { return b.kind === 3 }  open(a.b)` is `3 === a.b.kind`. The same work in
+# fewer bytes, and without a call. Only for functions that are one expression.
+
+# From here on no two names that could be in each other's way are the same atom, so code can be moved into other scopes and
+# still mean the same. (Their text stays: it's what source maps show.)
+fn set_apart(p: mut P, m: mut Names):
+    seen: {int: bool} = {}
+    for t, y in m.free:
+        seen[t] = true
+    for y in m.y:
+        if y.keep or y.stay:
+            seen[y.name] = true
+    for i in 0..len(m.y):
+        if m.y[i].keep or m.y[i].stay:
+            continue
+        t = m.y[i].name
+        if t in seen:
+            text = p.names[t]
+            p.names.push(text)
+            m.y[i].name = len(p.names) - 1
+        else:
+            seen[t] = true
+    for i in 0..len(p.n):
+        if p.n[i].k == NAME and p.n[i].a >= 0:
+            y = p.n[i].a
+            p.n[i].t = m.y[y].name
+
+# Names that must stay as they are and that several things have: code that uses one can't be moved.
+fn shared_names(m: Names) {int: bool}:
+    once: {int: bool} = {}
+    out: {int: bool} = {}
+    for y in m.y:
+        if y.keep or y.stay:
+            if y.name in once or y.name in m.free:
+                out[y.name] = true
+            once[y.name] = true
+    return out
+
+struct Body:
+    e: int                                       # the expression; -1: it does nothing
+    void: bool                                   # what the function returns isn't e but undefined
+    ok: bool
+
+fn body_of_call(p: P, f: int) Body:
+    n = p.n[f]
+    bad = Body(-1, false, false)
+    if n.k != FUNC or n.d & (F_ASYNC + F_GEN) != 0:
+        return bad
+    if n.d & F_EXPR != 0:
+        return Body(n.c, false, true)
+    xs = p.ls[p.n[n.c].l]
+    if len(xs) == 0:
+        return Body(-1, true, true)
+    q = p.n[xs[0]]
+    if len(xs) == 1 and q.k == RETURN:
+        return Body(q.a, q.a < 0, true)
+    if len(xs) == 1 and q.k == EXPR:
+        return Body(q.a, true, true)
+    return bad
+
+# Can x be moved out of its function, which is in scope s? And its size, about; -1: it can't.
+fn movable(p: P, m: Names, x: int, s: int, params: [int]) int:
+    if x < 0:
+        return 0
+    n = p.n[x]
+    match n.k:
+        NAME:
+            if n.t in m.shared:
+                return -1
+            if n.a < 0:
+                return -1 if n.t == W_ARGUMENTS or n.t == W_EVAL else len(p.names[n.t])
+            for y in params:
+                if y == n.a:
+                    return 1
+            if s == -2:
+                return 2
+            z = m.y[n.a].scope
+            k = s
+            while k >= 0 and k != z:
+                k = m.s[k].up
+            return -1 if k < 0 else 2
+        STR | REGEX | BIG:
+            return len(p.names[n.t]) + 2
+        NUM:
+            return len(p.names[n.t])
+        TRUE | FALSE:
+            return 2
+        NULL:
+            return 4
+        HOLE:
+            return 1
+        QUASI:
+            return len(p.names[n.t])
+        MEMBER:
+            if p.names[n.t].starts_with("#"):    # (it's the class's that it is in)
+                return -1
+            a = movable(p, m, n.a, s, params)
+            return -1 if a < 0 else a + 1 + len(p.names[n.t]) + n.d
+        UNARY | UPDATE:
+            if n.t == W_DELETE or (n.k == UPDATE and p.n[n.a].k == NAME and p.n[n.a].a < 0):
+                return -1
+            a = movable(p, m, n.a, s, params)
+            return -1 if a < 0 else a + len(p.names[n.t])
+        BINARY | INDEX | ASSIGN:
+            if n.k == ASSIGN and (p.n[n.a].k == ARRAY or p.n[n.a].k == OBJECT or (p.n[n.a].k == NAME and p.n[n.a].a < 0)):
+                return -1
+            a = movable(p, m, n.a, s, params)
+            b = movable(p, m, n.b, s, params)
+            return -1 if a < 0 or b < 0 else a + b + (2 if n.k == INDEX else len(p.names[n.t]))
+        COND:
+            a = movable(p, m, n.a, s, params)
+            b = movable(p, m, n.b, s, params)
+            c = movable(p, m, n.c, s, params)
+            return -1 if a < 0 or b < 0 or c < 0 else a + b + c + 2
+        CALL | NEW:
+            a = movable(p, m, n.a, s, params)
+            b = movable_all(p, m, n.l, s, params)
+            return -1 if a < 0 or b < 0 else a + b + (2 if n.k == CALL else 6)
+        ARRAY | OBJECT | SEQ | TPL:
+            b = movable_all(p, m, n.l, s, params)
+            return -1 if b < 0 else b + 2
+        SPREAD | PAREN:
+            a = movable(p, m, n.a, s, params)
+            return -1 if a < 0 else a + 3
+        PROP:
+            a = movable(p, m, n.a, s, params) if n.d & P_COMPUTED != 0 else len(p.names[p.n[n.a].t])
+            b = movable(p, m, n.b, s, params)
+            return -1 if a < 0 or b < 0 else a + b + 1
+        _:
+            return -1
+
+fn movable_all(p: P, m: Names, l: int, s: int, params: [int]) int:
+    size = 0
+    for x in p.ls[l]:
+        a = movable(p, m, x, s, params)
+        if a < 0:
+            return -1
+        size += a + 1
+    return size
+
+struct Given:
+    y, e: int                                    # a parameter that is used more than once, and its value
+
+# x once more, with some parameters' values in it; every use in it is counted.
+fn copied(p: mut P, m: mut Names, x: int, given: [Given]) int:
+    if x < 0:
+        return x
+    n = p.n[x]
+    if n.k == NAME:
+        for g in given:
+            if g.y == n.a:
+                return copied(&p, &m, g.e, [])
+        if n.a >= 0:
+            m.y[n.a].uses += 1
+            m.y[n.a].caught = true
+        p.n.push(n)
+        return len(p.n) - 1
+    k = n.k
+    match k:
+        MEMBER | UNARY | UPDATE | SPREAD | PAREN:
+            n.a = copied(&p, &m, n.a, given)
+        BINARY | INDEX | ASSIGN:
+            n.a = copied(&p, &m, n.a, given)
+            n.b = copied(&p, &m, n.b, given)
+        COND:
+            n.a = copied(&p, &m, n.a, given)
+            n.b = copied(&p, &m, n.b, given)
+            n.c = copied(&p, &m, n.c, given)
+        CALL | NEW:
+            n.a = copied(&p, &m, n.a, given)
+            n.l = copied_all(&p, &m, n.l, given)
+        ARRAY | OBJECT | SEQ | TPL:
+            n.l = copied_all(&p, &m, n.l, given)
+        PROP:
+            if n.d & P_COMPUTED != 0:
+                n.a = copied(&p, &m, n.a, given)
+            n.b = copied(&p, &m, n.b, given)
+        _:
+            pass
+    if (n.k == UPDATE or n.k == ASSIGN) and p.n[n.a].k == NAME and p.n[n.a].a >= 0:
+        y = p.n[n.a].a
+        m.y[y].writes += 1
+        m.y[y].uses += 1
+    p.n.push(n)
+    return len(p.n) - 1
+
+fn copied_all(p: mut P, m: mut Names, l: int, given: [Given]) int:
+    out: [int] = []
+    kids = p.ls[l]
+    for x in kids:
+        y = copied(&p, &m, x, given)
+        out.push(y)
+    return list(&p, out)
+
+# What to write for the call x; -1: the call.
+fn inlined(p: mut P, m: mut Names, x: int) int:
+    n = p.n[x]
+    c = p.n[n.a]
+    f = n.a
+    uses = 1
+    s = -2                                       # (called where it's written: all it sees is there)
+    if c.k == NAME:
+        if c.a < 0:
+            return -1
+        y = m.y[c.a]
+        if y.def < 0 or y.decls != 1 or y.writes > 0 or y.keep or y.stay or y.kind == S_SELF:
+            return -1
+        f = y.def if p.n[y.def].k == FUNC else (p.n[y.def].b if p.n[y.def].k == DECL else -1)
+        if f < 0:
+            return -1
+        uses = y.uses
+        s = y.scope
+    elif c.k != FUNC or c.a >= 0:
+        return -1
+    b = body_of_call(p, f)
+    if not b.ok:
+        return -1
+    params: [int] = []
+    kids = p.ls[p.n[f].l]
+    for z in kids:
+        if p.n[z].k != NAME or p.n[z].a < 0 or m.y[p.n[z].a].writes > 0 or m.y[p.n[z].a].decls != 1:
+            return -1
+        params.push(p.n[z].a)
+    args = p.ls[n.l]
+    for i, z in args:
+        if p.n[z].k == SPREAD:
+            return -1
+        if i >= len(params) and not pure(p, m, z):
+            return -1
+    if b.e < 0:
+        for z in args:
+            if not pure(p, m, z):
+                return -1
+        return nothing(&p, n.p)
+    if (p.n[b.e].k == NAME and p.n[b.e].a < 0) or chained(p, b.e):
+        return -1
+    size = movable(p, m, b.e, s, params)
+    if size < 0 or (c.k == NAME and mentions(p, b.e, c.a)):
+        return -1
+    given: [Given] = []
+    for i, y in params:
+        k = count(p, b.e, y)
+        z = args[i] if i < len(args) else -1
+        if z < 0:
+            if k > 0:
+                w = nothing(&p, n.p)
+                given.push(Given(y, w))
+                size += 5 * k
+            continue
+        if k == 0:
+            if not pure(p, m, z):
+                return -1
+            continue
+        if chained(p, z):
+            return -1
+        if k > 1:
+            q = p.n[z]
+            if not (q.k == NAME or q.k == NUM or q.k == TRUE or q.k == FALSE or q.k == NULL) or not is_still(p, m, z):
+                return -1
+            given.push(Given(y, z))
+            size += k
+    # In place of all calls it has to be shorter than the function and the calls were.
+    call = 3 + 2 * len(args)
+    whole = 17 + 2 * len(params) + size
+    if size > call + 2 and uses * (size - call) > whole:
+        return -1
+    e = copied(&p, &m, b.e, given)
+    i = len(params) - 1
+    while i >= 0:                                # the last one first: it's worked out right before the function runs
+        y = params[i]
+        if i < len(args) and count(p, b.e, y) == 1:
+            z = args[i]
+            if place(&p, m, e, Put(y, z, pure(p, m, z), is_still(p, m, z))) != 1:
+                return -1
+        i -= 1
+    m.more = true
+    return mk(&p, UNARY, W_VOID, e, 0, 0) if b.void else e
+
+fn nothing(p: mut P, at: int) int:               # void 0
+    z = atom(&p, "0")
+    y = node(&p, NUM, z, 0, 0, 0, 0, -1, at)
+    return mk(&p, UNARY, W_VOID, y, 0, 0)

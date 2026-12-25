@@ -33,14 +33,18 @@ fn minify(src: str, a: Ask, want_map: bool, inner: str) Min:
         return Min("", p.err, "")
     m = resolve(&p, root, a.module or a.whole, a)
     if a.squeeze:
+        if a.rename:
+            set_apart(&p, &m)
+            m.apart = true
+            m.shared = shared_names(m)
         for _ in 0..6:
             squeeze(&p, &m, root)
-            again = m.more
-            m = resolve(&p, root, a.module or a.whole, a)
-            if not again:
+            if not m.more:
                 break
+            recount(p, &m, root)
         if p.err != "":
             return Min("", p.err, "")
+        m = resolve(&p, root, a.module or a.whole, a)
     names: [int] = []
     if a.rename:
         names = new_names(&p, &m)
