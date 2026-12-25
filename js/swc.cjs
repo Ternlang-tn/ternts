@@ -136,8 +136,8 @@ function translated(c, file, src) {
   const target = String(jsc.target || (c.env ? yearOf(c.env, c.cwd) : 'es2015')).toLowerCase();           // (SWC's own default is ES5)
   if (!TARGETS.includes(target)) cannot(`target ${target} is not supported; the oldest is es2015`);
   const type = mod.type || 'es6';
-  if (!['commonjs', 'es6', 'nodenext', 'umd', 'amd'].includes(type)) cannot(`\`module.type\` ${type} is not supported`);
-  const esm = type === 'es6' || type === 'nodenext', script = c.isModule !== undefined && c.isModule !== true;
+  if (!['commonjs', 'es6', 'nodenext', 'umd', 'amd', 'systemjs'].includes(type)) cannot(`\`module.type\` ${type} is not supported`);
+  const esm = type === 'es6' || type === 'nodenext' || type === 'systemjs', script = c.isModule !== undefined && c.isModule !== true;
   if (mod.lazy) cannot('`module.lazy` is not supported');
   const runtime = react.runtime || 'classic';
   const compilerOptions = {
@@ -154,7 +154,8 @@ function translated(c, file, src) {
   };
   const { types, jsx } = parserOf(c, file);
   const wrap = script ? undefined : type === 'umd' ? { kind: 1, name: path.parse(file).name, globals: mod.globals || {} } : type === 'amd' ? { kind: 2, id: mod.moduleId || amdName(src) } : undefined;
-  return { compilerOptions, esm, wrap, keepDynamic: type === 'umd' || !!mod.ignoreDynamic, importMetaCjs: (type === 'commonjs' || type === 'amd') && !mod.preserveImportMeta, jestHoist: !!(t.hidden && t.hidden.jest), ext: types ? (jsx ? '.tsx' : '.ts') : jsx ? '.jsx' : '.js', sourceMaps: c.sourceMaps, refresh, defs: globals(t.optimizer && t.optimizer.globals) };
+  const system = type === 'systemjs' && !script ? { jsx, keepDynamic: !!mod.ignoreDynamic, keepMeta: !!mod.preserveImportMeta } : null;
+  return { compilerOptions, esm, wrap, system, keepDynamic: type === 'umd' || !!mod.ignoreDynamic, importMetaCjs: (type === 'commonjs' || type === 'amd') && !mod.preserveImportMeta, jestHoist: !!(t.hidden && t.hidden.jest), ext: types ? (jsx ? '.tsx' : '.ts') : jsx ? '.jsx' : '.js', sourceMaps: c.sourceMaps, refresh, defs: globals(t.optimizer && t.optimizer.globals) };
 }
 
 // ---- minifying: SWC's options as min/min.tn's Ask
@@ -356,9 +357,18 @@ function transformSync(input, options = {}) {
   if (c === null) throw new Error(`cannot process file because it's ignored by .swcrc: ${file}`);
   if (isObject(input) && !origin && c.sourceMaps) cannot('there can be a source map only of a tree that `parse` gave');
   const o = translated(c, file, origin ? origin.src : src), name = path.basename(file), as = name.replace(/\.[cm]?[jt]sx?$/, '') + o.ext;     // (what the parser is told, not the file's name)
+  const ask = askedOf(c, src);
   let r;
-  try { r = transpiler({ compilerOptions: o.compilerOptions, jestHoist: o.jestHoist, importMetaCjs: o.importMetaCjs, wrap: o.wrap, keepDynamic: o.keepDynamic, defs: o.defs, refresh: o.refresh, minify: askedOf(c, src) }).transform(src, as, { esm: o.esm, sourceMap: !!o.sourceMaps, rename: renames(src, file, c) }); }
+  try { r = transpiler({ compilerOptions: o.compilerOptions, jestHoist: o.jestHoist, importMetaCjs: o.importMetaCjs, wrap: o.wrap, keepDynamic: o.keepDynamic, defs: o.defs, refresh: o.refresh, minify: o.system ? null : ask }).transform(src, as, { esm: o.esm, sourceMap: !!o.sourceMaps, rename: renames(src, file, c) }); }
   catch (e) { throw e instanceof SyntaxError && e.message.startsWith(as + ':') ? Object.assign(new SyntaxError((options.filename || name) + e.message.slice(as.length)), { code: 'GenericFailure' }) : e; }
+  if (o.system) {                                 // (SystemJS is made of the ES module, and only then written short)
+    const m = require('./system.cjs').system(r.code, o.sourceMaps ? r.map.mappings : null, o.system);
+    r = { code: m.code, map: o.sourceMaps ? { ...r.map, mappings: m.mappings } : null };
+    if (ask) {
+      const least = shorten(r.code, as, { ...ask, whole: false, module: false, guess: false, sourceMap: !!o.sourceMaps });
+      r = { code: least.code, map: o.sourceMaps ? { ...r.map, names: least.map.names, mappings: require('./print.cjs').through(least.map.mappings, r.map.mappings) } : null };
+    }
+  }
   if (!o.sourceMaps) return { code: r.code };
   const map = { ...r.map, ...(steps === null ? {} : { mappings: require('./print.cjs').through(r.map.mappings, steps) }), sources: [c.sourceFileName || (options.filename ? options.filename : '<anon>')] };
   delete map.file;

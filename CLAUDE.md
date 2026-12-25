@@ -60,7 +60,7 @@ Next, in this order:
    strict (axe-core has one). Tried
    without gain: constants on the left of `===`. A function used once is only moved to where it's used if that
    doesn't make it more often (not into a loop or another function), which SWC does.
-2. `module.type: systemjs`. SWC's compiled plugins can't run: say so.
+2. SWC's compiled plugins can't run: say so. `mangle.props`, name caches, `module.lazy`, `emitIsolatedDts` throw errors.
 3. `ternts serve`: `export default memo(() => ...)` whose hooks change keeps its state (React then complains); through
    `js/swc.cjs` it's right (`ts/refresh.tn`), serve/graph.tn needs the same for exports without a name.
 
@@ -75,6 +75,9 @@ transformed; source maps go through both steps. A JavaScript file's imports all 
 
 UMD and AMD (`ts/wrap.tn`): CommonJS output inside a function that gets the imports. Run against SWC's as Node, AMD and page
 modules: the same. `module.globals` works as SWC documents it (SWC 1.16.12 itself ignores it).
+
+SystemJS (`js/system.cjs`) is made of the ES module ternts wrote, by edits to its text. In SystemJS itself 365 of Test262's 454 module
+tests pass, 344 with SWC's output; the rest is what SystemJS can't do (names used before their declaration, the module object).
 
 React refresh (`transform.react.refresh`, with `development` as in SWC) is `ts/refresh.tn`. Compared with SWC in real React
 over 22 edits, as ES modules and CommonJS: the same, but unnamed default exports update here and stay old with SWC.

@@ -308,7 +308,7 @@ fn import_defer_ahead(p: mut P) bool:
     return r
 
 fn skip_attributes(p: mut P):
-    if (at_kw(&p, K_WITH) or (p.tok == T_NAME and tok_text(&p) == "assert")) and not p.nlb:
+    if at_kw(&p, K_WITH) or (p.tok == T_NAME and tok_text(&p) == "assert" and not p.nlb):
         next(&p)
         skip_group(&p)
 

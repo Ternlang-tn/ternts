@@ -128,8 +128,38 @@ export async function runSwc() {
     const src = 'interface A { b: number }\nexport function f(first: A) {\n  return first.b;\n}', r = go(src, { minify: { compress: true, mangle: true } }, { minify: true, sourceMaps: true, module: { type: 'es6' } }), e = new SourceMap(JSON.parse(r.map)).findEntry(0, r.code.indexOf('e.b'));
     return is([e.originalLine, e.originalColumn, JSON.parse(r.map).sources], [2, 9, ['a.ts']]);
   });
-  for (const [what, jsc, more] of [['es5', { target: 'es5' }], ['plugins', { experimental: { plugins: [['x', {}]] } }], ['env.mode', { target: undefined }, { env: { targets: { chrome: '100' }, mode: 'usage' } }], ['needs ES5', { target: undefined }, { env: { targets: { ie: '11' } } }], ['is not known', { target: undefined }, { env: { targets: { rhino: '1' } } }], ['together', {}, { env: { targets: { node: '18' } } }], ['systemjs', {}, { module: { type: 'systemjs' } }]]) await test('refuses ' + what, () => refuses(what, () => go('1', jsc, more)));
+  for (const [what, jsc, more] of [['es5', { target: 'es5' }], ['plugins', { experimental: { plugins: [['x', {}]] } }], ['env.mode', { target: undefined }, { env: { targets: { chrome: '100' }, mode: 'usage' } }], ['needs ES5', { target: undefined }, { env: { targets: { ie: '11' } } }], ['is not known', { target: undefined }, { env: { targets: { rhino: '1' } } }], ['together', {}, { env: { targets: { node: '18' } } }]]) await test('refuses ' + what, () => refuses(what, () => go('1', jsc, more)));
   await test('imports of a JavaScript file stay', () => is(["a.js", "a.ts"].map((filename) => /from "y"/.test(swc.transformSync('import {x} from "y"; let a = 1', { filename, swcrc: false }).code)), [true, false]));
+  // ---- SystemJS, with as much of a loader as that takes
+  const systemjs = async (files, more = {}) => {
+    const made = {}, order = [];
+    const load = (name) => made[name] ??= (() => {
+      const ns = {}, to = [], m = { ns, to };
+      const out = (k, v) => { const all = typeof k === 'object' ? k : { [k]: v }; for (const x in all) ns[x] = all[x]; for (const f of to) f(ns); return typeof k === 'object' ? k : v; };
+      vm.runInNewContext(swc.transformSync(files[name], { filename: name + '.ts', swcrc: false, module: { type: 'systemjs' }, jsc: { target: 'es2022', parser: ts, transform: { legacyDecorator: true } }, ...more }).code, { log: (x) => order.push(x), Promise, System: { register: (deps, f) => {
+        const { setters, execute } = f(out, { import: async (x) => { const d = load(x); await d.run(); return d.ns; }, meta: { url: 'at:' + name } });
+        const all = deps.map((x, i) => { const d = load(x); d.to.push(setters[i]); setters[i](d.ns); return d; });
+        m.run = () => m.done ??= (async () => { for (const d of all) await d.run(); await execute(); })();
+      } } });
+      return m;
+    })();
+    const top = load('main');
+    await top.run();
+    return [JSON.parse(JSON.stringify(top.ns)), order];
+  };
+  const PARTS = {
+    main: `import first, { count, more as add, type T } from 'a';\nimport * as all from 'a';\nexport * from 'b';\nexport { count as seen, default as again } from 'a';\nimport 'c';\nlog('main');\nadd();\nexport const [one, { two = 2, ...rest }] = [1, { x: 3 }] as any, live = count;\nexport let up = 1, post = up++, plus = up += 2; ({ up } = { up: up * 2 });\nvar é = 'é'; for (var i = 0, gone; i < 2; i++) { var inner = i }\nexport { inner, i as times, é as "a-b", hoisted as fn };\nfunction hoisted() { return up }\nexport let looped; for (looped of [1, 2]) log(looped)\nexport class K { static self = K.name } let L = K; (K as any) = null;\nexport enum E { A } export namespace N { export const v = hoisted() }\nexport const nested = (await import('b')).own, url = import.meta.url, self = this === undefined, sum = all.count + first(), l = L.self;\nexport default () => 1;`,
+    a: `log('a'); export let count = 0; export function more() { count++ } export default function () { return 10 } export type T = 1;`,
+    b: `log('b'); export const own = 'b', live = 'not this'; export default 1;`, c: `log('c')`,
+  };
+  const SYSTEM = [{ own: 'b', live: 1, seen: 1, one: 1, two: 2, rest: { x: 3 }, up: 8, post: 1, plus: 4, inner: 1, times: 2, 'a-b': 'é', looped: 2, K: null, E: { 0: 'A', A: 0 }, N: { v: 8 }, nested: 'b', url: 'at:main', self: true, sum: 11, l: 'K' }, ['a', 'b', 'c', 'main', 1, 2]];
+  const sorted = ([o, order]) => [Object.entries(o).sort((a, b) => a[0] < b[0] ? -1 : 1), order];
+  await test('SystemJS', async () => is(sorted(await systemjs(PARTS)), sorted(SYSTEM)));
+  await test('SystemJS, minified', async () => is(sorted(await systemjs(PARTS, { minify: true, jsc: { target: 'es2022', parser: ts, minify: { compress: true, mangle: { keep_classnames: true } } } })), sorted(SYSTEM)));
+  await test("SystemJS: source maps", () => {
+    const src = 'import { a } from "x";\n\nexport function f(é: string) {\n  return a(é);\n}\nexport const b: number = f("1");';
+    return is([false, true].map((minify) => { const r = swc.transformSync(src, { filename: 'a.ts', swcrc: false, minify, sourceMaps: true, module: { type: 'systemjs' }, jsc: { target: 'es2022', parser: ts } }), map = new SourceMap(JSON.parse(r.map)); return ['return', '"1"'].map((x) => { const at = r.code.indexOf(x), l = r.code.slice(0, at).split('\n').length - 1, e = map.findEntry(l, at - r.code.lastIndexOf('\n', at) - 1); return [e.originalLine, e.originalColumn]; }); }), [[[3, 2], [5, 27]], [[3, 2], [5, 25]]]);
+  });
   // ---- the syntax tree, against SWC's own
   const real = createRequire(import.meta.url)('../harness/node_modules/@swc/core'), plain = (t) => JSON.stringify(t);
   const CODE = [

@@ -771,4 +771,4 @@ function print(program, src, compact) {
   return { code, mappings: src === undefined ? null : mappings(p.marks, code, src) };
 }
 
-module.exports = { print, through };
+module.exports = { print, through, lines, vlq };

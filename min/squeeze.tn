@@ -1828,6 +1828,11 @@ fn can_move(p: P, m: Names, xs: [int]) bool:     # into a block: nothing before 
                     return false
     return true
 
+# Directives, and all that loads other modules: in the order they're written, `export ... from` among the imports.
+fn first(p: P, x: int) bool:
+    k = p.n[x].k
+    return k == DIRECTIVE or k == IMPORT or k == EXPORTALL or (k == EXPORT and p.n[x].t >= 0)
+
 # own: a function's (or the file's) statements, not a block's; tail: after the last one the function returns.
 fn statements(p: mut P, m: mut Names, xs: [int], own: bool, tail: int) [int]:
     done: [int] = []
@@ -1844,15 +1849,14 @@ fn statements(p: mut P, m: mut Names, xs: [int], own: bool, tail: int) [int]:
     r: [int] = []
     if own:                                      # (functions stay where they are: together they'd compress worse)
         for x in done:
-            k = p.n[x].k
-            if k == DIRECTIVE or k == IMPORT:
+            if first(p, x):
                 r.push(x)
     n = len(r)
     for x in done:
         k = p.n[x].k
         if k == EMPTY:                           # (function_here took it)
             continue
-        if not own or (k != DIRECTIVE and k != IMPORT):
+        if not own or not first(p, x):
             push(&p, &m, &r, x)
     if tail != 0:
         while len(r) > n and is_tail(p, r[len(r) - 1], tail):
