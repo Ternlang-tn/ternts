@@ -56,6 +56,16 @@ export async function runSwc() {
     const has = [dir, path.dirname(FILE)].some((d) => { try { return !!createRequire(FILE).resolve('browserslist', { paths: [d] }); } catch { return false; } });
     fs.writeFileSync(path.join(dir, '.browserslistrc'), 'chrome 60'); return is(got, [4, 3, 1, 1, 4, 4, 1, 4]) || (has ? is([kept('last 2 chrome versions'), kept(undefined, { debug: false })], [4, 1]) : refuses('npm install -D browserslist', () => kept('last 2 chrome versions')) || refuses('npm install -D browserslist', () => kept(undefined, { debug: false })));
   });
+  await test('comments that tools read stay', () => {
+    const src = "/*! licence\n * two lines */\n// @license X\nimport type { T } from './t'; // gone 1\n/** gone 2 */\nexport const a = /*#__PURE__*/ make<T>(1 /* gone 3 */);\nexport const b = () => import(/* webpackChunkName: \"b\" */ './b'), c = import(/* @vite-ignore */ a);\n/* istanbul ignore next */\nif (a) b();\n", es = { module: { type: 'es6' } }, found = (c) => c.match(/\/\*[^]*?\*\/|\/\/.*/g) || [];
+    const few = ['/*! licence\n * two lines */', '/* @license X */'], all = [...few, '/*#__PURE__*/', '/* webpackChunkName: "b" */', '/* @vite-ignore */', '/* istanbul ignore next */'];
+    return is(found(go(src, {}, es).code), all) || is(found(go(src, {}, { ...es, minify: true }).code), few) || is(found(go(src, { minify: { compress: true, mangle: true } }, { ...es, minify: true }).code), []) || is(/import\(\/\* webpackChunkName: "b" \*\/ '.\/b'\)/.test(go(src, {}, es).code), true);
+  });
+  await test('the #! line stays first', () => {
+    const src = '#!/usr/bin/env node\nimport a from "a"; a();';
+    const first = (o, more) => go(src, o, { module: { type: 'commonjs' }, ...more }).code.split('\n')[0];
+    return is([first({}), first({}, { minify: true }), first({}, { module: { type: 'es6' } })], Array(3).fill('#!/usr/bin/env node'));
+  });
   await test('React refresh', () => {
     // The runtime as far as it matters: what is registered, with which hooks, and that signatures are there when components run.
     const make = (src, type, react) => go(src, { parser: { syntax: 'typescript', tsx: true }, transform: { react: { runtime: 'automatic', development: true, refresh: true, ...react } } }, { filename: 'a.tsx', module: { type } }).code;

@@ -29,8 +29,8 @@ The minifier is `min/`: parse.tn (a tree), names.tn (scopes, short names), squee
 (source maps), defs.tn (names replaced by values), min.tn (`Ask`: the options). `wasm.tn` exports it, `js/wasm.cjs` has
 `minify()` and `transpiler({ minify })`.
 
-Checked: 5,995 package files parse after it; Test262's language tests give the same results but for functions' names and
-reading a `let` before its declaration; react-hook-form's 2,388 tests pass with all 10,625 files of its dependencies
+Checked: 5,995 package files parse after it; Test262's language tests give the same results but for functions' names, reading
+a `let` before its declaration and `f.caller`; react-hook-form's 2,388 tests pass with all 10,625 files of its dependencies
 minified (names kept); a minified TypeScript compiles the same. After gzip it equals SWC (react-dom 52.3 kB to 52.5,
 typescript.js 971 to 974), in less than half the time.
 
@@ -56,7 +56,10 @@ Next, in this order:
 2. UMD, `parse`/`print`. SWC's compiled plugins can't run: say so.
 3. `ternts serve`: `export default memo(() => ...)` whose hooks change keeps its state (React then complains); through
    `js/swc.cjs` it's right (`ts/refresh.tn`), serve/graph.tn needs the same for exports without a name.
-4. `transform()` drops all comments; SWC keeps them (licences with `minify: true`; webpack's `/* webpackChunkName */`).
+
+Comments that tools read stay (`kept_comment`, ts/core.tn), only where those tools look: `/*#__PURE__*/` before a call, webpack's
+and Vite's in `import(...)`, `istanbul`/`c8`/`v8 ignore` before statements, licences between statements. Every other place is
+unsafe: much of `ts/` looks at the text of parameters and keys.
 
 React refresh (`transform.react.refresh`, with `development` as in SWC) is `ts/refresh.tn`. Compared with SWC in real React
 over 22 edits, as ES modules and CommonJS: the same, but unnamed default exports update here and stay old with SWC.

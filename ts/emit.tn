@@ -157,6 +157,9 @@ fn finish(p: mut P) str:
             body = resolve_markers(&p, body)
         p.out = body
     pro = p.directives
+    if p.src.starts_with("#!"):                  # stays the first line
+        e = p.src.find("\n")
+        pro = (p.src if e < 0 else p.src[..e]).trim() + "\n" + pro
     # tsc: "use strict" for CommonJS modules, and (alwaysStrict, or the source's own) for files
     # that aren't modules; ES module output keeps the source's directive as it is
     if (not p.esm and (p.is_module or p.always_strict or p.has_use_strict)) or (p.esm and not p.is_module and p.always_strict and not p.has_use_strict):
@@ -271,7 +274,7 @@ fn resolve_markers(p: mut P, body: str) str:
     for m in 0..len(starts):
         out += body[prev..starts[m]]
         if p.imports_first and not p.esm and body.byte(starts[m] + 1) == 73 and p.imports[body[starts[m] + 2..ends[m]].to_int(0)].kind == 0:
-            if out[top..].trim() != "":
+            if has_value_text(out[top..]):
                 late += texts[m] + (" " if texts[m] != "" else "")
                 prev = ends[m] + 1
                 continue

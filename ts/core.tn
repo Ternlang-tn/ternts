@@ -385,7 +385,110 @@ fn fail(p: mut P, msg: str):
 
 # ---------------------------------------------------------------- output
 
-# Copy the source up to `to`, leaving out comments.
+# What is left of a comment: only those stay that say something to a tool, where that tool reads them, or have to
+# stay (licences). Anywhere else they'd be in the way of what looks at the text of parameters, keys and bodies.
+fn kept_comment(src: str, a: int, b: int) str:
+    if b - a < 5:
+        return ""
+    s = src[a..b]
+    line = s.byte(1) == 47
+    pure = s.contains("__PURE__")
+    bundler = s.contains("webpack") or s.contains("turbopack") or s.contains("@vite-ignore")
+    skip = s.contains(" ignore ")
+    if not line and not s.contains("\n") and (pure or bundler or skip or s.contains("__NO_SIDE_EFFECTS__")):
+        k = before(src, a)
+        c = src.byte(k) if k >= 0 else 59
+        n = after(src, b)
+        d = src.byte(n) if n < src.len() else 125
+        if pure:                                 # before a call
+            if not calls(src, n) or c == 41 or c == 93 or c == 42:
+                return ""
+            return s if not is_word(c) or word_ends(src, k, "return") or word_ends(src, k, "default") or word_ends(src, k, "await") else ""
+        if bundler:                              # import(/* here */ "x" /* or here */)
+            quoted = d == 34 or d == 39 or d == 96
+            opens = c == 40 and (quoted or word_ends(src, k - 1, "import") or word_ends(src, k - 1, "require") or word_ends(src, k - 1, "Worker"))
+            return s if opens or d == 41 and (c == 34 or c == 39 or c == 96) else ""
+        if d == 125 or d == 41 or d == 93 or d == 44 or d == 59:
+            return ""
+        return s if c == 59 or c == 123 or c == 125 or c == 63 or c == 58 or c == 124 or c == 38 or word_ends(src, k, "default") or word_ends(src, k, "export") else ""
+    if s.byte(2) != 33 and not (s.contains("@") and (s.contains("@lic") or s.contains("@preserve") or s.contains("@copyright") or s.contains("@cc_on"))):
+        return ""
+    if line and (s.byte(2) == 33 or s.contains("*/")):
+        return ""
+    k = a - 1                                    # (only where a statement may start: it may have lines)
+    while k >= 0 and is_gap(src.byte(k)):
+        k -= 1
+    if k >= 0 and src.byte(k) != 59 and src.byte(k) != 123 and src.byte(k) != 125 and src.byte(k) != 47 and not first_in(src, a):
+        return ""
+    return "/*" + s[2..] + " */" if line else s  # (what comes next may move up to its line)
+
+fn is_gap(c: int) bool:
+    return c == 32 or (c >= 9 and c <= 13)
+
+fn is_word(c: int) bool:
+    return (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95 or c == 36 or c >= 128
+
+fn word_ends(src: str, k: int, w: str) bool:     # does this word end at k?
+    a = k + 1 - w.len()
+    return a >= 0 and src[a..k + 1] == w and (a == 0 or not is_word(src.byte(a - 1)))
+
+fn before(src: str, a: int) int:                 # the last character before `a` that isn't space or a /* comment */
+    k = a - 1
+    while k >= 0:
+        if is_gap(src.byte(k)):
+            k -= 1
+        elif k > 2 and src.byte(k) == 47 and src.byte(k - 1) == 42:
+            k -= 2
+            while k > 0 and not (src.byte(k) == 47 and src.byte(k + 1) == 42):
+                k -= 1
+            k -= 1
+        else:
+            return k
+    return k
+
+fn after(src: str, b: int) int:                  # the first one after `b`
+    n = b
+    while n < src.len():
+        if is_gap(src.byte(n)):
+            n += 1
+        elif src.byte(n) == 47 and n + 1 < src.len() and src.byte(n + 1) == 42:
+            e = src[n + 2..].find("*/")
+            if e < 0:
+                return src.len()
+            n += e + 4
+        else:
+            return n
+    return n
+
+fn calls(src: str, start: int) bool:              # `a.b(`, `new A(`, `a<T>(`, `(...)`
+    n = start
+    if n >= src.len() or (src.byte(n) >= 48 and src.byte(n) <= 57) or src.byte(n) == 46:
+        return false
+    if src.byte(n) == 40:
+        return true
+    while n < src.len() and (is_word(src.byte(n)) or src.byte(n) == 46 or src.byte(n) == 32):
+        n += 1
+    return n > start and n < src.len() and (src.byte(n) == 40 or src.byte(n) == 60 or src.byte(n) == 96)
+
+fn first_in(src: str, a: int) bool:              # nothing but comments and space before it
+    i = 0
+    while i < a:
+        c = src.byte(i)
+        if c == 47 and src.byte(i + 1) == 42:
+            e = src[i + 2..a].find("*/")
+            if e < 0:
+                return false
+            i += e + 4
+        elif c == 47 or (c == 35 and i == 0):
+            while i < a and src.byte(i) != 10:
+                i += 1
+        elif c == 32 or (c >= 9 and c <= 13):
+            i += 1
+        else:
+            return false
+    return true
+
+# Copy the source up to `to`, leaving out most comments.
 fn emit_to(p: mut P, to: int):
     if to <= p.cp or p.mute > 0:
         return
@@ -395,6 +498,8 @@ fn emit_to(p: mut P, to: int):
         a = p.cs[p.ci]
         if a > p.cp:
             o += p.src[p.cp..a]
+        if a >= p.cp:
+            o += kept_comment(p.src, a, p.ce[p.ci])
         if p.ce[p.ci] > p.cp:
             p.cp = p.ce[p.ci]
         p.ci += 1

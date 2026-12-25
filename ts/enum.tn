@@ -1267,6 +1267,11 @@ fn has_value_text(s: str) bool:
             k += 2
             while k < len(s) and s.byte(k) != 0:
                 k += 1
+        elif c == 47 and k + 1 < len(s) and s.byte(k + 1) == 42:   # a comment that was kept (emit_to)
+            e = s[k + 2..].find("*/")
+            if e < 0:
+                return true
+            k += e + 3
         elif c != 32 and c != 10 and c != 9 and c != 13 and c != 59:
             return true
         k += 1

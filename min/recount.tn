@@ -3,7 +3,7 @@
 
 fn recount(p: P, m: mut Names, root: int):
     for i in 0..len(m.y):
-        m.y[i].uses = 0
+        m.y[i].uses = 1 if len(m.ask.retain) > 0 and m.y[i].scope == 0 and p.names[m.y[i].name] in m.ask.retain else 0
         m.y[i].writes = 0
         m.y[i].decls = 0
         m.y[i].caught = false
