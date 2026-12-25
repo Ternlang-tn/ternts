@@ -138,7 +138,9 @@ async function round(tool, fresh) {
     const ctx = await browser.newContext({ viewport: { width: 1100, height: 750 } });
     // only the app itself: no analytics or fonts from elsewhere to wait for
     await ctx.route((u) => u.hostname !== 'localhost', (r) => r.abort());
-    agents.push({ i, ctx, page: await ctx.newPage(), port: port++, log: path.join(DIR, `${tool}-${i + 1}.log`), loads: 0 });
+    agents.push({ i, ctx, page: await ctx.newPage(), port: port++, log: path.join(DIR, `${tool}-${i + 1}.log`), loads: 0, said: [] });
+    const a = agents.at(-1);
+    a.page.on('pageerror', (e) => a.said.push(e.message)); a.page.on('requestfailed', (q) => { if (q.url().includes('localhost')) a.said.push('failed: ' + q.url()); });
   }
   let refreshed = 0;
   const t0 = performance.now();
@@ -164,7 +166,7 @@ async function round(tool, fresh) {
         await a.page.waitForSelector('canvas', { timeout: 15000 });
         await a.page.waitForSelector('[data-save]', { state: 'attached', timeout: 15000 });
         break;
-      } catch (e) { if (tries === 5) throw e; refreshed++; await a.page.reload({ waitUntil: 'commit' }).catch(() => {}); }
+      } catch (e) { if (tries === 5) throw new Error(`the page of agent ${a.i + 1} stays empty (${a.said.slice(0, 5).join('; ') || 'it reports no error'}): see ${a.log}`, { cause: e }); refreshed++; await a.page.reload({ waitUntil: 'commit' }).catch(() => {}); }
     }
     return performance.now() - t0;
   }));

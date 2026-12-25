@@ -334,8 +334,15 @@ fn open_session(h: mut Host):                    # the one whose config, plugins
         return
     t0 = time.now()
     d = turn_at(h)
+    were = fs.list(h.dir + "/open/" + h.first).sorted()
     while not take_turn(&h) and time.now() - t0 < 30.0 and fs.exists(d):
         time.sleep(30)                           # another checkout is at it
+        now = fs.list(h.dir + "/open/" + h.first).sorted()
+        if now != were:                          # what it found: all who wait look at that at the same time
+            were = now
+            h.now_ = {}
+            if find_session(&h):
+                return
     h.now_ = {}
     if not find_session(&h):                     # (else that one had the same)
         start(&h)
