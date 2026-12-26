@@ -52,7 +52,7 @@ A rule that changes what a global means (`Infinity`, `undefined`, `Error`) must 
 
 Next, in this order:
 
-1. Linux and Windows: run what's new in events/ there (hot updates), and have it name what was saved (`told`), as on macOS.
+1. Windows: run what's new in events/ there (hot updates), and have it name what was saved (`told`), as on macOS and Linux.
 2. `parse`/`print`, SystemJS. SWC's compiled plugins can't run: say so.
 
 About size: our names compress as well as SWC's (tried by swapping them). Not all of SWC's lead is right: a 'use strict' after other
@@ -75,11 +75,13 @@ over 22 edits, as ES modules and CommonJS: the same, but unnamed default exports
 the parser. A crash there used to end `ternts serve`; now only the saved file gets an error (`read_saved` in serve.tn).
 
 A save in `ternts serve` is on screen in about 7 ms (Excalidraw, macOS): events/events_macos.tn hears of known files through
-kqueue, as FSEvents takes 11 ms. On Linux it's inotify with `poll`; that is compiled but wasn't run yet.
+kqueue, as FSEvents takes 11 ms. On Linux it's inotify with `poll` (run in a container on arm64, without a browser): 3 ms until a save is taken
+with 10,000 modules, 11 when saved by renaming. A directory removed and made again (git) needs a new watch (`lost`), and a
+directory's time moves on only every few ms there, so watcher.tn lists those that were named whatever their time says.
 The events name what was saved (`told`), and only that is looked at; the rest 30 ms later (`owed`), in case a name is missing. So a
 save costs the same in a big app: 3-4 ms until the page is told with 10,000 modules (it was 16-29). An idle server looks at
 everything every 5 s once events have proven to come (else every second), on one core: 0.5% of a core with 10,000 modules,
-0.15% for Excalidraw. All cores at once cost four times the CPU time: only for when someone waits. Linux and Windows don't give
+0.15% for Excalidraw. All cores at once cost four times the CPU time: only for when someone waits. Windows doesn't give
 names yet: there every look is at all files, on all cores.
 `ternts watch` hears of saves the same way: 4 ms from a save to the JavaScript on disk (it was 14).
 

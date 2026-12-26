@@ -43,6 +43,10 @@ try {
   const times = async (f, name) => { const out = []; for (let i = 0; i < 7; i++) { out.push(await save(s, f, `export const ${name} = ${i + 10};\n`)); await sleep(150 + 97 * i); } return out; };
   let t = await times('app/src/a.ts', 'a'); ok('the app\'s own file', median(t) < 60, show(t));
   t = await times('libs/one/src/index.ts', 'one'); ok('a linked package\'s file', median(t) < 60, show(t));
+  t = []; for (let i = 0; i < 3; i++) {             // a folder removed and made again, as git does (on Linux its watch goes with it)
+    fs.rmSync(path.join(T, 'app/src/m/7'), { recursive: true }); for (let k = 7; k < MANY; k += 50) put(`app/src/m/7/f${k}.ts`, `export const x${k} = "${i}";\n`);
+    await sleep(700); t.push(await save(s, 'app/src/m/7/f7.ts', `export const x7 = "again ${i}";\n`)); await sleep(300); }
+  ok('a file in a folder that was made anew', median(t) < 60, show(t));
   await save(s, 'app/src/a.ts', 'export { two as a } from "two";\n'); await sleep(300);
   t = await times('other/two/src/index.ts', 'two'); ok('a file of a package first imported later', median(t) < 60, show(t));
   await s.stop();

@@ -266,10 +266,16 @@ fn look(w: mut Watcher, k: int, c: mut Change):
         if len(w.recent) > RECENT:
             w.recent = w.recent[1..]
 
+# A directory the system named is listed whatever its time says: on Linux that moves on every few ms only, so what's made
+# right after a look can leave it as it was.
 fn look_at_dirs(w: mut Watcher, c: mut Change):
+    named: {str: bool} = {}
+    for f in w.ev.told:
+        named[f] = true
+    w.ev.told = []
     for d in 0..len(w.dirs):
         s = stamp(w.dirs[d])
-        if s == w.dir_stamps[d]:
+        if s == w.dir_stamps[d] and not (w.dirs[d] in named):
             continue
         w.dir_stamps[d] = s
         c.dirs = true

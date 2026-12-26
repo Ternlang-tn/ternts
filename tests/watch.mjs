@@ -97,6 +97,10 @@ export async function runWatch({ bin }) {
       await sleep(i * 7 % 23);
     }
     await step('files that keep coming and going', () => put('src/churn/last.ts', 'export const last = 1;\n'));
+    // (Linux: a directory's time moves on every few ms only, so one made right after a look seems to be as it was)
+    for (let i = 0; i < 60; i++) { put(`src/quick/n${i}/deep/x.ts`, 'export const x = 1;\n'); await sleep(i % 12); }
+    await step('directories in new directories, one after the other', () => {});
+    await step('... and gone', () => fs.rmSync(at('src/quick'), { recursive: true }));
     // a file that doesn't compile keeps its old output; the message names it; the fix is picked up
     const before = fs.readFileSync(at('dist/c.js'), 'utf8');
     log = '';

@@ -9,6 +9,8 @@ fn main():
     d = os.args()[1]
     fs.mkdir(d + "/sub")
     e = events.open([d])
+    events.add(&e, d)
+    events.add(&e, d + "/sub")
     ok = e.on
     print("events on:", e.on)
     for name in ["/top.txt", "/sub/new.txt", "/sub/new.txt"]:

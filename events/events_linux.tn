@@ -1,9 +1,11 @@
 # Linux: inotify, which watches one directory at a time (see events_macos.tn).
+import fs
 import time
 
 extern "sys/inotify.h":
     fn inotify_init1(flags: int) int
     fn inotify_add_watch(fd: int, path: str, mask: int) int
+    fn inotify_rm_watch(fd: int, watch: int) int
 
 extern "unistd.h":
     fn read_events(fd: int, buf: mut [byte], n: int) int = "read"
@@ -13,23 +15,118 @@ extern "poll.h":
     fn poll_files(files: mut [byte], n: int, ms: int) int = "poll"
 
 const NONBLOCK_CLOEXEC = 0x80800
-# written, attributes (touch), closed after writing, moved out and in, created, deleted
-const MASK = 0x02 | 0x04 | 0x08 | 0x40 | 0x80 | 0x100 | 0x200
+# written, attributes (touch), closed after writing, moved out and in, created, deleted; the directory itself moved
+const MASK = 0x02 | 0x04 | 0x08 | 0x40 | 0x80 | 0x100 | 0x200 | 0x800
+const CAME_OR_WENT = 0x40 | 0x80 | 0x100 | 0x200
+const MOVED_SELF = 0x800
+const MISSED_SOME = 0x4000       # IN_Q_OVERFLOW
+const UNWATCHED = 0x8000         # IN_IGNORED: the directory is gone, and with it its watch
 
 struct Events:
     on: bool                     # false: there are no events here, so poll
     fd: int
     buf: [byte]
-    told: [str]                  # the files and directories the last wait heard of by name (not yet)
+    dirs: {int: str}             # what each watch is for
+    lost: [str]                  # directories that went: watched again when they're back (git removes and makes them)
+    told: [str]                  # the files and directories the last wait heard of by name (there may be more)
 
 fn open(roots: [str]) Events:
     fd = inotify_init1(NONBLOCK_CLOEXEC)
-    return Events(fd >= 0, fd, [byte(0)] * 65536, [])
+    return Events(fd >= 0, fd, [byte(0)] * 65536, {}, [], [])
 
 # A directory below a root. Past the system's limit (fs.inotify.max_user_watches) it polls.
 fn add(e: mut Events, dir: str):
-    if e.on and inotify_add_watch(e.fd, dir, MASK) < 0:
-        close(&e)
+    if e.on and not listen(&e, dir):
+        if fs.stat(dir).is_dir:
+            close(&e)
+        else:                                    # (it went meanwhile)
+            e.lost.push(dir)
+            _ = find_lost(&e)
+
+fn listen(e: mut Events, dir: str) bool:
+    watch = inotify_add_watch(e.fd, dir, MASK)
+    if watch >= 0:
+        e.dirs[watch] = dir
+    return watch >= 0
+
+# Watches the lost directories that are back; whether there were any. For the others, what they were in, as that
+# says when they come.
+fn find_lost(e: mut Events) bool:
+    lost = e.lost
+    e.lost = []
+    found = false
+    for dir in lost:
+        near = nearest(dir)
+        while true:
+            if near == dir or not (near in e.dirs.values()):
+                if not listen(&e, near) and fs.stat(near).is_dir:
+                    close(&e)                    # (past the system's limit)
+                    return true
+            now = nearest(dir)
+            if now == near:
+                break
+            near = now                           # (more of it was made before that was watched)
+        if near == dir:
+            found = true
+            tell(&e, dir)                        # (there may be files in it already)
+        else:
+            e.lost.push(dir)
+    return found
+
+# The directory, or the first one above it that is there.
+fn nearest(dir: str) str:
+    d = dir
+    while not fs.stat(d).is_dir and d != "/" and d != ".":
+        k = len(d) - 1
+        while k > 0 and d.byte(k) != 47:
+            k -= 1
+        d = d[..k] if k > 0 else "/" if d.starts_with("/") else "."
+    return d
+
+# Takes what there is to read: whether there was anything.
+fn drain(e: mut Events) bool:
+    heard = false
+    missed = false
+    while true:
+        n = read_events(e.fd, &e.buf, len(e.buf))
+        if n <= 0:
+            break
+        heard = true
+        at = 0
+        while at + 16 <= n:                      # struct inotify_event: wd (4), mask (4), cookie (4), len (4), name
+            watch = number(e.buf, at)
+            mask = number(e.buf, at + 4)
+            size = number(e.buf, at + 12)
+            if mask & MISSED_SOME != 0:
+                missed = true
+            if watch in e.dirs:
+                dir = e.dirs[watch]
+                if mask & UNWATCHED != 0:
+                    e.dirs.remove(watch)
+                    if not (dir in e.lost):
+                        e.lost.push(dir)
+                elif mask & MOVED_SELF != 0:     # (its watch went along: what takes its place needs one)
+                    _ = inotify_rm_watch(e.fd, watch)
+                elif size > 0:
+                    end = at + 16
+                    while end < at + 16 + size and e.buf[end] != 0:
+                        end += 1
+                    name = e.buf[at + 16..end].to_str()
+                    tell(&e, dir + name if dir == "/" else dir + "/" + name)
+                    if mask & CAME_OR_WENT != 0:
+                        tell(&e, dir)
+            at += 16 + size
+    if missed:
+        e.told = e.dirs.values()                 # (anything may have changed)
+    return heard
+
+fn tell(e: mut Events, path: str):
+    n = len(e.told)
+    if (n < 1 or e.told[n - 1] != path) and (n < 2 or e.told[n - 2] != path):      # (a save is several events)
+        e.told.push(path)
+
+fn number(b: [byte], at: int) int:
+    return int(b[at]) | (int(b[at + 1]) << 8) | (int(b[at + 2]) << 16) | (int(b[at + 3]) << 24)
 
 # A file that is worth hearing of at once. (inotify says so at once anyway.)
 fn file(e: mut Events, path: str):
@@ -40,12 +137,12 @@ fn saved(e: mut Events, path: str):
 
 # Waits for an event, at most `ms`: whether there was one.
 fn wait(e: mut Events, ms: int) bool:
+    e.told = []
     until = time.mono_ns() + ms * 1000000
     while true:
-        heard = false
-        while read_events(e.fd, &e.buf, len(e.buf)) > 0:
-            heard = true
-        if heard:
+        if drain(&e):
+            if len(e.lost) > 0:
+                _ = find_lost(&e)
             return true
         left = (until - time.mono_ns()) / 1000000
         if left <= 0:
